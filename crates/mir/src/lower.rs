@@ -120,7 +120,7 @@ fn strip_refs_ty(ty: &Ty) -> &Ty {
 fn is_composite_mir(m: MirTy) -> bool {
     matches!(
         m,
-        MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum | MirTy::Tuple
+        MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum | MirTy::Tuple | MirTy::Bytes
     )
 }
 
@@ -385,6 +385,7 @@ impl<'a> ModuleCtx<'a> {
             "char" => Ok(MirTy::Char),
             "Unit" | "Never" => Ok(MirTy::Unit),
             "String" => Ok(MirTy::Str),
+            "Bytes" => Ok(MirTy::Bytes),
             n if self.structs.contains_key(n) => Ok(MirTy::Struct),
             n if self.enums.contains_key(n) => Ok(MirTy::Enum),
             other => Err(err(
@@ -458,7 +459,7 @@ impl<'a> ModuleCtx<'a> {
                     .collect();
                 match name.as_str() {
                     "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32"
-                    | "f64" | "bool" | "char" | "String" | "Unit" => Ty::Con(name),
+                    | "f64" | "bool" | "char" | "String" | "Bytes" | "Unit" => Ty::Con(name),
                     _ => Ty::App(name, args),
                 }
             }
@@ -1642,6 +1643,51 @@ impl<'a> FnLower<'a> {
             return Ok(self.finish_call(&ext.symbol, &sig, ops));
         }
 
+        // Bytes 构造器（内建原语类型）
+        match name.as_str() {
+            "Bytes::new" => {
+                if !args.is_empty() {
+                    return Err(err("`Bytes::new()` 不接受参数", span));
+                }
+                return Ok(self.raw_call("konlina_rt_bytes_new", Vec::new(), Some(MirTy::Bytes)));
+            }
+            "Bytes::with_capacity" => {
+                if args.len() != 1 {
+                    return Err(err("`Bytes::with_capacity(cap)` 期待 1 个参数", span));
+                }
+                let cap = self.lower_expr(&args[0])?;
+                return Ok(self.raw_call(
+                    "konlina_rt_bytes_with_capacity",
+                    vec![cap],
+                    Some(MirTy::Bytes),
+                ));
+            }
+            "Bytes::from_string" => {
+                if args.len() != 1 {
+                    return Err(err("`Bytes::from_string(s)` 期待 1 个参数", span));
+                }
+                let s_op = self.lower_expr(&args[0])?;
+                return Ok(self.raw_call(
+                    "konlina_rt_bytes_from_string",
+                    vec![s_op],
+                    Some(MirTy::Bytes),
+                ));
+            }
+            "Bytes::from_buf" => {
+                if args.len() != 2 {
+                    return Err(err("`Bytes::from_buf(ptr, len)` 期待 2 个参数", span));
+                }
+                let ptr = self.lower_expr(&args[0])?;
+                let len = self.lower_expr(&args[1])?;
+                return Ok(self.raw_call(
+                    "konlina_rt_bytes_from_buf",
+                    vec![ptr, len],
+                    Some(MirTy::Bytes),
+                ));
+            }
+            _ => {}
+        }
+
         if path.len() == 1 && name == "print" {
             if args.len() != 1 {
                 return Err(err("`print` 期待 1 个参数", span));
@@ -1722,6 +1768,10 @@ impl<'a> FnLower<'a> {
     ) -> MResult<MirOperand> {
         let bty = self.expr_ty(base)?;
         let bare = strip_refs_ty(&bty).clone();
+
+        if matches!(&bare, Ty::Con(s) if s == "Bytes") {
+            return self.lower_bytes_method(base, name, args, span);
+        }
 
         // 内建方法
         match &bare {
@@ -1888,6 +1938,128 @@ impl<'a> FnLower<'a> {
             }
         }
         Ok(self.finish_call(&inst_name, &sig, ops))
+    }
+
+    /// Bytes 原地方法：取得接收者对应的局部变量，若为值语义局部则先 CoW 深拷贝，
+    /// 返回需要回写结果的局部变量 id（运行时保持外层指针稳定，扩容只替换内层缓冲）。
+    fn bytes_mut_receiver(&mut self, base: &HirExpr, span: Span) -> MResult<LocalId> {
+        let HirExprKind::Var(Resolved::Local(id)) = &base.kind else {
+            return Err(err(
+                "Bytes 的原地方法暂只支持变量接收者（如 `b.push(...)`）",
+                span,
+            ));
+        };
+        let lid = *self
+            .bind_map
+            .get(id)
+            .ok_or_else(|| err("内部错误：Bytes 接收者未映射到局部变量", span))?;
+        if !self.alias_locals.contains(&lid) {
+            let cloned = self.raw_call(
+                "konlina_rt_cow_clone",
+                vec![MirOperand::Copy(lid)],
+                Some(MirTy::Bytes),
+            );
+            self.emit_stmt(MirStmt::Assign {
+                dest: lid,
+                value: MirRvalue::Use(cloned),
+            });
+        }
+        Ok(lid)
+    }
+
+    fn lower_bytes_method(
+        &mut self,
+        base: &HirExpr,
+        name: &str,
+        args: &[HirExpr],
+        span: Span,
+    ) -> MResult<MirOperand> {
+        let check = |n: usize, what: &str| -> MResult<()> {
+            if args.len() != n {
+                return Err(err(
+                    format!("`Bytes.{}` 期待 {} 个参数，实际 {}", name, n, args.len()),
+                    span,
+                ));
+            }
+            let _ = what;
+            Ok(())
+        };
+        match name {
+            "len" => {
+                check(0, "")?;
+                let b = self.lower_expr(base)?;
+                Ok(self.raw_call("konlina_rt_bytes_len", vec![b], Some(MirTy::I32)))
+            }
+            "capacity" => {
+                check(0, "")?;
+                let b = self.lower_expr(base)?;
+                Ok(self.raw_call("konlina_rt_bytes_capacity", vec![b], Some(MirTy::I32)))
+            }
+            "get" => {
+                check(1, "")?;
+                let b = self.lower_expr(base)?;
+                let idx = self.lower_expr(&args[0])?;
+                Ok(self.raw_call("konlina_rt_bytes_get", vec![b, idx], Some(MirTy::I32)))
+            }
+            "slice" => {
+                check(2, "")?;
+                let b = self.lower_expr(base)?;
+                let start = self.lower_expr(&args[0])?;
+                let end = self.lower_expr(&args[1])?;
+                Ok(self.raw_call(
+                    "konlina_rt_bytes_slice",
+                    vec![b, start, end],
+                    Some(MirTy::Bytes),
+                ))
+            }
+            "to_string" => {
+                check(0, "")?;
+                let b = self.lower_expr(base)?;
+                Ok(self.raw_call("konlina_rt_bytes_to_string", vec![b], Some(MirTy::Str)))
+            }
+            "push" => {
+                check(1, "")?;
+                let lid = self.bytes_mut_receiver(base, span)?;
+                let v = self.lower_expr(&args[0])?;
+                let res = self.raw_call(
+                    "konlina_rt_bytes_push",
+                    vec![MirOperand::Copy(lid), v],
+                    Some(MirTy::Bytes),
+                );
+                self.emit_stmt(MirStmt::Assign {
+                    dest: lid,
+                    value: MirRvalue::Use(res),
+                });
+                Ok(MirOperand::Const(MirConst::Unit))
+            }
+            "set" => {
+                check(2, "")?;
+                let lid = self.bytes_mut_receiver(base, span)?;
+                let idx = self.lower_expr(&args[0])?;
+                let v = self.lower_expr(&args[1])?;
+                self.raw_call(
+                    "konlina_rt_bytes_set",
+                    vec![MirOperand::Copy(lid), idx, v],
+                    None,
+                );
+                Ok(MirOperand::Const(MirConst::Unit))
+            }
+            "memcpy" => {
+                check(4, "")?;
+                let lid = self.bytes_mut_receiver(base, span)?;
+                let dst_off = self.lower_expr(&args[0])?;
+                let src = self.lower_expr(&args[1])?;
+                let src_off = self.lower_expr(&args[2])?;
+                let count = self.lower_expr(&args[3])?;
+                self.raw_call(
+                    "konlina_rt_bytes_memcpy",
+                    vec![MirOperand::Copy(lid), dst_off, src, src_off, count],
+                    None,
+                );
+                Ok(MirOperand::Const(MirConst::Unit))
+            }
+            other => Err(err(format!("Bytes 没有方法 `{}`", other), span)),
+        }
     }
 
     fn lower_print(&mut self, arg: &HirExpr) -> MResult<MirOperand> {

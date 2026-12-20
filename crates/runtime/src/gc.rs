@@ -16,6 +16,10 @@ pub const KIND_STRING: u64 = 1;
 pub const KIND_STRUCT: u64 = 2;
 pub const KIND_ENUM: u64 = 3;
 pub const KIND_LIST: u64 = 4;
+/// Bytes 缓冲区外层对象：载荷 3 个 u64 槽位 `[len, capacity, data_ptr]`。
+pub const KIND_BYTES: u64 = 5;
+/// Bytes 内层字节缓冲对象：载荷为 `capacity` 字节数据（不扫描内部字节为指针）。
+pub const KIND_BYTES_BUF: u64 = 6;
 
 struct HeapObj {
     size: usize,
@@ -97,6 +101,33 @@ pub fn clone_object(ptr: *mut u8) -> *mut u8 {
     if payload == 0 && kind == 0 {
         return ptr;
     }
+    // Bytes 外层对象需要深拷贝：内层缓冲也克隆，避免写时复制后共享同一数据区。
+    if kind == KIND_BYTES {
+        push_root(ptr);
+        let len = unsafe { (ptr.add(HEADER_SIZE) as *const u64).read() };
+        let cap = unsafe { (ptr.add(HEADER_SIZE + 8) as *const u64).read() };
+        let oldbuf =
+            unsafe { (ptr.add(HEADER_SIZE + 16) as *const u64).read() } as *const u8;
+        let newbuf = alloc_object(KIND_BYTES_BUF, cap, cap as usize);
+        if len > 0 && !oldbuf.is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    oldbuf.add(HEADER_SIZE),
+                    newbuf.add(HEADER_SIZE),
+                    len as usize,
+                );
+            }
+        }
+        push_root(newbuf);
+        let newouter = alloc_object(KIND_BYTES, aux, 24);
+        unsafe {
+            (newouter.add(HEADER_SIZE) as *mut u64).write(len);
+            (newouter.add(HEADER_SIZE + 8) as *mut u64).write(cap);
+            (newouter.add(HEADER_SIZE + 16) as *mut u64).write(newbuf as u64);
+        }
+        pop_roots(2);
+        return newouter;
+    }
     push_root(ptr);
     let newp = alloc_object(kind, aux, payload);
     unsafe {
@@ -151,6 +182,11 @@ fn collect_locked(heap: &mut Heap) {
             Some(o) => o.size,
             None => continue,
         };
+        // 原始字节缓冲区不做指针扫描（随机字节不应影响标记）。
+        let kind = unsafe { (addr as *const u64).read() };
+        if kind == KIND_BYTES_BUF {
+            continue;
+        }
         let mut off = HEADER_SIZE;
         while off + 8 <= size {
             let word = unsafe { ((addr as *const u8).add(off) as *const u64).read() } as usize;

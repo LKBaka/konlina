@@ -775,3 +775,83 @@ fn main() -> i32 {
     assert_eq!(out.status.code(), Some(0));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bytes_buffer_basics_refs_and_value_semantics() {
+    let src = r#"
+fn append_byte(x: &Bytes, v: i32) {
+    x.push(v);
+}
+
+fn append_copy(x: Bytes) -> Bytes {
+    x.push(33);
+    x
+}
+
+fn main() -> i32 {
+    let b = Bytes::new();
+    b.push(104);
+    b.push(105);
+    print(b.len()); print(" "); print(b.get(0)); print(" "); print(b.get(1)); print(" "); print(b.get(2)); print("\n");
+
+    let c = b;
+    c.push(33);
+    print(b.to_string()); print(" "); print(c.to_string()); print("\n");
+
+    let d = Bytes::with_capacity(4);
+    d.memcpy(0, c, 0, 3);
+    d.memcpy(1, d, 0, 2);
+    print(d.len()); print(" "); print(d.to_string()); print("\n");
+
+    append_byte(&d, 63);
+    print(d.len()); print(" "); print(d.to_string()); print("\n");
+
+    let e = append_copy(d);
+    print(d.len()); print(" "); print(e.len()); print(" "); print(e.to_string()); print("\n");
+
+    let f = Bytes::from_string("hello world");
+    let sl = f.slice(6, 11);
+    print(sl.len()); print(" "); print(sl.to_string()); print("\n");
+    let bad = f.slice(5, 2);
+    print(bad.len()); print(" "); print(f.slice(0, 99).to_string()); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run("bytes", src);
+    let expected = "2 104 105 -1\nhi hi!\n3 hhi\n4 hhi?\n4 5 hhi?!\n5 world\n0 hello world\n";
+    assert_eq!(out, expected, "Bytes 基础操作输出不符");
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn bytes_grows_and_survives_gc_and_supports_ffi_buffer() {
+    let src = r#"
+use std::gc::{collect, live};
+extern "C" {
+    fn strlen(p: i64) -> i64;
+}
+
+fn main() -> i32 {
+    let big = Bytes::new();
+    let i = 0;
+    while i < 3000 {
+        big.push(i);
+        i = i + 1;
+    }
+    collect();
+    print(big.len()); print(" ");
+    print(big.get(0)); print(" "); print(big.get(255)); print(" ");
+    print(big.get(2999)); print(" "); print(big.get(3000)); print(" ");
+    print(big.capacity() >= 3000); print(" "); print(live() < 2000); print("\n");
+
+    // Bytes -> String 传 C 字符串
+    let text = Bytes::from_string("konlina");
+    let s = text.to_string();
+    print(strlen(s.as_str_ptr())); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("bytesgc", src);
+    assert_eq!(out, "3000 0 255 183 -1 true true\n7\n", "Bytes 扩容/GC/FFI 输出不符");
+    assert_eq!(code, 0);
+}

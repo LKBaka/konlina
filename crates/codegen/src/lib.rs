@@ -64,6 +64,22 @@ const RUNTIME_FNS: &[(&str, &[MirTy], MirTy)] = &[
     ("konlina_rt_str_cstr", &[MirTy::I64], MirTy::I64),
     ("konlina_rt_alloc", &[MirTy::I64, MirTy::I64, MirTy::I64], MirTy::I64),
     ("konlina_rt_cow_clone", &[MirTy::I64], MirTy::I64),
+    ("konlina_rt_bytes_new", &[], MirTy::I64),
+    ("konlina_rt_bytes_with_capacity", &[MirTy::I32], MirTy::I64),
+    ("konlina_rt_bytes_from_string", &[MirTy::I64], MirTy::I64),
+    ("konlina_rt_bytes_to_string", &[MirTy::I64], MirTy::I64),
+    ("konlina_rt_bytes_len", &[MirTy::I64], MirTy::I32),
+    ("konlina_rt_bytes_capacity", &[MirTy::I64], MirTy::I32),
+    ("konlina_rt_bytes_get", &[MirTy::I64, MirTy::I32], MirTy::I32),
+    ("konlina_rt_bytes_set", &[MirTy::I64, MirTy::I32, MirTy::I32], MirTy::Unit),
+    ("konlina_rt_bytes_push", &[MirTy::I64, MirTy::I32], MirTy::I64),
+    ("konlina_rt_bytes_slice", &[MirTy::I64, MirTy::I32, MirTy::I32], MirTy::I64),
+    (
+        "konlina_rt_bytes_memcpy",
+        &[MirTy::I64, MirTy::I32, MirTy::I64, MirTy::I32, MirTy::I32],
+        MirTy::Unit,
+    ),
+    ("konlina_rt_bytes_from_buf", &[MirTy::I64, MirTy::I64], MirTy::I64),
 ];
 
 fn cl_ty(t: MirTy) -> Option<Type> {
@@ -75,7 +91,9 @@ fn cl_ty(t: MirTy) -> Option<Type> {
         MirTy::Char => Some(types::I32),
         MirTy::Unit => None,
         // 堆对象统一为指针
-        MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum | MirTy::Tuple => Some(types::I64),
+        MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum | MirTy::Tuple | MirTy::Bytes => {
+            Some(types::I64)
+        }
     }
 }
 
@@ -659,7 +677,7 @@ impl<'a> BodyGen<'a> {
                 }
             },
             MirTy::Unit => Err(CodegenError::new("Unit 不支持二元运算")),
-            MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum | MirTy::Tuple => {
+            MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum | MirTy::Tuple | MirTy::Bytes => {
                 Err(CodegenError::new("复合类型应通过运行时调用完成二元运算"))
             }
         }

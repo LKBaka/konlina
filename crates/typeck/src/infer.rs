@@ -253,6 +253,27 @@ impl Inferencer {
             "print".into(),
             Scheme { vars: vec![0], ty: Ty::Fun(vec![t], Box::new(Ty::unit())) },
         );
+        // Bytes 是内建的可增长字节缓冲区类型（原语），构造器在此注册。
+        let bytes_ty = Ty::Con("Bytes".into());
+        self.globals.insert(
+            "Bytes::new".into(),
+            Scheme::mono(Ty::Fun(Vec::new(), Box::new(bytes_ty.clone()))),
+        );
+        self.globals.insert(
+            "Bytes::with_capacity".into(),
+            Scheme::mono(Ty::Fun(vec![Ty::int()], Box::new(bytes_ty.clone()))),
+        );
+        self.globals.insert(
+            "Bytes::from_string".into(),
+            Scheme::mono(Ty::Fun(vec![Ty::string()], Box::new(bytes_ty.clone()))),
+        );
+        self.globals.insert(
+            "Bytes::from_buf".into(),
+            Scheme::mono(Ty::Fun(
+                vec![Ty::Con("i64".into()), Ty::Con("i64".into())],
+                Box::new(bytes_ty),
+            )),
+        );
 
         // 内建枚举 Option / Result
         self.register_enum(
@@ -1926,6 +1947,31 @@ impl Inferencer {
 
     fn builtin_con_method(&mut self, type_name: &str, name: &str) -> Option<Ty> {
         match (type_name, name) {
+            // Bytes：GC 托管的可增长字节缓冲区原语
+            ("Bytes", "len") | ("Bytes", "capacity") => {
+                Some(Ty::Fun(Vec::new(), Box::new(Ty::int())))
+            }
+            ("Bytes", "get") => Some(Ty::Fun(vec![Ty::int()], Box::new(Ty::int()))),
+            ("Bytes", "set") => {
+                Some(Ty::Fun(vec![Ty::int(), Ty::int()], Box::new(Ty::unit())))
+            }
+            ("Bytes", "push") => Some(Ty::Fun(vec![Ty::int()], Box::new(Ty::unit()))),
+            ("Bytes", "slice") => Some(Ty::Fun(
+                vec![Ty::int(), Ty::int()],
+                Box::new(Ty::Con("Bytes".into())),
+            )),
+            ("Bytes", "memcpy") => Some(Ty::Fun(
+                vec![
+                    Ty::int(),
+                    Ty::Con("Bytes".into()),
+                    Ty::int(),
+                    Ty::int(),
+                ],
+                Box::new(Ty::unit()),
+            )),
+            ("Bytes", "to_string") => {
+                Some(Ty::Fun(Vec::new(), Box::new(Ty::string())))
+            }
             ("String", "len") => Some(Ty::Fun(Vec::new(), Box::new(Ty::int()))),
             // 返回指向 NUL 结尾字节的原始地址；可传给 `extern "C"` 的 i64 指针形参
             ("String", "as_str_ptr") => Some(Ty::Fun(
@@ -2048,7 +2094,7 @@ fn resolve_hty(t: &HType, vars: &HashMap<String, Ty>) -> Ty {
                     // `()` 与 `Unit` 统一为 Tuple([])，避免 `Ok(())` 与 `Result<Unit, E>` 不一致
                     "Unit" => Ty::unit(),
                     "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32"
-                    | "f64" | "bool" | "char" | "String" => Ty::Con(name),
+                    | "f64" | "bool" | "char" | "String" | "Bytes" => Ty::Con(name),
                     _ => Ty::App(name, Vec::new()),
                 }
             } else {

@@ -1,0 +1,34 @@
+// Bytes 原语示例：GC 托管的可增长字节缓冲区（push / slice / memcpy / to_string）。
+//
+// 编译运行（项目根目录）：
+//   target\release\konlinac.exe examples\bytes_demo.kon -o bytes_demo.exe
+//   .\bytes_demo.exe
+//
+// 预期输出：
+//   len=5 text=hello
+//   push=7 text=hello!!
+//   copy=hello!!? orig=hello!!
+//   slice=ell
+//   patched=hElLo
+
+fn main() -> i32 {
+    let b = Bytes::from_string("hello");
+    print("len="); print(b.len()); print(" text="); print(b.to_string()); print("\n");
+
+    b.push(33); // '!'
+    b.push(33);
+    print("push="); print(b.len()); print(" text="); print(b.to_string()); print("\n");
+
+    let c = b;
+    c.push(63); // '?'（值语义：写时复制，不影响 b）
+    print("copy="); print(c.to_string()); print(" orig="); print(b.to_string()); print("\n");
+
+    let sl = b.slice(1, 4);
+    print("slice="); print(sl.to_string()); print("\n");
+
+    let d = Bytes::from_string("hallo");
+    d.set(1, 69); // 'E'
+    d.set(3, 76); // 'L'
+    print("patched="); print(d.to_string()); print("\n");
+    0
+}

@@ -76,6 +76,7 @@ fn is_builtin_type(name: &str) -> bool {
             | "bool"
             | "char"
             | "String"
+            | "Bytes"
             | "Unit"
             | "Never"
             | "List"
@@ -111,6 +112,19 @@ fn normalize_builtin_variant_path(path: &[String]) -> Option<Vec<String>> {
         _ => return None,
     };
     Some(vec![root.to_string(), variant.to_string()])
+}
+
+/// 内建类型的关联函数路径（例如 `Bytes::new`），直接允许作为全局项解析。
+fn normalize_builtin_assoc_path(path: &[String]) -> Option<Vec<String>> {
+    if path.len() == 2 && path[0] == "Bytes" {
+        match path[1].as_str() {
+            "new" | "with_capacity" | "from_string" | "from_buf" => {
+                return Some(path.to_vec());
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn join_path(module: &[String], name: &str) -> String {
@@ -187,6 +201,9 @@ impl<'a> LowerCtx<'a> {
 
     /// 值位置的路径解析：返回 Global / External；局部变量由调用方先查找。
     fn resolve_value_path(&self, path: &[String], span: Span) -> LResult<Resolved> {
+        if let Some(p) = normalize_builtin_assoc_path(path) {
+            return Ok(Resolved::Global(p));
+        }
         let is_single = path.len() == 1;
         match self.table.resolve_path(&self.module, path) {
             ResolveOutcome::Found(e) => Ok(Resolved::Global(e.canonical)),

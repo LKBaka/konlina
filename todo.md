@@ -20,7 +20,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 当前可编译的语言子集：`i32/i64/f64/bool/char/Unit`、String、struct、enum（含 Option/Result）、List、元组、`&T`（堆对象引用）；函数/方法（含递归、泛型函数按调用点单态化）、`let`/赋值、算术/比较/逻辑（含短路）、`if/else`、`while`/`loop`/`break`/`continue`、结构体/枚举/元组/List/字符串字面量模式 `match`（含嵌套模式、守卫、or-pattern）、`print(...)`（标量与 String）、`sqrt`、`len(List/String)`、`gc_collect`/`gc_live`、`extern "C"` 外部函数声明与调用、`return`。  
 `konlinac examples/demo.kon -o demo.exe` 产出可运行原生 exe（约 170KB，链接 Rust 运行时后单文件）。
 
-测试基线：`cargo test --workspace` 114 项全过（9 lexer + 15 parser + 8 module + 19 infer + 20 semantic + 14 mir + 23 e2e + 5 runtime GC + 1 doc），`cargo check --workspace --all-targets` 无警告。
+测试基线：`cargo test --workspace` 121 项全过（9 lexer + 15 parser + 8 module + 19 infer + 20 semantic + 15 mir + 25 e2e + 5 runtime GC + 4 runtime Bytes + 1 doc），`cargo check --workspace --all-targets` 无警告。
 
 标准库目录 `std/` 已建立骨架（`std/mod.kon` + math/string/fs/json/config），通过 `use std::...` 自动加载；`--std <dir>` 或 `KONLINA_STD` 可显式指定标准库根。
 
@@ -258,3 +258,22 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - **`len`**：移除全局多态 `len()` 内建；统一改用已有原始方法 `List.len()` / `String.len()`（std/string 原来就用 `.len()`），更新 `examples/showcase.kon`、MIR 测试与端到端测试。
 - **占位清理**：删除 `read`（旧文件读占位，真实读取用 `std::fs::read`）、`map` / `sum` 自由全局与 `List::map` / `List::sum` 的假类型占位；`examples/tour.kon` 的 `.map().sum()` 链改为 `.len()` 示例；`infers_method_chain_with_closure` 改为 `infers_len_method_on_list_and_string`。
 - **验证**：workspace 114 项测试全过、无警告；新增 semantic 测试 `std_capabilities_are_not_builtin_globals`（未引入 std 时 `sqrt/len/gc_collect/gc_live/error/read/map/sum` 全部报未绑定标识符）；`examples/demo.kon`（改用 `(2.0).sqrt()`）、`examples/showcase.kon`（改用 `use std::gc::{collect, live}` 与 `l.len()`）、`examples/tour.kon --check`、`std/fs/json/config/io` 全部实测通过；`stdlib_modules_compile_and_run` 增加 `std::math::sqrt(81.0) = 9` 校验。
+
+
+---
+
+## Bytes 底层字节缓冲区原语（2026-12-20 晚续 10）
+
+- **定位**：GC 托管、可增长、值语义（写时复制）的字节缓冲区原语，作为 String / Vec 的底层存储基础；编译器只保留 `Bytes` 类型与少量原语方法，不引入更多 builtin 函数。
+- **GC 对象布局**：
+  - 外层 `KIND_BYTES`：16 字节头 + 24 字节载荷（`len: u64`、`capacity: u64`、`data: *mut Buf`）；外层指针稳定，扩容只替换内层缓冲，GC 通过外层槽位里的缓冲基址追踪内层对象。
+  - 内层 `KIND_BYTES_BUF`：16 字节头（`aux = capacity`）+ `capacity` 字节原始数据；标记扫描遇到该 kind 跳过载荷（随机字节不当作指针）。
+  - `gc::clone_object` 对 `KIND_BYTES` 深拷贝（外层 + 内层缓冲），确保 CoW 后不共享数据区；普通复合对象仍走原有浅拷贝逻辑。
+- **运行时导出（12 个）**：`konlina_rt_bytes_new` / `with_capacity` / `from_buf` / `from_string` / `to_string` / `len` / `capacity` / `get` / `set` / `push` / `slice` / `memcpy`；已加入 `force_link`（34 项）与 codegen `RUNTIME_FNS`。
+- **语言层 API（内建 `Bytes` 类型，`MirTy::Bytes` = I64 指针）**：
+  - 构造：`Bytes::new()`、`Bytes::with_capacity(n)`、`Bytes::from_string(s)`、`Bytes::from_buf(ptr_i64, len_i64)`
+  - 读/长度：`len()`、`capacity()`、`get(i) -> i32`（越界 -1）、`slice(start, end) -> Bytes`（自动截断，保证 start <= end）、`to_string() -> String`
+  - 写（原地语义 + CoW）：`push(v: i32)`（低 8 位）、`set(i, v)`、`memcpy(dst_off, src: Bytes, src_off, count)`；支持 src==dst 与重叠（先快照源字节），写入超出长度时自动扩展并对空洞补 0
+  - `push/set/memcpy` 的接收者必须是变量：值语义局部在写点先 `konlina_rt_cow_clone`（深拷贝）再原地写；`&Bytes` 参数或 `&b` 标记的别名局部共享原地修改（外层指针稳定，扩容不影响引用方）。
+- **验证**：workspace 121 项全过、无警告。新增运行时 4 项（push/get/set/grow/slice、memcpy 重叠与空洞、string 往返、GC 保活内层缓冲 + cow_clone 深拷贝隔离）、MIR 1 项（构造器/方法调用降级与 `&Bytes` 不克隆）、e2e 2 项（原生 exe 值语义/引用语义/切片/截断；3000 次 push 扩容 + GC 后数据完好 + Bytes→String 传 `strlen`）；`examples/bytes_demo.kon` 实测输出 `len=5 text=hello / push=7 text=hello!! / copy=hello!!? orig=hello!! / slice=ell / patched=hElLo`。
+- **边界**：`push/set/memcpy` 接收者仅支持局部变量（字段/索引接收者暂不支持）；Bytes 每字节按 i32 传参低 8 位使用；容量增长用 `max(need, cap*2, 8)`；仍为标注量无 refcount，值语义写点一律深拷贝（与现有 CoW 策略一致，后续可做共享判定优化）。下一步可基于 Bytes 做 `Vec<u8>`/字符串重写与更通用的元素槽 `Vec<T>` 原语。
