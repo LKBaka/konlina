@@ -167,30 +167,3 @@ pub extern "C" fn konlina_rt_raw_alloc_traced(size: i64) -> *mut u8 {
     let obj = gc::alloc_object(gc::KIND_RAW_TRACED, n as u64, n);
     unsafe { obj.add(gc::HEADER_SIZE) }
 }
-
-/// 强制链接器把全部运行时导出符号拉入最终可执行文件（供入口 shim 调用）。
-#[allow(function_casts_as_integer)]
-pub fn force_link() {
-    let refs: [usize; 19] = [
-        konlina_rt_print_i32 as usize,
-        konlina_rt_print_i64 as usize,
-        konlina_rt_print_f64 as usize,
-        konlina_rt_print_bool as usize,
-        konlina_rt_print_char as usize,
-        konlina_rt_print_unit as usize,
-        konlina_rt_sqrt as usize,
-        konlina_rt_alloc as usize,
-        konlina_rt_cow_clone as usize,
-        konlina_rt_gc_collect as usize,
-        konlina_rt_gc_live as usize,
-        konlina_rt_lit_bytes as usize,
-        konlina_rt_print_cstr as usize,
-        konlina_rt_abs_i32 as usize,
-        konlina_rt_lerp as usize,
-        konlina_rt_input_line as usize,
-        konlina_rt_read_all as usize,
-        konlina_rt_raw_alloc as usize,
-        konlina_rt_raw_alloc_traced as usize,
-    ];
-    std::hint::black_box(refs);
-}

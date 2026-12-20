@@ -1,7 +1,7 @@
 //! Konlina 代码生成后端：MIR → Cranelift IR → 目标文件字节。
 //!
-//! - 每个 Konlina 函数导出为 `konlina_fn_<name>`，`main` 导出为 `konlina_main`（供入口 shim 调用）；
-//! - 运行时函数以 `konlina_rt_*` 导入符号形式引用，最终由 `konlina-runtime` 静态库解析；
+//! - 每个 Konlina 函数导出为 `konlina_fn_<name>`，`main` 导出为 `konlina_main`（直接链接时作为入口）；
+//! - 运行时函数以 `konlina_rt_*` 导入符号形式引用，最终由 `konlina-runtime` staticlib 解析；
 //! - 字符串字面量放进只读数据段，打印时传指针 + 长度。
 
 use std::collections::HashMap;
@@ -258,6 +258,54 @@ pub fn emit_object(module: &MirModule) -> CResult<Vec<u8>> {
 
     let product = obj.finish();
     product.emit().map_err(|e| CodegenError::new(format!("生成目标文件失败：{}", e)))
+}
+
+/// 生成仅含 C 入口桩 `main() -> i32` 的目标文件：调用 `konlina_main` 并返回其结果。
+/// 供直接链接使用（Linux 等通过 CRT `crt1.o` 启动、需要 `main` 符号的平台）。
+pub fn emit_entry_stub() -> CResult<Vec<u8>> {
+    let mut flags = settings::builder();
+    flags
+        .set("use_colocated_libcalls", "false")
+        .map_err(|e| CodegenError::new(e.to_string()))?;
+    flags
+        .set("is_pic", "false")
+        .map_err(|e| CodegenError::new(e.to_string()))?;
+    flags
+        .set("opt_level", "speed")
+        .map_err(|e| CodegenError::new(e.to_string()))?;
+    let isa = cranelift_native::builder()
+        .map_err(|e| CodegenError::new(format!("无法初始化本机目标架构：{}", e)))?
+        .finish(settings::Flags::new(flags))
+        .map_err(|e| CodegenError::new(format!("无法初始化目标架构：{}", e)))?;
+    let call_conv = isa.default_call_conv();
+
+    let mut obj = ObjectModule::new(
+        ObjectBuilder::new(isa, "konlina_entry", cranelift_module::default_libcall_names())
+            .map_err(me)?,
+    );
+    let mut sig = Signature::new(call_conv);
+    sig.returns.push(AbiParam::new(types::I32));
+    let main_id = obj.declare_function("main", Linkage::Export, &sig).map_err(me)?;
+    let target_id = obj.declare_function("konlina_main", Linkage::Import, &sig).map_err(me)?;
+
+    let mut ctx = obj.make_context();
+    ctx.func.signature = sig;
+    let mut fbctx = FunctionBuilderContext::new();
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+        let block = b.create_block();
+        b.append_block_params_for_function_params(block);
+        b.switch_to_block(block);
+        let callee = obj.declare_func_in_func(target_id, b.func);
+        let call = b.ins().call(callee, &[]);
+        let res = b.inst_results(call)[0];
+        b.ins().return_(&[res]);
+        b.seal_block(block);
+    }
+    obj.define_function(main_id, &mut ctx).map_err(me)?;
+    obj.clear_context(&mut ctx);
+    let product = obj.finish();
+    product.emit().map_err(|e| CodegenError::new(format!("生成入口目标文件失败：{}", e)))
 }
 
 // ----------------------------------------------------------------------

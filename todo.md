@@ -84,7 +84,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - [ ] 体积目标：总 exe ≤5MB，核心运行时 1–3MB（当前 demo exe ≈170KB，Release 构建可进一步压缩）
 - [x] `extern "C"` 外部函数声明与调用首版：块声明/单项声明、模块内 `pub extern` 与 `use` 别名、C ABI 签名（标量/堆对象指针映射）、MIR `MirExtern`（只导入实际调用到的符号）、Cranelift 原始符号 Import 与运行时导出符号去重复用；默认链接系统 C 运行时（Linux GNU 显式追加 `-lm -lc -lpthread -ldl -lrt` 走 glibc/libm，Windows 走 rustc 默认 UCRT）；`String.as_str_ptr()` 返回 NUL 结尾 C 字节指针（String 载荷尾部保留 `\0`，供 `extern "C"` 的 i64 指针形参直接使用）；标量 `as` 转换（i32/i64/f64/bool/char）；内建 `error(String) -> Error`（堆对象承载消息，供 `Result Err`）；`konlina_rt_str_from_buf(ptr,len)->String`；非移动 GC 保证跨 FFI 指针稳定
 - [ ] FFI 进阶：`#[link]`/系统库链接、C 字符串与裸指针类型、结构体按 C 布局传参、回调函数指针
-- [ ] 独立分发：`konlinac` 不再依赖宿主 `rustc` 做最终链接（直接调 `rust-lld`/`link.exe` + 系统 CRT）
+- [x] 独立分发：`konlinac` 不再依赖宿主 `rustc` 做最终链接（直接调 `rust-lld`/`link.exe` + 系统 CRT）
 
 ## 五、标准库与包管理
 
@@ -327,3 +327,19 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - **标准库自动加载**：源码 token 中出现字符串字面量、`String` 标识符或 `std::` 路径时自动注入 `std` 根模块；`compile_object` / `check_source` 源码字符串入口也会在解析后按搜索路径注入 std（保留多语法错误恢复行为）；std 搜索新增当前目录祖先。
 - **迁移调用点**：`std::bytes::to_string` 与 `std::fs::read` 改用 `std::string::from_buf`；`std/io` 的 extern 返回类型仍为 String（ABI 同为指针）。
 - **验证**：workspace 124 项测试全过（新增 e2e `std_string_methods_operators_and_gc_survival`；重写 runtime 字面量字节块/GC 测试与 MIR 字符串降级断言），`cargo check --workspace --all-targets` 无警告；`examples/ffi.kon` 与 `examples/vec_demo.kon` 实测输出正常。
+
+
+---
+
+## 独立链接：直接调用平台链接器（2026-12-20 晚续 13）
+
+- **不再生成 Rust 入口 shim，运行时链接完全不调用 `rustc`**：
+  - `crates/runtime/Cargo.toml` 增加 `crate-type = ["rlib", "staticlib"]`，Cargo 构建时同时产出 `konlina_runtime*.lib/.a`（内含运行时与 Rust std/compiler-builtins，供最终直接链接）。
+  - `crates/konlinac/build.rs` 在构建期记录 `RUSTC` 工具链的 sysroot 与 host triple（`KONLINA_RUST_SYSROOT`/`KONLINA_RUST_HOST`），供运行时定位随工具链附带的 lld；运行期不再调用 `rustc`。
+  - 重写 `crates/konlinac/src/link.rs`：
+    - **Windows**：调用工具链自带的 `gcc-ld/lld-link.exe`（或 `rust-lld -flavor link`，回退 MSVC `link.exe`），`/SUBSYSTEM:CONSOLE /ENTRY:konlina_main` 直接以 `konlina_main` 为 PE 入口；自动探测 Windows SDK（`um/{arch}` + `ucrt/{arch}`）与 MSVC 库目录（优先 `vswhere.exe`，扫描 `VC/Tools/MSVC/*/lib/{arch}`），链接 `kernel32/ntdll/userenv/ws2_32/dbghelp/vcruntime/ucrt/msvcrt`。
+    - **Linux**：调用 `ld.lld`/`rust-lld -flavor gnu` + glibc CRT（`crt1.o/crti.o/crtbegin.o/crtn.o/crtend.o`、动态链接器、`-lc -lm -lpthread -ldl -lrt -lgcc_s -lgcc -lutil`）；由 `konlina_codegen::emit_entry_stub()` 用 Cranelift 额外生成极小 `main() -> i32` 入口桩对象（调用 `konlina_main`）。（Linux 分支在本机 Windows 环境未实测运行，仅完成实现。）
+    - 运行时静态库查找支持 exe 旁/`deps`、workspace target、`CARGO_TARGET_DIR` 与当前目录祖先；环境变量覆盖：`KONLINA_RUNTIME_LIB`、`KONLINA_LINKER`、`KONLINA_MSVC_LIB`、`KONLINA_SDK_UM_LIB`/`KONLINA_SDK_UCRT_LIB`、`KONLINA_RUST_SYSROOT`。
+  - 删除运行时 `force_link()`：codegen 针对 `RUNTIME_FNS` 的导入声明会让静态库自动拉取所需成员，不再需要强制拉入全部符号。
+  - codegen 新增 `emit_entry_stub()`（Windows 路径不使用，供 Linux CRT 启动用）。
+- **验证**：workspace 124 项测试全过（在 Windows 上直接 lld-link 链接并运行全部 e2e，包含 std::fs/std::io/std::gc/std::String/Vec/Bytes、extern C 默认系统库等）；`cargo check --workspace --all-targets` 无警告；`examples/demo.kon`、`examples/ffi.kon` 直接链接输出正常（debug exe 约 254KB）。

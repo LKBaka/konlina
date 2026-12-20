@@ -3,4 +3,7 @@ name = "konlina-runtime"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Konlina 静态内嵌运行时（首版：标量打印与数学函数）"
+description = "Konlina 静态运行时（GC/堆对象/打印/原始字节原语，供 direct link 静态链接）"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
