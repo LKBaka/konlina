@@ -1,0 +1,26 @@
+// 控制台输入示例：input() 读一行（去掉行尾换行），read_all() 读到 EOF。
+//
+// 编译（项目根目录）：
+//   target\release\konlinac.exe examples\input_demo.kon -o input_demo.exe
+// 运行（在命令行里把三行文本通过标准输入喂给程序）：
+//   input_demo.exe < input.txt
+// 其中 input.txt 内容为：
+//   Ada
+//   Grace
+//   rest line
+// 预期输出：
+//   name? hello, Ada
+//   line2: Grace
+//   rest: rest line
+
+use std::io::{read_line, prompt};
+
+fn main() -> i32 {
+    let name = prompt("name? ");
+    print("hello, "); print(name); print("\n");
+    let second = read_line();
+    print("line2: "); print(second); print("\n");
+    let rest = read_all();
+    print("rest: "); print(rest); print("\n");
+    0
+}

@@ -5,3 +5,4 @@ pub mod string;
 pub mod fs;
 pub mod json;
 pub mod config;
+pub mod io;

@@ -66,6 +66,8 @@ const RUNTIME_FNS: &[(&str, &[MirTy], MirTy)] = &[
     ("konlina_rt_cow_clone", &[MirTy::I64], MirTy::I64),
     ("konlina_rt_gc_collect", &[], MirTy::Unit),
     ("konlina_rt_gc_live", &[], MirTy::I32),
+    ("konlina_rt_input_line", &[], MirTy::I64),
+    ("konlina_rt_read_all", &[], MirTy::I64),
 ];
 
 fn cl_ty(t: MirTy) -> Option<Type> {

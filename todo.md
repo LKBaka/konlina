@@ -20,7 +20,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 当前可编译的语言子集：`i32/i64/f64/bool/char/Unit`、String、struct、enum（含 Option/Result）、List、元组、`&T`（堆对象引用）；函数/方法（含递归、泛型函数按调用点单态化）、`let`/赋值、算术/比较/逻辑（含短路）、`if/else`、`while`/`loop`/`break`/`continue`、结构体/枚举/元组/List/字符串字面量模式 `match`（含嵌套模式、守卫、or-pattern）、`print(...)`（标量与 String）、`sqrt`、`len(List/String)`、`gc_collect`/`gc_live`、`extern "C"` 外部函数声明与调用、`return`。  
 `konlinac examples/demo.kon -o demo.exe` 产出可运行原生 exe（约 170KB，链接 Rust 运行时后单文件）。
 
-测试基线：`cargo test --workspace` 110 项全过（9 lexer + 15 parser + 8 module + 19 infer + 19 semantic + 14 mir + 20 e2e + 5 runtime GC + 1 doc），`cargo check --workspace --all-targets` 无警告。
+测试基线：`cargo test --workspace` 112 项全过（9 lexer + 15 parser + 8 module + 19 infer + 19 semantic + 14 mir + 22 e2e + 5 runtime GC + 1 doc），`cargo check --workspace --all-targets` 无警告。
 
 标准库目录 `std/` 已建立骨架（`std/mod.kon` + math/string/fs/json/config），通过 `use std::...` 自动加载；`--std <dir>` 或 `KONLINA_STD` 可显式指定标准库根。
 
@@ -91,7 +91,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - [x] `std/` 目录骨架与编译器标准库搜索路径：`std/mod.kon` 根与 `math/string/fs/json/config` 模块；搜索顺序 `--std` > `KONLINA_STD` > 入口文件祖先 `std/` > 当前目录 `std/` > 编译器可执行文件祖先 `std/`；源码出现 `std::` 路径时自动注入 `std` 模块树（未引用不注入），显式 `mod std;` 也可从搜索根定位；未找到时给明确诊断
 - [x] `std::math`（abs/min/max/clamp）、`std::string`（length/is_empty/concat/concat3）纯 Konlina 实现并可用于原生 exe
 - [x] `std::fs::read/write` 真实实现：通过 `extern "C"` 调 libc/CRT 的 `fopen/fseek/ftell/fread/fwrite/fclose/malloc/free` + `String.as_str_ptr()` + `konlina_rt_str_from_buf`；失败路径返回 `Err(error(msg))`
-- [ ] 标准库核心真实实现：网络、时间、正则；`std::json`/`std::config` 仍为占位实现（`std::fs` 已真实实现）
+- [x] 控制台输入：内建 `input() -> String`（读一行，去掉行尾 `\\n`/`\\r\\n`，EOF 返回空串）与 `read_all() -> String`（读到 EOF）；运行时 `konlina_rt_input_line` / `konlina_rt_read_all`；`std::io` 模块封装 `read_line/read_rest/prompt`\n- [ ] 标准库核心真实实现：网络、时间、正则；`std::json`/`std::config` 仍为占位实现（`std::fs` 已真实实现）
 - [ ] 包仓库：SQLite、HTTP server 等扩展包
 - [ ] `kongo`：类 cargo 的包管理器（`kongo.toml`、依赖解析、锁文件、中心仓库）
 
@@ -236,3 +236,12 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - **真实 `std::fs`**：`std/fs.kon` 用 `extern "C"` 声明 `fopen/fseek/ftell/fread/fwrite/fclose/malloc/free` 与 `konlina_rt_str_from_buf`，用 `path.as_str_ptr()` / `"rb".as_str_ptr()` 传 C 字符串，用 `as i64` 处理指针/长度；`read` 失败返回 `Err(error(...))`，`write` 同理；`Ok(())` 返回 Unit。
 - **验证**：workspace 110 项全过、无警告；e2e `stdlib_modules_compile_and_run` 实测真实 write/read 临时文件（输出 `write-ok / hello std::fs| / missing-err`）；新增 e2e `scalar_casts_between_int_and_float`（输出 7/3/42/2.5/15）；runtime 新增 `string_from_buf` 测试；`examples/std_demo.kon` 更新为先写 `std_demo_tmp.txt` 再读并输出（实测后清理临时文件）。
 - **注意**：`std/fs` 的 `fseek(offset)` / `ftell` 按 64 位 long/size_t 假设（Windows long 为 32 位但成功路径小文件可用；错误路径值可能不准确，待平台抽象）；`std::json`/`config` 仍占位。
+
+
+### 控制台输入 `input()` / `read_all()`（2026-12-20 晚续 8）
+
+- **内建**：`input() -> String` 读取标准输入一行并去掉行尾 `\n` / `\r\n`（EOF 或读取失败返回空 String）；`read_all() -> String` 读取 stdin 剩余内容到 EOF（保留原始换行）。均无参数；传参会在 MIR 报错。
+- **运行时**：`crates/runtime/src/lib.rs` 新增 `konlina_rt_input_line()` / `konlina_rt_read_all()`（`std::io::stdin().read_line/read_to_string` + `konlina_rt_str_from_buf` 构造 GC String），纳入 `force_link`（22 项）。
+- **typeck/MIR/codegen**：`register_builtins` 注册两个无参 `() -> String` 全局；`BUILTIN_FNS` 白名单加入 `input`/`read_all`；MIR `lower_call` 直接降级为运行时调用；codegen `RUNTIME_FNS` 增加两项返回 `I64` 指针。
+- **std**：新增 `std/io.kon`（`read_line`、`read_rest`、`prompt(question)` 先打印再读行），`std/mod.kon` 导出 `io`。
+- **验证**：全 workspace 112 项测试通过、无警告。新增 e2e `reads_console_input_lines_and_rest`（管道喂入多行，校验 `input` 去换行、`read_all` 保留原始内容、EOF 返回空串）与 `std_io_read_line_and_prompt`（`use std::io::{read_line, prompt}`）；`examples/input_demo.kon` 用重定向 stdin 实测输出正确。注意：当前按 UTF-8 文本读取（`read_line`），非 UTF-8 字节会读取失败返回空串；Windows/POSIX 换行均已通过 `trim_end_matches(['\r','\n'])` 处理。

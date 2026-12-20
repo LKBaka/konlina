@@ -646,3 +646,94 @@ fn main() -> i32 {
     assert_eq!(out, "3\n11\n0\n12\n", "as_str_ptr 传给 strlen 的结果不符");
     assert_eq!(code, 0);
 }
+
+fn run_exe_with_stdin(exe: &std::path::Path, input: &str) -> std::process::Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    for _ in 0..30 {
+        let mut child = match Command::new(exe)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(Duration::from_millis(150));
+                continue;
+            }
+            Err(e) => panic!("无法运行 {}: {}", exe.display(), e),
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(input.as_bytes());
+        }
+        match child.wait_with_output() {
+            Ok(out) => return out,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Err(e) => panic!("等待 {} 失败: {}", exe.display(), e),
+        }
+    }
+    panic!("无法运行 {}", exe.display());
+}
+
+#[test]
+fn reads_console_input_lines_and_rest() {
+    let dir = unique_dir("input");
+    let exe = dir.join("prog.exe");
+    let src = r#"
+fn main() -> i32 {
+    let name = input();
+    let age = input();
+    print("hello "); print(name); print("\n");
+    print("age="); print(age); print("\n");
+    let rest = read_all();
+    print("rest="); print(rest); print("\n");
+    let eof = input();
+    print("eof_len="); print(eof.len()); print("\n");
+    0
+}
+"#;
+    konlinac::build_executable(src, &exe).unwrap_or_else(|e| panic!("构建失败:\n{}", e));
+    let out = run_exe_with_stdin(&exe, "Konlina\n42\nlineA\nlineB\n");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert_eq!(
+        stdout,
+        "hello Konlina\nage=42\nrest=lineA\nlineB\n\neof_len=0\n",
+        "控制台输入输出不符"
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn std_io_read_line_and_prompt() {
+    let dir = unique_dir("stdio");
+    let main_path = dir.join("main.kon");
+    fs::write(
+        &main_path,
+        r#"
+use std::io::{read_line, prompt};
+fn main() -> i32 {
+    let a = prompt("name? ");
+    let b = read_line();
+    print("hi "); print(a); print(" / "); print(b); print("\n");
+    0
+}
+"#,
+    )
+    .unwrap();
+    let exe = dir.join("prog.exe");
+    let cfg = konlina_syntax::LoaderConfig { std_dir: Some(workspace_std_dir()) };
+    konlinac::build_executable_file_with_config(&main_path, &exe, &cfg)
+        .unwrap_or_else(|e| panic!("build failed: {}", e));
+    let out = run_exe_with_stdin(&exe, "Ada\nGrace\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "name? hi Ada / Grace\n",
+        "std::io 输出不符"
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let _ = fs::remove_dir_all(&dir);
+}

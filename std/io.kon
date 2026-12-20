@@ -1,0 +1,13 @@
+// 标准库：控制台输入辅助（底层由运行时内建 `input()` / `read_all()` 提供）。
+pub fn read_line() -> String {
+    input()
+}
+
+pub fn read_rest() -> String {
+    read_all()
+}
+
+pub fn prompt(question: String) -> String {
+    print(question);
+    input()
+}

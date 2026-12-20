@@ -7,7 +7,7 @@
 
 pub mod gc;
 
-use std::io::Write;
+use std::io::{Read, Write};
 
 fn write_out(s: &str) {
     let mut out = std::io::stdout().lock();
@@ -195,10 +195,28 @@ pub extern "C" fn konlina_rt_str_len(ptr: *const u8) -> i32 {
     gc::object_len(ptr) as i32
 }
 
+/// 控制台输入：读取一行（不含行尾 `\n` / `\r\n`），EOF 或读取失败时返回空 String。
+#[no_mangle]
+pub extern "C" fn konlina_rt_input_line() -> *mut u8 {
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    let bytes = line.trim_end_matches(['\r', '\n']).as_bytes();
+    konlina_rt_str_from_buf(bytes.as_ptr(), bytes.len() as i64)
+}
+
+/// 控制台输入：读取 stdin 剩余的全部内容到 EOF。
+#[no_mangle]
+pub extern "C" fn konlina_rt_read_all() -> *mut u8 {
+    let mut buf = String::new();
+    let _ = std::io::stdin().read_to_string(&mut buf);
+    let bytes = buf.as_bytes();
+    konlina_rt_str_from_buf(bytes.as_ptr(), bytes.len() as i64)
+}
+
 /// 强制链接器把全部运行时导出符号拉入最终可执行文件（供入口 shim 调用）。
 #[allow(function_casts_as_integer)]
 pub fn force_link() {
-    let refs: [usize; 20] = [
+    let refs: [usize; 22] = [
         konlina_rt_print_i32 as usize,
         konlina_rt_print_i64 as usize,
         konlina_rt_print_f64 as usize,
@@ -219,6 +237,8 @@ pub fn force_link() {
         konlina_rt_lerp as usize,
         konlina_rt_str_cstr as usize,
         konlina_rt_str_from_buf as usize,
+        konlina_rt_input_line as usize,
+        konlina_rt_read_all as usize,
     ];
     std::hint::black_box(refs);
 }
