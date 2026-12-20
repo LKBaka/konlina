@@ -1,0 +1,143 @@
+// Konlina 示例：当前可编译为原生 exe 的语言特性巡览
+//
+// 在项目根目录 F:\softhdd\pl\konlina：
+//   cargo build --release -p konlinac
+//   target\release\konlinac.exe examples\showcase.kon -o showcase.exe
+//   showcase.exe
+//
+// 其他模式：
+//   konlinac examples\showcase.kon --check     只做类型检查
+//   konlinac examples\showcase.kon --tokens    只输出词法单元
+//   konlinac examples\showcase.kon --emit-obj  只生成目标文件
+//
+// 预期输出：
+//   sum=3
+//   1 100
+//   13 11
+//   12 12 0
+//   41 ok
+//   max=9 2.5
+//   3 1 2 20
+//   7 true
+//   42
+//   hi 5 6
+//   str 9
+//   19900 true
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+struct Boxed {
+    name: String,
+    p: Point,
+}
+
+enum Shape {
+    Circle(f64),
+    Rect { w: f64, h: f64 },
+    Empty,
+}
+
+impl Point {
+    fn new(x: i32, y: i32) -> Point {
+        Point { x: x, y: y }
+    }
+    fn sum(self: &Point) -> i32 {
+        self.x + self.y
+    }
+}
+
+// 泛型函数（按调用点单态化）
+fn id<T>(x: T) -> T {
+    x
+}
+
+fn max<T: Ord>(a: T, b: T) -> T {
+    if a > b { a } else { b }
+}
+
+struct Wrap<T> {
+    value: T,
+}
+
+fn unwrap<T>(w: Wrap<T>) -> T {
+    w.value
+}
+
+// &T：共享可变引用（不克隆，直接写堆对象）
+fn bump(p: &Point) -> i32 {
+    p.x = p.x + 10;
+    p.sum()
+}
+
+fn area(s: Shape) -> f64 {
+    match s {
+        Shape::Circle(r) => 3.0 * r * r,
+        Shape::Rect { w: ww, h: hh } => ww * hh,
+        Shape::Empty => 0.0,
+    }
+}
+
+fn main() -> i32 {
+    // 结构体 + 方法 + 值语义 CoW
+    let p = Point::new(1, 2);
+    print("sum="); print(p.sum()); print("\n");
+    let q = p;
+    q.x = 100;
+    print(p.x); print(" "); print(q.x); print("\n");
+
+    // 引用传入并原地修改 p
+    let a = bump(&p);
+    print(a); print(" "); print(p.x); print("\n");
+
+    // 枚举 / 具名变体 / 元组变体 + match
+    let c = Shape::Circle(2.0);
+    let r = Shape::Rect { w: 3.0, h: 4.0 };
+    let e = Shape::Empty;
+    print(area(c)); print(" "); print(area(r)); print(" "); print(area(e)); print("\n");
+
+    // 泛型函数（i32 / String / f64）
+    print(id(41)); print(" "); print(id("ok")); print("\n");
+    print("max="); print(max(3, 9)); print(" "); print(max(2.5, 1.5)); print("\n");
+
+    // List 字面量、下标读写、len、值语义 CoW
+    let l = [1, 2, 3];
+    print(len(l)); print(" "); print(l[0]); print(" ");
+    let l2 = l;
+    l2[1] = 20;
+    print(l[1]); print(" "); print(l2[1]); print("\n");
+
+    // 元组模式
+    let t = (7, true);
+    match t {
+        (num, flag) => { print(num); print(" "); print(flag); print("\n"); }
+    }
+
+    // Option（Some / None）
+    let o = Some(42);
+    match o { Some(v) => print(v), None => print(0) }
+    print("\n");
+
+    // 嵌套结构体字段 + 逐级 CoW 赋值
+    let b = Boxed { name: "hi", p: Point { x: 5, y: 6 } };
+    print(b.name); print(" "); print(b.p.x); print(" "); print(b.p.y); print("\n");
+    b.p.x = 9;
+
+    // 泛型结构体
+    let w = Wrap { value: "str" };
+    print(unwrap(w)); print(" "); print(b.p.x); print("\n");
+
+    // 循环分配后显式 GC：存活对象完好
+    let n = 0;
+    let i = 0;
+    while i < 200 {
+        let x = Point { x: i, y: i + 1 };
+        n = n + x.x;
+        i = i + 1;
+    }
+    gc_collect();
+    print(n); print(" "); print(gc_live() < 2000); print("\n");
+    0
+}
