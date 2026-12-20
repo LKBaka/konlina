@@ -249,3 +249,36 @@ fn cli_check_prints_warnings_for_unreachable_arm() {
     assert!(stderr.contains("warning:") && stderr.contains("不可达"), "{}", stderr);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn heap_strings_gc_and_concat_work_in_native_exe() {
+    let src = r#"
+fn main() -> i32 {
+    let a = "hello";
+    let b = " world";
+    let c = a + b;
+    print(c); print("\n");
+    print(c == "hello world"); print("\n");
+    print(c != "other"); print("\n");
+
+    let i = 0;
+    let total = 0;
+    while i < 300 {
+        let t = "tmp" + "str";
+        total = total + 1;
+        i = i + 1;
+    }
+    gc_collect();
+    let live = gc_live();
+    print("live<1000="); print(live < 1000); print("\n");
+    // 回收后仍存活的字符串必须内容完好
+    print(a + "!"); print("\n");
+    print(total); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run("heapstr", src);
+    let expected_prefix = "hello world\ntrue\ntrue\nlive<1000=true\nhello!\n300\n";
+    assert_eq!(out, expected_prefix, "字符串/GC 输出不符");
+    assert_eq!(code, 0);
+}

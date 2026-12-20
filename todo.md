@@ -20,7 +20,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 当前可编译的语言子集（标量核心）：`i32/i64/f64/bool/char/Unit`、函数（含递归）、`let`/赋值、算术/比较/逻辑（含短路）、`if/else`、`while`/`loop`/`break`/`continue`、字面量/`|`/守卫/绑定 `match`、`print(...)`、`sqrt(...)`、`return`。
 `konlinac examples/demo.kon -o demo.exe` 产出可运行原生 exe（约 170KB，链接 Rust 运行时后单文件）。
 
-测试基线：`cargo test --workspace` 87 项全过（9 lexer + 13 parser + 7 module + 19 infer + 19 semantic + 10 mir + 9 e2e + 1 doc），`cargo check --workspace --all-targets` 无警告。
+测试基线：`cargo test --workspace` 92 项全过（9 lexer + 13 parser + 7 module + 19 infer + 19 semantic + 11 mir + 10 e2e + 3 runtime GC + 1 doc），`cargo check --workspace --all-targets` 无警告。
 
 ---
 
@@ -58,7 +58,9 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - [x] 值表示（标量子集）：基本类型走 SSA 变量；`&T` 与 `T` 的机器表示统一留待堆对象阶段
 - [x] Cranelift 后端：函数签名、调用约定、字面量/算术/分支/循环/match 分支、函数调用、`print` 运行时调用、字符串只读数据
 - [x] 从 `konlinac` 产出可执行文件（rustc 入口 shim + `konlina-runtime` rlib 链接，单文件 exe）
-- [ ] 复合类型代码生成：struct/enum/String 值/List/元组与 `&T` 引用语义（依赖 GC 堆与对象布局）
+- [x] String 堆对象代码生成：字面量经运行时分配、`+` 拼接、`==`/`!=` 内容比较、打印（对象由 GC 托管）
+- [x] 复合类型后端布局与指令：`MirTy::{Str,List,Struct,Enum}` 统一指针；Alloc（16 字节头 + 8 字节槽）/ FieldGet / ListGet / EnumTag / CowFieldSet 的 Cranelift 代码生成
+- [ ] struct/enum/List/元组与 `&T` 引用语义的 MIR 降级（构造字面量、字段读写、索引、模式解构）
 - [ ] 泛型函数单态化（当前泛型函数跳过生成，调用处给诊断）
 - [ ] 闭包与函数值（当前不支持）
 - [ ] `?` / `??` / `?.` 与 `Result`/`Option` 的代码生成
@@ -68,10 +70,13 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 ## 四、运行时与 GC
 
 - [x] 运行时骨架：`konlina-runtime` 静态链接进 exe，无独立 DLL（首版：标量打印、sqrt）
-- [ ] 分代标记-清除 GC，非移动式（避免 FFI 地址失效）
+- [x] 非移动标记-清除 GC 首版：16 字节对象头 + 8 字节槽；阈值触发 + 显式 `gc_collect`；根扫描为保守式（线程栈 `[rsp, StackBase)`、callee-saved 寄存器快照、运行时根栈），堆内槽位保守追踪，对象地址终生不变（满足 FFI 前提）
+- [ ] 分代策略与精确栈映射安全点（当前单代 + 保守扫描）
 - [ ] GC 触发钩子：消息循环/空闲时触发，停顿目标 <1ms
-- [ ] 引用计数 + GC 共存，实现 CoW（struct/enum/String/集合：读共享、写复制）
-- [ ] 堆对象运行时（字符串拼接/比较、struct/enum 构造与字段访问、List 操作）
+- [x] 写时复制运行时与指令原语：`konlina_rt_cow_clone`（对象字节克隆）、MIR `CowFieldSet`、codegen 写前克隆并写回变量槽
+- [ ] 引用计数 + 共享判定：当前写点保守地一律克隆（语义正确，未省拷贝）；需精确引用计数/栈映射后只对共享对象复制，并在 MIR 暴露字段/集合写点
+- [x] 堆对象运行时（首版）：`konlina_rt_alloc`、String（字面量/拼接/相等/长度/打印）、`gc_collect` / `gc_live` 内建
+- [ ] struct/enum/List 运行时操作与语言层构造/字段/索引/模式解构
 - [ ] 体积目标：总 exe ≤5MB，核心运行时 1–3MB（当前 demo exe ≈170KB，Release 构建可进一步压缩）
 - [ ] FFI：外部函数声明与调用，配合非移动 GC 保证指针稳定
 - [ ] 独立分发：`konlinac` 不再依赖宿主 `rustc` 做最终链接（直接调 `rust-lld`/`link.exe` + 系统 CRT）
@@ -94,7 +99,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 
 ## 近期优先级建议
 
-1. **堆对象与 GC**：先冻结构布局 + 栈映射接口，再实现字符串/struct/enum/List 的分配与 CoW 写时复制
+1. **堆对象续作**：把 MIR 降级接到 struct/enum/List 的 Alloc/FieldGet/ListGet/EnumTag/CowFieldSet，开放字段赋值与枚举 `match` 解构；随后把保守 GC 换成精确栈映射 + 分代 + 引用计数型 CoW
 2. **泛型单态化**：按调用点具体类型生成 `fn name$T` 实例，打通 `max/identity` 等
 3. **闭包与函数值**：闭包转换 + 统一调用约定（与堆对象/GC 根报告一起设计）
 4. **错误处理糖**：`?` / `??` / `?.` 在 MIR 层展开为分支与提前返回
@@ -131,3 +136,15 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - **运算符**：算术 `Num`、排序比较专用 `Cmp`（具体类型仅数值/char 或用户 `Ord`/`Num` impl；泛型要求 `Ord`/`Num` 边界）、相等 `Eq`，在函数末尾按最终替换求解。
 - **刚性泛型**：泛型参数在函数体内实例化为 `Ty::Rigid(i)`，只与自身合一；`_`/缺省推断仍用 fresh 推导变量；`current_generics` 保存各泛型边界闭包用于约束判定。
 - **测试入口**：单段未绑定/私有/成员缺失在 typeck 降级测试；穷尽性/警告/约束/trait/回填在 `semantic_tests.rs`；多文件模块与多语法错误、CLI 警告输出在 `konlinac/tests/e2e_tests.rs`。
+
+
+---
+
+## 堆对象 / GC 首轮进度（2026-12-20 晚）
+
+- 运行时 `crates/runtime/src/gc.rs`：对象 = 16 字节头（kind/aux）+ 8 字节槽载荷；HashMap<addr,size> 管理，`alloc_zeroed`/`dealloc`；阈值（64KB 起、按存活字节翻倍）触发回收，`konlina_rt_gc_collect` 显式触发，`konlina_rt_gc_live` 返回存活对象数。
+- 根报告（保守）：Windows x64 下用 `GetCurrentThreadStackLimits` + 内联汇编保存/读取 rsp 与 callee-saved 寄存器（rbx/rbp/rsi/rdi/r12-r15），扫描 `[rsp, StackBase)` 与寄存器快照；字值只有命中已知对象起始地址才算根，随机数不会误解引用；堆内载荷槽位递归保守追踪；另有运行时显式根栈 `push_root/pop_roots` 保护运行时内部临时（如 concat 输入）。
+- 对象操作：`konlina_rt_alloc`、`str_from_lit`、`str_print`、`str_concat`、`str_eq`、`str_len`、`cow_clone`。
+- 语言/后端：`String + String` 拼接、`==`/`!=` 内容比较（类型层放宽 `Num` 约束仅对 String）、字符串字面量走 `MirRvalue::StrLit` → 运行时分配；`gc_collect()` / `gc_live()` 内建；`MirTy::{Str,List,Struct,Enum}` 均为 I64 指针；codegen 已实现 Alloc/FieldGet/ListGet/EnumTag/CowFieldSet/StrLit 及新运行时调用表。
+- 验证：runtime 3 项 GC/字符串/CoW 单测（不可达回收、栈引用保活、concat/eq/clone）；mir 11 项（新增 String/GC 降级测试）；e2e 新增原生 exe 测试：`hello world` 拼接、内容比较、循环分配 300 次后 `gc_collect` 对象存活完好、输出 `live<1000=true`。
+- 尚未接线：struct/enum/List 的 MIR 降级（后端指令已就绪）；CoW 写点（CowFieldSet）需字段赋值降级；精确栈映射/分代/引用计数优化留待后续。

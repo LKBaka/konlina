@@ -97,15 +97,36 @@ fn print_lowers_to_runtime_call() {
         .collect();
     assert_eq!(
         calls,
-        vec!["konlina_rt_print_str", "konlina_rt_print_i32", "konlina_rt_print_bool"]
+        vec!["konlina_rt_str_print", "konlina_rt_print_i32", "konlina_rt_print_bool"]
     );
 }
 
 #[test]
-fn rejects_heap_types_with_span() {
-    let err = mir("fn main() -> i32 { let s = \"hi\"; 0 }").unwrap_err();
-    assert!(err.message.contains("String"), "错误信息应指出不支持的 String 类型: {}", err.message);
+fn rejects_unsupported_types_with_span() {
+    let err = mir("fn main() -> i32 { let t = (1, 2); 0 }").unwrap_err();
+    assert!(err.message.contains("不支持类型"), "{}", err.message);
     assert!(err.span.line >= 1);
+}
+
+#[test]
+fn string_ops_and_gc_builtins_lower_to_runtime_calls() {
+    let src = "fn main() -> i32 { let a = \"x\"; let b = a + a; print(b == \"xx\"); gc_collect(); gc_live() }";
+    let m = mir(src).unwrap();
+    let f = &m.functions[0];
+    let calls: Vec<String> = f
+        .blocks
+        .iter()
+        .flat_map(|b| b.stmts.iter())
+        .filter_map(|s| match s {
+            MirStmt::Assign { value: MirRvalue::Call { func, .. }, .. } => Some(func.clone()),
+            MirStmt::Call { func, .. } => Some(func.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(calls.contains(&"konlina_rt_str_concat".to_string()), "{:?}", calls);
+    assert!(calls.contains(&"konlina_rt_str_eq".to_string()), "{:?}", calls);
+    assert!(calls.contains(&"konlina_rt_gc_collect".to_string()), "{:?}", calls);
+    assert!(calls.contains(&"konlina_rt_gc_live".to_string()), "{:?}", calls);
 }
 
 #[test]

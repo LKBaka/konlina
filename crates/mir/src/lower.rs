@@ -51,6 +51,7 @@ fn mir_ty(ty: &Ty, span: Span) -> MResult<MirTy> {
             "bool" => Ok(MirTy::Bool),
             "char" => Ok(MirTy::Char),
             "Unit" | "Never" => Ok(MirTy::Unit),
+            "String" => Ok(MirTy::Str),
             other => Err(err(
                 format!("代码生成尚不支持类型 `{}`（当前只支持标量类型）", other),
                 span,
@@ -210,13 +211,24 @@ impl<'a> FnLower<'a> {
         match &e.kind {
             HirExprKind::Error => Err(err("内部错误：类型检查失败的表达式进入代码生成", span)),
 
-            HirExprKind::Lit(lit) => Ok(MirOperand::Const(match lit {
-                Literal::Int(v) => MirConst::Int(*v),
-                Literal::Float(v) => MirConst::Float(*v),
-                Literal::Bool(b) => MirConst::Bool(*b),
-                Literal::Char(c) => MirConst::Char(*c),
-                Literal::Str(s) => MirConst::Str(s.clone()),
-            })),
+            HirExprKind::Lit(lit) => {
+                if let Literal::Str(s) = lit {
+                    // 字符串字面量在运行时分配为堆对象（GC 管理）
+                    let dest = self.temp(MirTy::Str);
+                    self.emit_stmt(MirStmt::Assign {
+                        dest,
+                        value: MirRvalue::StrLit { value: s.clone() },
+                    });
+                    return Ok(MirOperand::Copy(dest));
+                }
+                Ok(MirOperand::Const(match lit {
+                    Literal::Int(v) => MirConst::Int(*v),
+                    Literal::Float(v) => MirConst::Float(*v),
+                    Literal::Bool(b) => MirConst::Bool(*b),
+                    Literal::Char(c) => MirConst::Char(*c),
+                    Literal::Str(_) => unreachable!("handled above"),
+                }))
+            }
 
             HirExprKind::Var(Resolved::Local(id)) => {
                 Ok(MirOperand::Copy(self.lookup_local(*id, span)?))
@@ -457,6 +469,50 @@ impl<'a> FnLower<'a> {
         }
 
         let r = self.lower_expr(rhs)?;
+        let operand_ty = mir_ty(&self.expr_ty(lhs)?, lhs.span)?;
+
+        // String 运算走运行时内容操作
+        if operand_ty == MirTy::Str {
+            return match op {
+                BinOp::Add => {
+                    let res = self.temp(MirTy::Str);
+                    self.emit_stmt(MirStmt::Assign {
+                        dest: res,
+                        value: MirRvalue::Call {
+                            func: "konlina_rt_str_concat".into(),
+                            args: vec![l, r],
+                        },
+                    });
+                    Ok(MirOperand::Copy(res))
+                }
+                BinOp::Eq | BinOp::Ne => {
+                    let eq = self.temp(MirTy::Bool);
+                    self.emit_stmt(MirStmt::Assign {
+                        dest: eq,
+                        value: MirRvalue::Call {
+                            func: "konlina_rt_str_eq".into(),
+                            args: vec![l, r],
+                        },
+                    });
+                    if matches!(op, BinOp::Ne) {
+                        let ne = self.temp(MirTy::Bool);
+                        self.emit_stmt(MirStmt::Assign {
+                            dest: ne,
+                            value: MirRvalue::Unary {
+                                op: MirUnOp::Not,
+                                ty: MirTy::Bool,
+                                operand: MirOperand::Copy(eq),
+                            },
+                        });
+                        Ok(MirOperand::Copy(ne))
+                    } else {
+                        Ok(MirOperand::Copy(eq))
+                    }
+                }
+                _ => Err(err("String 只支持 `+` 拼接与 `==`/`!=` 比较", span)),
+            };
+        }
+
         let (mop, is_cmp) = match op {
             BinOp::Add => (MirBinOp::Add, false),
             BinOp::Sub => (MirBinOp::Sub, false),
@@ -478,7 +534,6 @@ impl<'a> FnLower<'a> {
             BinOp::And | BinOp::Or | BinOp::Assign => unreachable!("handled above"),
         };
 
-        let operand_ty = mir_ty(&self.expr_ty(lhs)?, lhs.span)?;
         let res_ty = if is_cmp { MirTy::Bool } else { operand_ty };
         let res = self.temp(res_ty);
         self.emit_stmt(MirStmt::Assign {
@@ -545,6 +600,18 @@ impl<'a> FnLower<'a> {
             });
             return Ok(MirOperand::Copy(res));
         }
+        if path.len() == 1 && name == "gc_collect" {
+            self.emit_stmt(MirStmt::Call { func: "konlina_rt_gc_collect".into(), args: vec![] });
+            return Ok(MirOperand::Const(MirConst::Unit));
+        }
+        if path.len() == 1 && name == "gc_live" {
+            let res = self.temp(MirTy::I32);
+            self.emit_stmt(MirStmt::Assign {
+                dest: res,
+                value: MirRvalue::Call { func: "konlina_rt_gc_live".into(), args: vec![] },
+            });
+            return Ok(MirOperand::Copy(res));
+        }
         if self.ctx.generic_fns.contains(&name) {
             return Err(err(
                 format!("代码生成暂不支持泛型函数 `{}`（单态化尚未实现）", name),
@@ -590,20 +657,7 @@ impl<'a> FnLower<'a> {
 
     fn lower_print(&mut self, arg: &HirExpr) -> MResult<MirOperand> {
         let span = arg.span;
-        if let HirExprKind::Lit(Literal::Str(s)) = &arg.kind {
-            self.emit_stmt(MirStmt::Call {
-                func: "konlina_rt_print_str".into(),
-                args: vec![
-                    MirOperand::Const(MirConst::Str(s.clone())),
-                    MirOperand::Const(MirConst::Int(s.len() as i64)),
-                ],
-            });
-            return Ok(MirOperand::Const(MirConst::Unit));
-        }
         let aty = self.expr_ty(arg)?;
-        if matches!(&aty, Ty::Con(n) if n == "String") {
-            return Err(err("代码生成暂只支持打印字符串字面量", span));
-        }
         let op = self.lower_expr(arg)?;
         let mty = mir_ty(&aty, span)?;
         let func = match mty {
@@ -613,6 +667,8 @@ impl<'a> FnLower<'a> {
             MirTy::Bool => "konlina_rt_print_bool",
             MirTy::Char => "konlina_rt_print_char",
             MirTy::Unit => "konlina_rt_print_unit",
+            MirTy::Str => "konlina_rt_str_print",
+            _ => return Err(err("代码生成暂不支持打印该复合类型", span)),
         };
         let args = if mty == MirTy::Unit { Vec::new() } else { vec![op] };
         self.emit_stmt(MirStmt::Call { func: func.into(), args });

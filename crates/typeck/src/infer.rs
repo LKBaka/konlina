@@ -275,6 +275,14 @@ impl Inferencer {
                 )),
             )),
         );
+        self.globals.insert(
+            "gc_collect".into(),
+            Scheme::mono(Ty::Fun(Vec::new(), Box::new(Ty::unit()))),
+        );
+        self.globals.insert(
+            "gc_live".into(),
+            Scheme::mono(Ty::Fun(Vec::new(), Box::new(Ty::int()))),
+        );
         // 较少直接使用的自由函数名：宽松多态占位
         for name in ["map", "sum"] {
             self.globals
@@ -1712,6 +1720,10 @@ impl Inferencer {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
                 let su = unify(&a, &b).map_err(|e| InferError::Unify(e, span))?;
                 let ty = a.apply(&su);
+                // `String + String` 为拼接，不要求 Num
+                if matches!(op, BinOp::Add) && ty == Ty::string() {
+                    return Ok((compose(&sub, &su), ty));
+                }
                 self.require_trait(&ty, "Num", span);
                 Ok((compose(&sub, &su), ty))
             }

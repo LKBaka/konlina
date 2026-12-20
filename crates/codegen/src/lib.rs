@@ -8,7 +8,10 @@ use std::collections::HashMap;
 use std::fmt;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{types, AbiParam, InstBuilder, Signature, TrapCode, Type, Value};
+use cranelift_codegen::ir::immediates::Offset32;
+use cranelift_codegen::ir::{
+    types, AbiParam, InstBuilder, MemFlags, Signature, TrapCode, Type, Value,
+};
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -52,8 +55,16 @@ const RUNTIME_FNS: &[(&str, &[MirTy], MirTy)] = &[
     ("konlina_rt_print_bool", &[MirTy::Bool], MirTy::Unit),
     ("konlina_rt_print_char", &[MirTy::Char], MirTy::Unit),
     ("konlina_rt_print_unit", &[], MirTy::Unit),
-    ("konlina_rt_print_str", &[MirTy::I64, MirTy::I64], MirTy::Unit),
     ("konlina_rt_sqrt", &[MirTy::F64], MirTy::F64),
+    ("konlina_rt_str_from_lit", &[MirTy::I64, MirTy::I64], MirTy::I64),
+    ("konlina_rt_str_print", &[MirTy::I64], MirTy::Unit),
+    ("konlina_rt_str_concat", &[MirTy::I64, MirTy::I64], MirTy::I64),
+    ("konlina_rt_str_eq", &[MirTy::I64, MirTy::I64], MirTy::Bool),
+    ("konlina_rt_str_len", &[MirTy::I64], MirTy::I32),
+    ("konlina_rt_alloc", &[MirTy::I64, MirTy::I64, MirTy::I64], MirTy::I64),
+    ("konlina_rt_cow_clone", &[MirTy::I64], MirTy::I64),
+    ("konlina_rt_gc_collect", &[], MirTy::Unit),
+    ("konlina_rt_gc_live", &[], MirTy::I32),
 ];
 
 fn cl_ty(t: MirTy) -> Option<Type> {
@@ -64,6 +75,8 @@ fn cl_ty(t: MirTy) -> Option<Type> {
         MirTy::Bool => Some(types::I8),
         MirTy::Char => Some(types::I32),
         MirTy::Unit => None,
+        // 堆对象统一为指针
+        MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum => Some(types::I64),
     }
 }
 
@@ -94,6 +107,7 @@ fn make_signature(call_conv: CallConv, params: &[MirTy], ret: MirTy) -> Signatur
 struct CallTarget {
     id: FuncId,
     params: Vec<MirTy>,
+    ret: MirTy,
 }
 
 /// 把 MIR 模块编译为目标文件字节（COFF/ELF 取决于宿主平台）。
@@ -132,7 +146,7 @@ pub fn emit_object(module: &MirModule) -> CResult<Vec<u8>> {
             .collect();
         let sig = make_signature(call_conv, &params, f.ret);
         let id = obj.declare_function(&link_name(&f.name), Linkage::Export, &sig).map_err(me)?;
-        prog.insert(f.name.clone(), CallTarget { id, params });
+        prog.insert(f.name.clone(), CallTarget { id, params, ret: f.ret });
     }
 
     // 2. 声明运行时导入符号
@@ -140,7 +154,7 @@ pub fn emit_object(module: &MirModule) -> CResult<Vec<u8>> {
     for (name, params, ret) in RUNTIME_FNS {
         let sig = make_signature(call_conv, params, *ret);
         let id = obj.declare_function(name, Linkage::Import, &sig).map_err(me)?;
-        rt.insert((*name).to_string(), CallTarget { id, params: params.to_vec() });
+        rt.insert((*name).to_string(), CallTarget { id, params: params.to_vec(), ret: *ret });
     }
 
     // 3. 字符串字面量放入只读数据段
@@ -247,10 +261,11 @@ fn collect_strings_operand(op: &MirOperand, out: &mut Vec<String>) {
 fn collect_strings_stmt(stmt: &MirStmt, out: &mut Vec<String>) {
     match stmt {
         MirStmt::Assign { value, .. } => match value {
-            MirRvalue::Use(op) | MirRvalue::Unary { operand: op, .. } => {
-                collect_strings_operand(op, out)
-            }
-            MirRvalue::Binary { lhs, rhs, .. } => {
+            MirRvalue::Use(op)
+            | MirRvalue::Unary { operand: op, .. }
+            | MirRvalue::FieldGet { base: op, .. }
+            | MirRvalue::EnumTag { base: op } => collect_strings_operand(op, out),
+            MirRvalue::Binary { lhs, rhs, .. } | MirRvalue::ListGet { base: lhs, index: rhs, .. } => {
                 collect_strings_operand(lhs, out);
                 collect_strings_operand(rhs, out);
             }
@@ -259,12 +274,23 @@ fn collect_strings_stmt(stmt: &MirStmt, out: &mut Vec<String>) {
                     collect_strings_operand(a, out);
                 }
             }
+            MirRvalue::StrLit { value } => {
+                if !out.contains(value) {
+                    out.push(value.clone());
+                }
+            }
+            MirRvalue::Alloc { fields, .. } => {
+                for (_, op) in fields {
+                    collect_strings_operand(op, out);
+                }
+            }
         },
         MirStmt::Call { args, .. } => {
             for a in args {
                 collect_strings_operand(a, out);
             }
         }
+        MirStmt::CowFieldSet { value, .. } => collect_strings_operand(value, out),
     }
 }
 
@@ -327,19 +353,127 @@ impl<'a> BodyGen<'a> {
         match stmt {
             MirStmt::Assign { dest, value } => {
                 let expected = self.locals[*dest as usize].ty;
-                let v = match value {
-                    MirRvalue::Use(op) => self.value(op, expected),
-                    MirRvalue::Binary { op, ty, lhs, rhs } => self.binary(*op, *ty, lhs, rhs)?,
-                    MirRvalue::Unary { op, ty, operand } => self.unary(*op, *ty, operand)?,
-                    MirRvalue::Call { func, args } => {
-                        self.call(Some(*dest), func, args)?;
-                        return Ok(());
-                    }
-                };
+                let v = self.rvalue(expected, value)?;
                 self.b.def_var(self.vars[*dest as usize], v);
                 Ok(())
             }
             MirStmt::Call { func, args } => self.call(None, func, args),
+            MirStmt::CowFieldSet { slot, offset, ty, value } => {
+                let old = self.b.use_var(self.vars[*slot as usize]);
+                let newp = self
+                    .invoke("konlina_rt_cow_clone", &[old])?
+                    .ok_or_else(|| CodegenError::new("cow_clone 未返回对象"))?;
+                self.b.def_var(self.vars[*slot as usize], newp);
+                let val = self.value(value, *ty);
+                if cl_ty(*ty).is_some() {
+                    self.b.ins().store(MemFlags::new(), val, newp, Offset32::new(*offset as i32));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// 计算右值；`MirRvalue::Call` 的结果直接赋给 dest 由调用方处理。
+    fn rvalue(&mut self, expected: MirTy, value: &MirRvalue) -> CResult<Value> {
+        match value {
+            MirRvalue::Use(op) => Ok(self.value(op, expected)),
+            MirRvalue::Binary { op, ty, lhs, rhs } => self.binary(*op, *ty, lhs, rhs),
+            MirRvalue::Unary { op, ty, operand } => self.unary(*op, *ty, operand),
+            MirRvalue::Call { func, args } => {
+                let mut vals = Vec::new();
+                let target = self.target(func)?;
+                if args.len() != target.params.len() {
+                    return Err(CodegenError::new(format!(
+                        "调用 `{}` 实参个数不匹配：期待 {}，实际 {}",
+                        func, target.params.len(), args.len()
+                    )));
+                }
+                for (a, pty) in args.iter().zip(target.params.iter()) {
+                    vals.push(self.value(a, *pty));
+                }
+                self.invoke(func, &vals)?
+                    .ok_or_else(|| CodegenError::new(format!("调用 `{}` 没有返回值", func)))
+            }
+            MirRvalue::StrLit { value } => {
+                let (data_id, len) = self
+                    .data
+                    .get(value)
+                    .copied()
+                    .ok_or_else(|| CodegenError::new("字符串常量在数据段中缺失"))?;
+                let gv = self.module.declare_data_in_func(data_id, self.b.func);
+                let ptr = self.b.ins().symbol_value(self.ptr_ty, gv);
+                let lenv = self.b.ins().iconst(types::I64, len as i64);
+                self.invoke("konlina_rt_str_from_lit", &[ptr, lenv])?
+                    .ok_or_else(|| CodegenError::new("str_from_lit 未返回对象"))
+            }
+            MirRvalue::Alloc { kind, aux, fields } => {
+                let k = self.b.ins().iconst(types::I64, *kind);
+                let a = self.b.ins().iconst(types::I64, *aux);
+                let words = self.b.ins().iconst(types::I64, fields.len() as i64);
+                let ptr = self
+                    .invoke("konlina_rt_alloc", &[k, a, words])?
+                    .ok_or_else(|| CodegenError::new("alloc 未返回对象"))?;
+                for (i, (fty, op)) in fields.iter().enumerate() {
+                    if cl_ty(*fty).is_none() {
+                        continue;
+                    }
+                    let v = self.value(op, *fty);
+                    self.b.ins().store(
+                        MemFlags::new(),
+                        v,
+                        ptr,
+                        Offset32::new((16 + i * 8) as i32),
+                    );
+                }
+                Ok(ptr)
+            }
+            MirRvalue::FieldGet { base, ty, offset } => {
+                let base_v = self.value(base, MirTy::I64);
+                let t = cl_ty(*ty).unwrap_or(types::I64);
+                Ok(self.b.ins().load(t, MemFlags::new(), base_v, Offset32::new(*offset as i32)))
+            }
+            MirRvalue::ListGet { base, index, elem_ty } => {
+                let base_v = self.value(base, MirTy::I64);
+                let idx_ty = match index {
+                    MirOperand::Copy(l) => self.locals[*l as usize].ty,
+                    _ => MirTy::I32,
+                };
+                let idx = self.value(index, idx_ty);
+                let idx64 = if cl_ty(idx_ty) == Some(types::I32) {
+                    self.b.ins().uextend(types::I64, idx)
+                } else {
+                    idx
+                };
+                let off = self.b.ins().ishl_imm(idx64, 3);
+                let addr = self.b.ins().iadd(base_v, off);
+                let t = cl_ty(*elem_ty).unwrap_or(types::I64);
+                Ok(self.b.ins().load(t, MemFlags::new(), addr, Offset32::new(16)))
+            }
+            MirRvalue::EnumTag { base } => {
+                let base_v = self.value(base, MirTy::I64);
+                Ok(self.b.ins().load(types::I64, MemFlags::new(), base_v, Offset32::new(16)))
+            }
+        }
+    }
+
+    fn target(&self, func: &str) -> CResult<CallTarget> {
+        if let Some(t) = self.rt.get(func) {
+            Ok(t.clone())
+        } else if let Some(t) = self.prog.get(func) {
+            Ok(t.clone())
+        } else {
+            Err(CodegenError::new(format!("未知的调用目标 `{}`", func)))
+        }
+    }
+
+    fn invoke(&mut self, func: &str, vals: &[Value]) -> CResult<Option<Value>> {
+        let target = self.target(func)?;
+        let fref = self.module.declare_func_in_func(target.id, self.b.func);
+        let call = self.b.ins().call(fref, vals);
+        if cl_ty(target.ret).is_some() {
+            Ok(Some(self.b.inst_results(call)[0]))
+        } else {
+            Ok(None)
         }
     }
 
@@ -409,36 +543,14 @@ impl<'a> BodyGen<'a> {
                 }
             },
             MirTy::Unit => Err(CodegenError::new("Unit 不支持二元运算")),
+            MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum => {
+                Err(CodegenError::new("复合类型应通过运行时调用完成二元运算"))
+            }
         }
     }
 
     fn call(&mut self, dest: Option<LocalId>, func: &str, args: &[MirOperand]) -> CResult<()> {
-        let target = if let Some(t) = self.rt.get(func) {
-            t.clone()
-        } else if let Some(t) = self.prog.get(func) {
-            t.clone()
-        } else {
-            return Err(CodegenError::new(format!("未知的调用目标 `{}`", func)));
-        };
-
-        if func == "konlina_rt_print_str" {
-            let s = match args.first() {
-                Some(MirOperand::Const(MirConst::Str(s))) => s,
-                _ => return Err(CodegenError::new("print_str 只接受字符串字面量")),
-            };
-            let (data_id, len) = self
-                .data
-                .get(s)
-                .copied()
-                .ok_or_else(|| CodegenError::new("字符串常量在数据段中缺失"))?;
-            let gv = self.module.declare_data_in_func(data_id, self.b.func);
-            let ptr = self.b.ins().symbol_value(self.ptr_ty, gv);
-            let lenv = self.b.ins().iconst(types::I64, len as i64);
-            let fref = self.module.declare_func_in_func(target.id, self.b.func);
-            self.b.ins().call(fref, &[ptr, lenv]);
-            return Ok(());
-        }
-
+        let target = self.target(func)?;
         if args.len() != target.params.len() {
             return Err(CodegenError::new(format!(
                 "调用 `{}` 实参个数不匹配：期待 {}，实际 {}",
@@ -451,10 +563,9 @@ impl<'a> BodyGen<'a> {
         for (a, pty) in args.iter().zip(target.params.iter()) {
             vals.push(self.value(a, *pty));
         }
-        let fref = self.module.declare_func_in_func(target.id, self.b.func);
-        let call = self.b.ins().call(fref, &vals);
+        let res = self.invoke(func, &vals)?;
         if let Some(d) = dest {
-            let res = self.b.inst_results(call)[0];
+            let res = res.ok_or_else(|| CodegenError::new(format!("调用 `{}` 没有返回值", func)))?;
             self.b.def_var(self.vars[d as usize], res);
         }
         Ok(())

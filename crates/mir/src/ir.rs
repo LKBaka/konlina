@@ -11,7 +11,7 @@ pub type BlockId = u32;
 /// 局部变量编号（即 `MirFunction::locals` 的下标）。
 pub type LocalId = u32;
 
-/// 后端支持的标量机器类型。
+/// 后端支持的类型。复合类型在机器层统一表示为 GC 对象指针（`I64`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MirTy {
     I32,
@@ -20,6 +20,14 @@ pub enum MirTy {
     Bool,
     Char,
     Unit,
+    /// String 堆对象指针。
+    Str,
+    /// List<T> 堆对象指针（载荷为 8 字节元素槽；元素类型由读取指令给出）。
+    List,
+    /// 结构体堆对象指针（载荷为 8 字节字段槽，偏移 16 起）。
+    Struct,
+    /// 枚举堆对象指针（偏移 16 为 tag，偏移 24 起为字段槽）。
+    Enum,
 }
 
 /// 常量操作数。
@@ -85,6 +93,21 @@ pub enum MirRvalue {
         func: String,
         args: Vec<MirOperand>,
     },
+    /// 字符串常量：调用运行时分配 String 堆对象。
+    StrLit { value: String },
+    /// 分配堆对象：`kind` 1=String 2=Struct 3=Enum 4=List，`aux` 为长度/标签，
+    /// 每个字段占一个 8 字节槽（从偏移 16 起）。
+    Alloc {
+        kind: i64,
+        aux: i64,
+        fields: Vec<(MirTy, MirOperand)>,
+    },
+    /// 读取堆对象槽位。
+    FieldGet { base: MirOperand, ty: MirTy, offset: u32 },
+    /// 读取 List 元素（无边界检查）。
+    ListGet { base: MirOperand, index: MirOperand, elem_ty: MirTy },
+    /// 读取枚举 tag（载荷偏移 16 处的 I64）。
+    EnumTag { base: MirOperand },
 }
 
 /// 语句：赋值或不使用返回值的调用（如 `print`）。
@@ -92,6 +115,14 @@ pub enum MirRvalue {
 pub enum MirStmt {
     Assign { dest: LocalId, value: MirRvalue },
     Call { func: String, args: Vec<MirOperand> },
+    /// 写时复制字段赋值：`slot.field = value`。
+    /// 后端先调用 `konlina_rt_cow_clone(slot)` 得到可写对象，写回 `slot`，再存字段。
+    CowFieldSet {
+        slot: LocalId,
+        offset: u32,
+        ty: MirTy,
+        value: MirOperand,
+    },
 }
 
 /// 基本块终止符。
