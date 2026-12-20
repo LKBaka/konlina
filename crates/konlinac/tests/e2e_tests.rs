@@ -1,0 +1,251 @@
+//! 端到端测试：源码 → 可执行文件 → 运行，核对输出与退出码。
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn unique_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "konlina_e2e_{}_{}_{}",
+        tag,
+        std::process::id(),
+        nanos
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// 刚链接出的 exe 可能被杀毒软件短暂占用，遇到 PermissionDenied 时重试。
+fn run_exe(exe: &std::path::Path) -> std::process::Output {
+    let mut last = None;
+    for _ in 0..30 {
+        match Command::new(exe).output() {
+            Ok(out) => return out,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                last = Some(e);
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Err(e) => panic!("无法运行 {}: {}", exe.display(), e),
+        }
+    }
+    panic!("无法运行 {}: {:?}", exe.display(), last);
+}
+
+fn build_and_run(tag: &str, src: &str) -> (i32, String) {
+    let dir = unique_dir(tag);
+    let exe = dir.join("prog.exe");
+    konlinac::build_executable(src, &exe).unwrap_or_else(|e| panic!("构建失败:\n{}", e));
+    let out = run_exe(&exe);
+    let _ = fs::remove_dir_all(&dir);
+    let code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    (code, format!("{}{}", stdout, stderr))
+}
+
+#[test]
+fn compiles_and_runs_scalar_program() {
+    let src = r#"
+fn fib(n: i32) -> i32 {
+    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+fn classify(n: i32) -> i32 {
+    match n {
+        0 => 10,
+        1 | 2 => 20,
+        x if x < 0 => -x,
+        _ => n * 100,
+    }
+}
+
+fn count_down(n: i32) -> i32 {
+    let acc = 0;
+    let i = n;
+    while i > 0 {
+        acc = acc + i;
+        i = i - 1;
+    }
+    acc
+}
+
+fn main() -> i32 {
+    print("fib="); print(fib(10)); print("\n");
+    print(classify(2)); print(","); print(classify(-7)); print(","); print(classify(3)); print("\n");
+    print(count_down(5)); print("\n");
+    print(1.5 * 2.0); print(" "); print(7 / 2); print(" "); print(7 % 2); print("\n");
+    print(false && (1 / 0 == 0)); print(" "); print(true || (1 / 0 == 0)); print("\n");
+    42
+}
+"#;
+    let (code, out) = build_and_run("scalar", src);
+    assert_eq!(
+        out,
+        "fib=55\n20,7,300\n15\n3 3 1\nfalse true\n",
+        "程序输出不符合预期"
+    );
+    assert_eq!(code, 42, "main 返回值应成为进程退出码");
+}
+
+#[test]
+fn handles_char_while_continue_and_assignment() {
+    let src = r#"
+fn main() -> i32 {
+    print('K'); print('o'); print('\n');
+    let i = 0;
+    let total = 0;
+    while i < 10 {
+        i = i + 1;
+        if i % 2 == 0 { continue; }
+        total = total + i;
+    }
+    print(total); print("\n");
+    print(sqrt(16.0)); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run("loop", src);
+    assert_eq!(out, "Ko\n25\n4\n");
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn cli_builds_executable_with_output_flag() {
+    let dir = unique_dir("cli");
+    let src_path = dir.join("hello.kon");
+    fs::write(
+        &src_path,
+        "fn main() -> i32 { print(\"cli-\"); print(3 + 4); print(\"\\n\"); 7 }",
+    )
+    .unwrap();
+    let exe = dir.join("hello.exe");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_konlinac"))
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .expect("无法启动 konlinac");
+    assert!(
+        out.status.success(),
+        "konlinac 失败: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ran = run_exe(&exe);
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "cli-7\n");
+    assert_eq!(ran.status.code(), Some(7));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reports_type_error_and_unsupported_feature() {
+    let err = konlinac::compile_object("fn main() -> i32 { true }").unwrap_err();
+    assert!(err.contains("类型错误"), "{}", err);
+
+    let err = konlinac::compile_object(
+        "fn main() -> i32 { let f = |x: i32| x + 1; 0 }",
+    )
+    .unwrap_err();
+    assert!(err.contains("代码生成尚不支持"), "{}", err);
+}
+
+#[test]
+fn example_demo_compiles() {
+    let src = include_str!("../../../examples/demo.kon");
+    let (_code, out) = build_and_run("demo", src);
+    assert!(out.contains("hello from konlina"));
+    assert!(out.contains("fact(10) = 3628800"));
+    assert!(out.contains("sum_to   = 5050"));
+    assert!(out.contains("classify = 100 200 7 50"));
+}
+
+#[test]
+fn compiles_multi_file_modules_with_use() {
+    let dir = unique_dir("modules");
+    let main_path = dir.join("main.kon");
+    let math_path = dir.join("math.kon");
+    fs::write(
+        &math_path,
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\
+         pub fn twice(x: i32) -> i32 { secret() * 0 + x + x }\n\
+         fn secret() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        &main_path,
+        "mod math;\nuse math::add as sum;\n\
+         fn main() -> i32 {\n\
+             print(sum(20, 22)); print(\"\\n\");\n\
+             print(math::twice(7)); print(\"\\n\");\n\
+             0\n\
+         }\n",
+    )
+    .unwrap();
+
+    let checked = konlinac::check_file(&main_path).unwrap_or_else(|e| panic!("check failed: {}", e));
+    let names: Vec<&str> = checked.functions.iter().map(|f| f.name.as_str()).collect();
+    assert!(names.contains(&"math::add"), "{:?}", names);
+    assert!(names.contains(&"main"), "{:?}", names);
+
+    let exe = dir.join("prog.exe");
+    konlinac::build_executable_file(&main_path, &exe)
+        .unwrap_or_else(|e| panic!("build failed:/n{}", e));
+    let out = run_exe(&exe);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n14\n");
+    assert_eq!(out.status.code(), Some(0));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reports_multiple_syntax_errors_in_one_file() {
+    let src = "fn a() -> i32 { let x = ; 1 }\nfn b() -> i32 { let y = ; 2 }\nfn c() -> i32 { 3 }\n";
+    let err = konlinac::compile_object(src).unwrap_err();
+    assert!(
+        err.matches("语法错误").count() >= 2,
+        "应一次性报告多个语法错误:\n{}",
+        err
+    );
+}
+
+#[test]
+fn rejects_private_access_and_non_exhaustive_matches() {
+    let err = konlinac::check_source(
+        "mod m { fn hidden() -> i32 { 1 } }\nfn main() -> i32 { m::hidden() }",
+    )
+    .unwrap_err();
+    assert!(err.contains("私有"), "{}", err);
+
+    let err = konlinac::check_source(
+        "enum C { A, B }\nfn main() -> i32 { let c = C::A; match c { C::A => 1 } }",
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("non-exhaustive") && err.contains("C::B"),
+        "应报告缺失模式: {}",
+        err
+    );
+}
+
+#[test]
+fn cli_check_prints_warnings_for_unreachable_arm() {
+    let dir = unique_dir("warn");
+    let src_path = dir.join("warn.kon");
+    fs::write(
+        &src_path,
+        "fn f(b: bool) -> i32 { match b { _ => 0, true => 1 } }\nfn main() -> i32 { f(true) }\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_konlinac"))
+        .arg("--check")
+        .arg(&src_path)
+        .output()
+        .expect("无法启动 konlinac");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("类型检查通过"), "{}", stdout);
+    assert!(stderr.contains("warning:") && stderr.contains("不可达"), "{}", stderr);
+    let _ = fs::remove_dir_all(&dir);
+}

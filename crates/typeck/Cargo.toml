@@ -1,0 +1,9 @@
+[package]
+name = "konlina-typeck"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Konlina 语义层：HIR + Hindley-Milner 类型推导"
+
+[dependencies]
+konlina-syntax = { path = "../syntax" }

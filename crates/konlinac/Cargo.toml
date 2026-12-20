@@ -1,0 +1,21 @@
+[package]
+name = "konlinac"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Konlina 编译器驱动"
+
+[lib]
+name = "konlinac"
+path = "src/lib.rs"
+
+[[bin]]
+name = "konlinac"
+path = "src/main.rs"
+
+[dependencies]
+konlina-syntax = { path = "../syntax" }
+konlina-typeck = { path = "../typeck" }
+konlina-mir = { path = "../mir" }
+konlina-codegen = { path = "../codegen" }
+konlina-runtime = { path = "../runtime" }

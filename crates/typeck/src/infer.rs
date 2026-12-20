@@ -1,0 +1,2110 @@
+//! Hindley-Milner 算法 W（含泛型签名刚性检查、trait 约束求解、穷尽性检查入口）。
+//!
+//! `infer(env, expr) -> (Subst, Ty)`：在当前环境下推导表达式类型，
+//! 返回本次推导产生的替换与该表达式的类型。let 绑定做泛化，
+//! 变量引用做实例化，二元/调用等通过 unify 约束。
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+use konlina_syntax::ast::{BinOp, Literal, UnOp};
+use konlina_syntax::token::Span;
+
+use crate::exhaust::{analyze_match, CtorInfo};
+use crate::hir::*;
+use crate::type_::{apply_deep, apply_env, compose, Env, Scheme, Subst, Ty, TyVar};
+use crate::unify::{unify, UnifyError};
+
+/// fresh 变量从高位开始，避免与全局方案中量化的低位变量冲突。
+const FRESH_BASE: TyVar = 100_000;
+
+/// 内建 trait：允许出现在 bound 与 impl 中，但无需程序内声明。
+const BUILTIN_TRAITS: &[&str] = &[
+    "Ord", "PartialOrd", "Eq", "PartialEq", "Clone", "Copy", "Debug", "Display", "Hash", "Num",
+    "Default",
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum InferError {
+    Unify(UnifyError, Span),
+    Unbound(String, Span),
+    NotAFunction(Ty, Span),
+    BadField { ty: Ty, field: String, span: Span },
+    InvalidPattern(Span),
+    NonExhaustive { witness: String, span: Span },
+    Custom(String, Span),
+}
+
+pub type IResult<T> = Result<T, InferError>;
+
+impl fmt::Display for InferError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InferError::Unify(e, span) => write!(f, "{} at {}", e, span),
+            InferError::Unbound(name, span) => write!(f, "unbound name `{}` at {}", name, span),
+            InferError::NotAFunction(ty, span) => write!(f, "not a function: {:?} at {}", ty, span),
+            InferError::BadField { ty, field, span } => {
+                write!(f, "no field `{}` on {:?} at {}", field, ty, span)
+            }
+            InferError::InvalidPattern(span) => write!(f, "invalid pattern at {}", span),
+            InferError::NonExhaustive { witness, span } => {
+                write!(f, "non-exhaustive match: missing pattern `{}` at {}", witness, span)
+            }
+            InferError::Custom(msg, span) => write!(f, "{} at {}", msg, span),
+        }
+    }
+}
+
+impl std::error::Error for InferError {}
+
+/// 类型检查阶段产生的非致命诊断（不可达分支等）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Warning {
+    pub message: String,
+    pub span: Span,
+}
+
+impl fmt::Display for Warning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "warning: {} at {}", self.message, self.span)
+    }
+}
+
+/// 顶层函数推导结果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckedFunction {
+    pub name: String,
+    /// 泛化后的顶层签名。
+    pub scheme: Scheme,
+    pub body_ty: Ty,
+    /// 实例化并求解后的参数类型（供后端使用，与 HIR params 一一对应）。
+    pub params: Vec<Ty>,
+    /// 实例化并求解后的返回类型（供后端使用）。
+    pub ret: Ty,
+}
+
+/// 类型检查的完整产物：函数签名 + 表达式/绑定类型标注 + 警告。
+#[derive(Debug, Clone, Default)]
+pub struct CheckedProgram {
+    pub functions: Vec<CheckedFunction>,
+    /// 每个表达式节点推导出的最终类型。
+    pub expr_types: HashMap<ExprId, Ty>,
+    /// 每个局部绑定（参数 / let / 模式绑定）的最终类型。
+    pub bind_types: HashMap<BindId, Ty>,
+    /// 不可达分支等非致命警告。
+    pub warnings: Vec<Warning>,
+}
+
+/// 便捷入口：从 AST 程序直接推导所有函数的类型。
+pub fn check(program: &HirProgram) -> IResult<Vec<CheckedFunction>> {
+    Ok(check_detailed(program)?.functions)
+}
+
+/// 完整检查：同时返回表达式与绑定的类型标注，供 MIR 降级与后端使用。
+pub fn check_detailed(program: &HirProgram) -> IResult<CheckedProgram> {
+    let mut inf = Inferencer::new(program);
+    let functions = inf.check_program(program)?;
+    Ok(CheckedProgram {
+        functions,
+        expr_types: inf.expr_types,
+        bind_types: inf.bind_types,
+        warnings: inf.warnings,
+    })
+}
+
+/// 类型检查并把最终类型回填到 HIR 节点（`HirExpr.ty` / `Bind.ty`）。
+pub fn check_annotated(program: &mut HirProgram) -> IResult<CheckedProgram> {
+    let checked = check_detailed(program)?;
+    crate::annotate::annotate_program(program, &checked.expr_types, &checked.bind_types);
+    Ok(checked)
+}
+
+/// 枚举变体的静态信息，供模式检查还原字段类型。
+#[derive(Debug, Clone)]
+struct VariantInfo {
+    enum_name: String,
+    generics: Vec<String>,
+    tuple_fields: Vec<HType>,
+    named_fields: Vec<(String, HType)>,
+}
+
+#[derive(Debug, Clone)]
+struct VariantDecl {
+    name: String,
+    tuple_fields: Vec<HType>,
+    named_fields: Vec<(String, HType)>,
+}
+
+#[derive(Debug, Clone)]
+struct EnumDecl {
+    generics: Vec<String>,
+    variants: Vec<VariantDecl>,
+}
+
+#[derive(Debug, Clone)]
+struct TraitMethodInfo {
+    generics: Vec<String>,
+    /// 含接收者 `self`（若有）。
+    params: Vec<HType>,
+    ret: Option<HType>,
+    has_default: bool,
+}
+
+#[derive(Debug, Clone)]
+struct TraitInfo {
+    supertraits: Vec<String>,
+    generics: Vec<String>,
+    assoc_types: Vec<(String, Option<HType>)>,
+    methods: HashMap<String, TraitMethodInfo>,
+}
+
+#[derive(Debug, Clone)]
+struct ImplInfo {
+    trait_name: Option<String>,
+    target: String,
+    assoc_types: Vec<(String, HType)>,
+    methods: Vec<String>,
+    span: Span,
+}
+
+/// 函数原始 HIR 签名（trait 方法一致性校验与默认方法派发用）。
+#[derive(Debug, Clone)]
+struct FnHirSig {
+    generics: Vec<String>,
+    params: Vec<HType>,
+    ret: Option<HType>,
+    span: Span,
+}
+
+/// 类型检查器：持有 fresh 计数器、全局符号表、类型声明、trait/impl 注册表。
+pub struct Inferencer {
+    fresh: TyVar,
+    globals: HashMap<String, Scheme>,
+    /// 结构体规范名 -> 字段（类型中的声明泛型为 Var(i)）。
+    struct_fields: HashMap<String, Vec<(String, Ty)>>,
+    /// 结构体规范名 -> (泛型名, 字段声明)，供字面量校验并推导泛型实参。
+    struct_decls: HashMap<String, (Vec<String>, Vec<(String, HType)>)>,
+    /// 枚举规范名 -> (变体名, 字段个数)。
+    enum_variants: HashMap<String, Vec<(String, usize)>>,
+    /// 变体规范键 `Enum::Variant` -> 字段类型信息（供模式检查）。
+    variant_info: HashMap<String, VariantInfo>,
+    /// 枚举规范名 -> 声明（穷尽性检查用）。
+    enum_defs: HashMap<String, EnumDecl>,
+    /// 全局函数名 -> 泛型约束模板 `(量化变量, trait 名列表)`。
+    fn_bounds: HashMap<String, Vec<(TyVar, Vec<String>)>>,
+    /// trait 规范名 -> 信息。
+    traits: HashMap<String, TraitInfo>,
+    /// 所有 impl 块。
+    impls: Vec<ImplInfo>,
+    /// 目标类型 -> (方法短名 -> 方法函数规范名)。
+    impl_methods: HashMap<String, HashMap<String, String>>,
+    /// 函数规范名 -> 原始 HIR 签名。
+    fn_htypes: HashMap<String, FnHirSig>,
+    /// 用户 impl：类型名 -> 实现的 trait 名列表。
+    user_impls: HashMap<String, Vec<String>>,
+    /// 当前函数的声明返回类型；`return` 用它约束返回值。
+    current_ret: Option<Ty>,
+    /// 当前泛型函数的各泛型参数边界（按泛型下标）。
+    current_generics: Vec<Vec<String>>,
+    /// 待判定的 trait 约束 `(trait 名, 类型, span)`；在函数末尾用最终替换解析。
+    pending_preds: Vec<(String, Ty, Span)>,
+    /// 非致命警告。
+    pub warnings: Vec<Warning>,
+    /// 表达式 id → 推导出的类型（含未求解变量，函数结束时统一应用最终替换）。
+    pub expr_types: HashMap<ExprId, Ty>,
+    /// 绑定 id → 推导出的类型（同上）。
+    pub bind_types: HashMap<BindId, Ty>,
+}
+
+impl Inferencer {
+    /// 从 HIR 程序构建检查器：内建符号、全局函数签名、struct/enum/trait/impl 注册表。
+    pub fn new(program: &HirProgram) -> Self {
+        let mut inf = Inferencer {
+            fresh: FRESH_BASE,
+            globals: HashMap::new(),
+            struct_fields: HashMap::new(),
+            struct_decls: HashMap::new(),
+            enum_variants: HashMap::new(),
+            variant_info: HashMap::new(),
+            enum_defs: HashMap::new(),
+            fn_bounds: HashMap::new(),
+            traits: HashMap::new(),
+            impls: Vec::new(),
+            impl_methods: HashMap::new(),
+            fn_htypes: HashMap::new(),
+            user_impls: HashMap::new(),
+            current_ret: None,
+            current_generics: Vec::new(),
+            pending_preds: Vec::new(),
+            warnings: Vec::new(),
+            expr_types: HashMap::new(),
+            bind_types: HashMap::new(),
+        };
+        inf.register_builtins();
+        inf.register_program(program);
+        inf
+    }
+
+    fn register_builtins(&mut self) {
+        let t = Ty::Var(0);
+        self.globals.insert(
+            "print".into(),
+            Scheme { vars: vec![0], ty: Ty::Fun(vec![t], Box::new(Ty::unit())) },
+        );
+        self.globals.insert(
+            "sqrt".into(),
+            Scheme::mono(Ty::Fun(vec![Ty::float()], Box::new(Ty::float()))),
+        );
+        self.globals.insert(
+            "len".into(),
+            Scheme {
+                vars: vec![0],
+                ty: Ty::Fun(
+                    vec![Ty::App("List".into(), vec![Ty::Var(0)])],
+                    Box::new(Ty::int()),
+                ),
+            },
+        );
+        self.globals.insert(
+            "read".into(),
+            Scheme::mono(Ty::Fun(
+                vec![Ty::string()],
+                Box::new(Ty::App(
+                    "Result".into(),
+                    vec![Ty::string(), Ty::App("Error".into(), vec![])],
+                )),
+            )),
+        );
+        // 较少直接使用的自由函数名：宽松多态占位
+        for name in ["map", "sum"] {
+            self.globals
+                .insert(name.into(), Scheme { vars: vec![0], ty: Ty::Var(0) });
+        }
+
+        // 内建枚举 Option / Result
+        self.register_enum(
+            "Option",
+            &["T".to_string()],
+            vec![
+                VariantDecl {
+                    name: "Some".into(),
+                    tuple_fields: vec![HType::Var("T".into())],
+                    named_fields: vec![],
+                },
+                VariantDecl {
+                    name: "None".into(),
+                    tuple_fields: vec![],
+                    named_fields: vec![],
+                },
+            ],
+        );
+        self.register_enum(
+            "Result",
+            &["T".to_string(), "E".to_string()],
+            vec![
+                VariantDecl {
+                    name: "Ok".into(),
+                    tuple_fields: vec![HType::Var("T".into())],
+                    named_fields: vec![],
+                },
+                VariantDecl {
+                    name: "Err".into(),
+                    tuple_fields: vec![HType::Var("E".into())],
+                    named_fields: vec![],
+                },
+            ],
+        );
+    }
+
+    fn register_enum(&mut self, name: &str, generics: &[String], variants: Vec<VariantDecl>) {
+        let gen_names: Vec<String> = generics.to_vec();
+        let var_map: HashMap<String, Ty> = gen_names
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (g.clone(), Ty::Var(i as TyVar)))
+            .collect();
+        let result_generics: Vec<Ty> =
+            (0..gen_names.len() as TyVar).map(Ty::Var).collect();
+        let scheme_vars: Vec<TyVar> = (0..gen_names.len() as TyVar).collect();
+
+        let mut enum_variants = Vec::new();
+        for v in &variants {
+            let key = format!("{}::{}", name, v.name);
+            self.variant_info.insert(
+                key.clone(),
+                VariantInfo {
+                    enum_name: name.to_string(),
+                    generics: gen_names.clone(),
+                    tuple_fields: v.tuple_fields.clone(),
+                    named_fields: v.named_fields.clone(),
+                },
+            );
+            let fields: Vec<Ty> = if !v.tuple_fields.is_empty() {
+                v.tuple_fields.iter().map(|t| resolve_hty(t, &var_map)).collect()
+            } else {
+                v.named_fields.iter().map(|(_, t)| resolve_hty(t, &var_map)).collect()
+            };
+            let result = Ty::App(name.to_string(), result_generics.clone());
+            let ty = if fields.is_empty() {
+                result
+            } else {
+                Ty::Fun(fields, Box::new(result))
+            };
+            self.globals
+                .insert(key, Scheme { vars: scheme_vars.clone(), ty });
+            enum_variants.push((v.name.clone(), v.tuple_fields.len().max(v.named_fields.len())));
+        }
+        self.enum_variants.insert(name.to_string(), enum_variants);
+        self.enum_defs
+            .insert(name.to_string(), EnumDecl { generics: gen_names, variants });
+    }
+
+    fn register_program(&mut self, program: &HirProgram) {
+        let mut fresh = self.fresh;
+
+        for item in &program.items {
+            match item {
+                HirItem::Function(f) => {
+                    let (scheme, next) = function_scheme(f, fresh);
+                    fresh = next;
+                    let bounds = f
+                        .bounds
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, bs)| !bs.is_empty())
+                        .map(|(i, bs)| (i as TyVar, bs.clone()))
+                        .collect();
+                    self.fn_bounds.insert(f.name.clone(), bounds);
+                    self.fn_htypes.insert(
+                        f.name.clone(),
+                        FnHirSig {
+                            generics: f.generics.clone(),
+                            params: f.param_types.clone(),
+                            ret: f.ret.clone(),
+                            span: f.span,
+                        },
+                    );
+                    self.globals.insert(f.name.clone(), scheme);
+                }
+                HirItem::Const(c) => {
+                    let ty = match &c.ty {
+                        Some(t) => hir_ty_to_ty(t, &[]),
+                        None => {
+                            let v = fresh;
+                            fresh += 1;
+                            Ty::Var(v)
+                        }
+                    };
+                    self.globals.insert(c.name.clone(), Scheme::mono(ty));
+                }
+                HirItem::Struct(s) => {
+                    let fields = s
+                        .fields
+                        .iter()
+                        .map(|(n, t)| (n.clone(), hir_ty_to_ty(t, &s.generics)))
+                        .collect();
+                    self.struct_fields.insert(s.name.clone(), fields);
+                    self.struct_decls
+                        .insert(s.name.clone(), (s.generics.clone(), s.fields.clone()));
+                }
+                HirItem::Enum(e) => {
+                    let vds: Vec<VariantDecl> = e
+                        .variants
+                        .iter()
+                        .map(|v| VariantDecl {
+                            name: v.name.clone(),
+                            tuple_fields: v.fields.clone(),
+                            named_fields: v.named_fields.clone(),
+                        })
+                        .collect();
+                    self.register_enum(&e.name, &e.generics, vds);
+                }
+                HirItem::Trait(t) => {
+                    let mut methods = HashMap::new();
+                    for m in &t.methods {
+                        methods.insert(
+                            m.name.clone(),
+                            TraitMethodInfo {
+                                generics: m.generics.clone(),
+                                params: m.param_types.clone(),
+                                ret: m.ret.clone(),
+                                has_default: m.has_default,
+                            },
+                        );
+                    }
+                    self.traits.insert(
+                        t.name.clone(),
+                        TraitInfo {
+                            supertraits: t.supertraits.clone(),
+                            generics: t.generics.clone(),
+                            assoc_types: t.assoc_types.clone(),
+                            methods,
+                        },
+                    );
+                }
+                HirItem::Impl(im) => {
+                    self.impls.push(ImplInfo {
+                        trait_name: im.trait_name.clone(),
+                        target: im.target.clone(),
+                        assoc_types: im.assoc_types.clone(),
+                        methods: im.methods.clone(),
+                        span: im.span,
+                    });
+                }
+                HirItem::Use(_) => {}
+            }
+        }
+        self.fresh = fresh;
+
+        // impl 方法索引与 trait 关系表
+        let impls = self.impls.clone();
+        for im in &impls {
+            let prefix = format!("{}::", im.target);
+            for m in &im.methods {
+                let short = m.strip_prefix(&prefix).unwrap_or(m).to_string();
+                self.impl_methods
+                    .entry(im.target.clone())
+                    .or_default()
+                    .insert(short, m.clone());
+            }
+            if let Some(tr) = &im.trait_name {
+                self.user_impls.entry(im.target.clone()).or_default().push(tr.clone());
+            }
+        }
+    }
+
+    /// 校验 trait 声明与 impl 块：supertrait、方法集合与签名、关联类型。
+    fn validate_declarations(&self) -> IResult<()> {
+        // trait 声明的 supertrait 必须存在
+        for (tname, tinfo) in &self.traits {
+            for st in &tinfo.supertraits {
+                if !self.traits.contains_key(st) && !BUILTIN_TRAITS.contains(&st.as_str()) {
+                    return Err(InferError::Custom(
+                        format!("trait `{}` 的超 trait `{}` 未定义", tname, st),
+                        Span::dummy(),
+                    ));
+                }
+            }
+        }
+
+        for im in &self.impls {
+            let Some(tn) = &im.trait_name else {
+                continue;
+            };
+            if let Some(tinfo) = self.traits.get(tn) {
+                // 1) supertrait 必须已实现（要求显式 impl 或内建实现，不能借当前 impl 自证）
+                for st in &tinfo.supertraits {
+                    if !self.has_explicit_impl(&im.target, st) {
+                        return Err(InferError::Custom(
+                            format!(
+                                "`impl {} for {}` 缺少 supertrait `{}` 的实现",
+                                tn, im.target, st
+                            ),
+                            im.span,
+                        ));
+                    }
+                }
+
+                // 3) 关联类型
+                for (an, default) in &tinfo.assoc_types {
+                    let provided = im.assoc_types.iter().any(|(n, _)| n == an);
+                    if !provided && default.is_none() {
+                        return Err(InferError::Custom(
+                            format!(
+                                "`impl {} for {}` 缺少关联类型 `{}`",
+                                tn, im.target, an
+                            ),
+                            im.span,
+                        ));
+                    }
+                }
+                for (an, _) in &im.assoc_types {
+                    if !tinfo.assoc_types.iter().any(|(n, _)| n == an) {
+                        return Err(InferError::Custom(
+                            format!("关联类型 `{}` 不在 trait `{}` 的声明中", an, tn),
+                            im.span,
+                        ));
+                    }
+                }
+
+                // 2) 方法集合与方法签名
+                let prefix = format!("{}::", im.target);
+                let mut impl_short: HashMap<String, String> = HashMap::new();
+                for m in &im.methods {
+                    let short = m.strip_prefix(&prefix).unwrap_or(m).to_string();
+                    impl_short.insert(short, m.clone());
+                }
+                for (mname, expected) in &tinfo.methods {
+                    match impl_short.get(mname) {
+                        Some(fn_name) => {
+                            self.check_method_conformance(tn, tinfo, mname, expected, im, fn_name)?;
+                        }
+                        None if expected.has_default => {}
+                        None => {
+                            return Err(InferError::Custom(
+                                format!(
+                                    "`impl {} for {}` 缺少必需方法 `{}`",
+                                    tn, im.target, mname
+                                ),
+                                im.span,
+                            ))
+                        }
+                    }
+                }
+                for short in impl_short.keys() {
+                    if !tinfo.methods.contains_key(short) {
+                        return Err(InferError::Custom(
+                            format!(
+                                "方法 `{}` 不在 trait `{}` 的声明中",
+                                short, tn
+                            ),
+                            im.span,
+                        ));
+                    }
+                }
+
+            } else if !BUILTIN_TRAITS.contains(&tn.as_str()) {
+                return Err(InferError::Custom(
+                    format!("未知 trait `{}`", tn),
+                    im.span,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_method_conformance(
+        &self,
+        tname: &str,
+        tinfo: &TraitInfo,
+        mname: &str,
+        expected: &TraitMethodInfo,
+        im: &ImplInfo,
+        fn_name: &str,
+    ) -> IResult<()> {
+        let Some(sig) = self.fn_htypes.get(fn_name) else {
+            return Ok(());
+        };
+        let mut tvars: HashMap<String, Ty> = HashMap::new();
+        for (i, g) in tinfo.generics.iter().enumerate() {
+            tvars.insert(g.clone(), Ty::Var(i as TyVar));
+        }
+        for (i, g) in expected.generics.iter().enumerate() {
+            tvars.insert(g.clone(), Ty::Var(8000 + i as TyVar));
+        }
+        tvars.insert("Self".into(), Ty::App(im.target.clone(), Vec::new()));
+        for (an, default) in &tinfo.assoc_types {
+            let bound = im
+                .assoc_types
+                .iter()
+                .find(|(n, _)| n == an)
+                .map(|(_, h)| h.clone())
+                .or_else(|| default.clone());
+            if let Some(h) = bound {
+                tvars.insert(format!("Self::{}", an), resolve_hty(&h, &HashMap::new()));
+            }
+        }
+        let exp_params: Vec<Ty> = expected.params.iter().map(|h| resolve_hty(h, &tvars)).collect();
+        let exp_ret = expected
+            .ret
+            .as_ref()
+            .map(|h| resolve_hty(h, &tvars))
+            .unwrap_or_else(Ty::unit);
+
+        let mut ivars: HashMap<String, Ty> = HashMap::new();
+        for (i, g) in sig.generics.iter().enumerate() {
+            ivars.insert(g.clone(), Ty::Var(9000 + i as TyVar));
+        }
+        let act_params: Vec<Ty> = sig.params.iter().map(|h| resolve_hty(h, &ivars)).collect();
+        let act_ret = sig
+            .ret
+            .as_ref()
+            .map(|h| resolve_hty(h, &ivars))
+            .unwrap_or_else(Ty::unit);
+
+        if act_params.len() != exp_params.len() {
+            return Err(InferError::Custom(
+                format!(
+                    "方法 `{}` 参数个数与 trait `{}` 声明不一致：期待 {}，实际 {}",
+                    mname,
+                    tname,
+                    exp_params.len(),
+                    act_params.len()
+                ),
+                sig.span,
+            ));
+        }
+        for (i, (a, e)) in act_params.iter().zip(exp_params.iter()).enumerate() {
+            if unify(a, e).is_err() {
+                return Err(InferError::Custom(
+                    format!(
+                        "方法 `{}` 第 {} 个参数类型与 trait `{}` 声明不一致",
+                        mname,
+                        i + 1,
+                        tname
+                    ),
+                    sig.span,
+                ));
+            }
+        }
+        if unify(&act_ret, &exp_ret).is_err() {
+            return Err(InferError::Custom(
+                format!("方法 `{}` 返回类型与 trait `{}` 声明不一致", mname, tname),
+                sig.span,
+            ));
+        }
+        Ok(())
+    }
+
+    /// 目标类型是否显式实现了某 trait（自身有对应 impl，或内建实现）。
+    fn has_explicit_impl(&self, target: &str, tr: &str) -> bool {
+        if let Some(ts) = self.user_impls.get(target) {
+            if ts.iter().any(|t| t == tr) {
+                return true;
+            }
+        }
+        let last = target.rsplit("::").next().unwrap_or(target);
+        self.user_impls
+            .get(last)
+            .map(|ts| ts.iter().any(|t| t == tr))
+            .unwrap_or(false)
+            || is_builtin_impl(last, tr)
+    }
+
+    fn fresh_ty(&mut self) -> Ty {
+        let v = self.fresh;
+        self.fresh += 1;
+        Ty::Var(v)
+    }
+
+    fn require_trait(&mut self, ty: &Ty, tr: &str, span: Span) {
+        self.pending_preds.push((tr.to_string(), ty.clone(), span));
+    }
+
+    /// 推导整个程序，返回每个函数的签名与函数体类型。
+    pub fn check_program(&mut self, program: &HirProgram) -> IResult<Vec<CheckedFunction>> {
+        self.validate_declarations()?;
+        let mut out = Vec::new();
+        for item in &program.items {
+            match item {
+                HirItem::Function(f) => out.push(self.check_function(f)?),
+                HirItem::Const(c) => self.check_const(c)?,
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// 检查常量：推导初值类型，并与可选注解合一。
+    fn check_const(&mut self, c: &HirConst) -> IResult<()> {
+        let env = Env::new();
+        let (sub, value_ty) = self.infer(&env, &c.value)?;
+        let value_ty = value_ty.apply(&sub);
+        if let Some(ht) = &c.ty {
+            let annotated = hir_ty_to_ty(ht, &[]);
+            unify(&value_ty, &annotated).map_err(|e| InferError::Unify(e, c.span))?;
+        }
+        Ok(())
+    }
+
+    /// 推导单个函数体：声明泛型用 Rigid（skolem）检查，`_` 推导变量仍用 fresh。
+    fn check_function(&mut self, f: &HirFunction) -> IResult<CheckedFunction> {
+        let scheme = self.globals.get(&f.name).cloned().unwrap_or_else(|| {
+            let (s, _) = function_scheme(f, self.fresh);
+            s
+        });
+
+        let generic_count = f.generics.len() as TyVar;
+        let mut inst_sub = Subst::new();
+        for &v in &scheme.vars {
+            if v < generic_count {
+                inst_sub.insert(v, Ty::Rigid(v));
+            } else {
+                let fv = self.fresh_ty();
+                inst_sub.insert(v, fv);
+            }
+        }
+        let instantiated = scheme.ty.apply(&inst_sub);
+        let param_tys = match &instantiated {
+            Ty::Fun(ps, _) => ps.clone(),
+            _ => Vec::new(),
+        };
+        let ret_ty = match &instantiated {
+            Ty::Fun(_, r) => (**r).clone(),
+            _ => self.fresh_ty(),
+        };
+
+        let mut env = Env::new();
+        for (bind, ty) in f.params.iter().zip(param_tys.iter()) {
+            env.insert(bind.id, Scheme::mono(ty.clone()));
+            self.bind_types.insert(bind.id, ty.clone());
+        }
+
+        let prev_ret = self.current_ret.replace(ret_ty.clone());
+        let prev_generics = std::mem::replace(&mut self.current_generics, f.bounds.clone());
+        let prev_preds = std::mem::take(&mut self.pending_preds);
+
+        let (sub, body_ty) = self.infer(&env, &f.body)?;
+        let body_ty = body_ty.apply(&sub);
+        // 函数体类型与声明返回类型合一；注解为 `_` 时 ret_ty 本身是变量，自然接受。
+        // 若函数体是 Never（全部分支 return/loop），仍以声明返回类型作为有效结果。
+        let s_ret = unify(&body_ty, &ret_ty).map_err(|e| InferError::Unify(e, f.span))?;
+        let mut final_ty = body_ty.apply(&s_ret);
+        if final_ty.is_never() {
+            final_ty = ret_ty.apply(&s_ret);
+        }
+        let total = compose(&sub, &s_ret);
+        self.solve_predicates(&total)?;
+        self.pending_preds = prev_preds;
+        self.current_ret = prev_ret;
+
+        // 把最终替换应用到本函数记录的全部类型标注上（深度展开变量链）。
+        for t in self.expr_types.values_mut() {
+            *t = apply_deep(t, &total);
+        }
+        for t in self.bind_types.values_mut() {
+            *t = apply_deep(t, &total);
+        }
+        let params: Vec<Ty> = param_tys.iter().map(|t| apply_deep(t, &total)).collect();
+        let ret = apply_deep(&ret_ty, &total);
+        let final_ty = apply_deep(&final_ty, &total);
+
+        // 穷尽性与不可达臂检查（依赖最终化的表达式类型）。
+        self.check_body_matches(&f.body)?;
+
+        self.current_generics = prev_generics;
+
+        Ok(CheckedFunction {
+            name: f.name.clone(),
+            scheme,
+            body_ty: final_ty,
+            params,
+            ret,
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // 穷尽性检查遍历
+    // ------------------------------------------------------------------
+
+    fn check_body_matches(&mut self, expr: &HirExpr) -> IResult<()> {
+        match &expr.kind {
+            HirExprKind::Match { scrutinee, arms } => {
+                self.check_body_matches(scrutinee)?;
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        self.check_body_matches(g)?;
+                    }
+                    self.check_body_matches(&arm.body)?;
+                }
+                let scrut_ty =
+                    self.expr_types.get(&scrutinee.id).cloned().unwrap_or(Ty::Error);
+                let analysis = analyze_match(&scrut_ty, arms, &|ty| self.constructors_of(ty));
+                if let Err(witness) = analysis.completeness {
+                    return Err(InferError::NonExhaustive { witness, span: expr.span });
+                }
+                for idx in analysis.unreachable_arms {
+                    let span = arms.get(idx).map(|a| a.span).unwrap_or(expr.span);
+                    self.warnings.push(Warning {
+                        message: "不可达的 match 分支：模式已被前面的分支覆盖".into(),
+                        span,
+                    });
+                }
+            }
+            HirExprKind::Call { callee, args } => {
+                self.check_body_matches(callee)?;
+                for a in args {
+                    self.check_body_matches(a)?;
+                }
+            }
+            HirExprKind::Closure { body, .. } => self.check_body_matches(body)?,
+            HirExprKind::Let { value, body, .. } => {
+                self.check_body_matches(value)?;
+                self.check_body_matches(body)?;
+            }
+            HirExprKind::If { cond, then, els } => {
+                self.check_body_matches(cond)?;
+                self.check_body_matches(then)?;
+                if let Some(e) = els {
+                    self.check_body_matches(e)?;
+                }
+            }
+            HirExprKind::Binary { lhs, rhs, .. } => {
+                self.check_body_matches(lhs)?;
+                self.check_body_matches(rhs)?;
+            }
+            HirExprKind::Unary { expr, .. }
+            | HirExprKind::Field { base: expr, .. }
+            | HirExprKind::Try(expr)
+            | HirExprKind::Loop(expr)
+            | HirExprKind::Await(expr) => self.check_body_matches(expr)?,
+            HirExprKind::Index { base, index } => {
+                self.check_body_matches(base)?;
+                self.check_body_matches(index)?;
+            }
+            HirExprKind::Tuple(items) | HirExprKind::Array(items) | HirExprKind::Block(items) => {
+                for i in items {
+                    self.check_body_matches(i)?;
+                }
+            }
+            HirExprKind::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    self.check_body_matches(v)?;
+                }
+            }
+            HirExprKind::Return(Some(v)) | HirExprKind::Cast { expr: v, .. } => {
+                self.check_body_matches(v)?
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// 某类型在模式匹配中的构造子签名；`None` 表示无限/不可枚举类型。
+    fn constructors_of(&self, ty: &Ty) -> Option<Vec<CtorInfo>> {
+        match ty {
+            Ty::Ref(inner) | Ty::Nullable(inner) => self.constructors_of(inner),
+            Ty::Con(name) if name == "bool" => Some(vec![
+                CtorInfo {
+                    key: "true".into(),
+                    display: "true".into(),
+                    fields: vec![],
+                    field_names: vec![],
+                },
+                CtorInfo {
+                    key: "false".into(),
+                    display: "false".into(),
+                    fields: vec![],
+                    field_names: vec![],
+                },
+            ]),
+            Ty::Tuple(elems) => Some(vec![CtorInfo {
+                key: "()".into(),
+                display: "()".into(),
+                fields: elems.clone(),
+                field_names: vec![],
+            }]),
+            Ty::App(name, args) => {
+                if let Some(decl) = self.enum_defs.get(name) {
+                    let var_map: HashMap<String, Ty> = decl
+                        .generics
+                        .iter()
+                        .enumerate()
+                        .map(|(i, g)| (g.clone(), args.get(i).cloned().unwrap_or(Ty::Error)))
+                        .collect();
+                    let ctors = decl
+                        .variants
+                        .iter()
+                        .map(|v| {
+                            let key = format!("{}::{}", name, v.name);
+                            let fields = if !v.tuple_fields.is_empty() {
+                                v.tuple_fields.iter().map(|t| resolve_hty(t, &var_map)).collect()
+                            } else {
+                                v.named_fields.iter().map(|(_, t)| resolve_hty(t, &var_map)).collect()
+                            };
+                            let field_names =
+                                v.named_fields.iter().map(|(n, _)| n.clone()).collect();
+                            CtorInfo {
+                                display: key.clone(),
+                                key,
+                                fields,
+                                field_names,
+                            }
+                        })
+                        .collect();
+                    return Some(ctors);
+                }
+                if let Some((generics, fields)) = self.struct_decls.get(name) {
+                    let var_map: HashMap<String, Ty> = generics
+                        .iter()
+                        .enumerate()
+                        .map(|(i, g)| (g.clone(), args.get(i).cloned().unwrap_or(Ty::Error)))
+                        .collect();
+                    let f_tys: Vec<Ty> =
+                        fields.iter().map(|(_, t)| resolve_hty(t, &var_map)).collect();
+                    let f_names: Vec<String> = fields.iter().map(|(n, _)| n.clone()).collect();
+                    return Some(vec![CtorInfo {
+                        key: format!("struct:{}", name),
+                        display: name.clone(),
+                        fields: f_tys,
+                        field_names: f_names,
+                    }]);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 算法 W 主体
+    // ------------------------------------------------------------------
+
+    fn infer(&mut self, env: &Env, expr: &HirExpr) -> IResult<(Subst, Ty)> {
+        let (sub, ty) = self.infer_inner(env, expr)?;
+        self.expr_types.insert(expr.id, ty.clone());
+        Ok((sub, ty))
+    }
+
+    fn infer_inner(&mut self, env: &Env, expr: &HirExpr) -> IResult<(Subst, Ty)> {
+        let span = expr.span;
+        match &expr.kind {
+            HirExprKind::Error => Ok((Subst::new(), Ty::Error)),
+
+            HirExprKind::Lit(lit) => Ok((Subst::new(), literal_ty(lit))),
+
+            HirExprKind::Var(Resolved::Local(id)) => {
+                let scheme = env.get(id).cloned().ok_or_else(|| {
+                    InferError::Custom(format!("unbound local #{}", id), span)
+                })?;
+                let ty = scheme.instantiate(&mut || {
+                    let v = self.fresh;
+                    self.fresh += 1;
+                    v
+                });
+                Ok((Subst::new(), ty))
+            }
+
+            HirExprKind::Var(Resolved::Global(path)) => {
+                let name = path.join("::");
+                let Some(s) = self.globals.get(&name).cloned() else {
+                    return Err(InferError::Unbound(name, span));
+                };
+                let bounds = self.fn_bounds.get(&name).cloned().unwrap_or_default();
+                if bounds.is_empty() {
+                    let ty = s.instantiate(&mut || {
+                        let v = self.fresh;
+                        self.fresh += 1;
+                        v
+                    });
+                    Ok((Subst::new(), ty))
+                } else {
+                    // 带约束的泛型函数：实例化时记录量化变量 → fresh 的映射，
+                    // 以便把约束挂到本次调用的具体类型变量上。
+                    let mut sub = Subst::new();
+                    let mut map: HashMap<TyVar, Ty> = HashMap::new();
+                    for &v in &s.vars {
+                        let fv = self.fresh_ty();
+                        sub.insert(v, fv.clone());
+                        map.insert(v, fv);
+                    }
+                    for (qv, traits) in bounds {
+                        if let Some(t) = map.get(&qv) {
+                            for tr in traits {
+                                self.pending_preds.push((tr, t.clone(), span));
+                            }
+                        }
+                    }
+                    Ok((Subst::new(), s.ty.apply(&sub)))
+                }
+            }
+
+            HirExprKind::Var(Resolved::External(_path)) => {
+                // 外部库符号：首版按未知多态值处理，由使用处约束。
+                Ok((Subst::new(), self.fresh_ty()))
+            }
+
+            HirExprKind::Closure { params, body } => {
+                let mut env2 = env.clone();
+                let mut param_tys = Vec::new();
+                for p in params {
+                    let tv = self.fresh_ty();
+                    param_tys.push(tv.clone());
+                    env2.insert(p.id, Scheme::mono(tv.clone()));
+                    self.bind_types.insert(p.id, tv);
+                }
+                let (sub, body_ty) = self.infer(&env2, body)?;
+                let tys: Vec<Ty> = param_tys.iter().map(|t| t.apply(&sub)).collect();
+                let ret = body_ty.apply(&sub);
+                Ok((sub, Ty::Fun(tys, Box::new(ret))))
+            }
+
+            HirExprKind::Let { bind, ty, value, body } => {
+                let (s1, t1) = self.infer(env, value)?;
+                let env1 = apply_env(env, &s1);
+
+                let value_ty = match ty {
+                    Some(ht) => {
+                        let annotated = hir_ty_to_ty(ht, &[]);
+                        let s = unify(&t1.apply(&s1), &annotated)
+                            .map_err(|e| InferError::Unify(e, value.span))?;
+                        annotated.apply(&s)
+                    }
+                    None => t1.apply(&s1),
+                };
+
+                let scheme = Scheme::generalize(&env1, &value_ty);
+                self.bind_types.insert(bind.id, value_ty);
+                let mut env2 = env1;
+                env2.insert(bind.id, scheme);
+                let (s2, t2) = self.infer(&env2, body)?;
+                Ok((compose(&s1, &s2), t2))
+            }
+
+            HirExprKind::Call { callee, args } => {
+                let (s1, t_callee) = self.infer(env, callee)?;
+                let env1 = apply_env(env, &s1);
+
+                let mut sub = s1;
+                let mut arg_tys = Vec::new();
+                let mut current_env = env1;
+                for arg in args {
+                    let (s, t) = self.infer(&current_env, arg)?;
+                    sub = compose(&sub, &s);
+                    current_env = apply_env(&current_env, &s);
+                    arg_tys.push(t.apply(&sub));
+                }
+
+                let result = self.fresh_ty();
+                let expected = Ty::Fun(arg_tys, Box::new(result.clone()));
+                let s_fn = unify(&t_callee.apply(&sub), &expected)
+                    .map_err(|e| InferError::Unify(e, span))?;
+                sub = compose(&sub, &s_fn);
+                let result_ty = result.apply(&sub);
+                Ok((sub, result_ty))
+            }
+
+            HirExprKind::If { cond, then, els } => {
+                let (s1, t_cond) = self.infer(env, cond)?;
+                let s_bool = unify(&t_cond, &Ty::bool())
+                    .map_err(|e| InferError::Unify(e, cond.span))?;
+                let sub = compose(&s1, &s_bool);
+                let env1 = apply_env(env, &sub);
+
+                let (s2, t_then) = self.infer(&env1, then)?;
+                let env2 = apply_env(&env1, &s2);
+                match els {
+                    Some(e) => {
+                        let (s3, t_else) = self.infer(&env2, e)?;
+                        let then_ty = t_then.apply(&s3);
+                        let else_ty = t_else.apply(&s3);
+                        let (s_join, joined) = self.join_branches(&then_ty, &else_ty, span)?;
+                        let total = compose(&sub, &compose(&compose(&s2, &s3), &s_join));
+                        let ty = joined.apply(&total);
+                        Ok((total, ty))
+                    }
+                    None => Ok((compose(&sub, &s2), Ty::unit())),
+                }
+            }
+
+            HirExprKind::Match { scrutinee, arms } => {
+                let (s0, t_scrut) = self.infer(env, scrutinee)?;
+                let mut sub = s0;
+                let scrut_ty = t_scrut.apply(&sub);
+                let mut result_ty: Option<Ty> = None;
+                for arm in arms {
+                    let (sp, binds) = self.check_pattern(&arm.pat, &scrut_ty.apply(&sub), arm.span)?;
+                    sub = compose(&sub, &sp);
+                    let mut env_arm = apply_env(env, &sub);
+                    for (id, ty) in binds {
+                        env_arm.insert(id, Scheme::mono(ty.apply(&sub)));
+                    }
+                    if let Some(g) = &arm.guard {
+                        let (sg, tg) = self.infer(&env_arm, g)?;
+                        let sb = unify(&tg, &Ty::bool())
+                            .map_err(|e| InferError::Unify(e, g.span))?;
+                        sub = compose(&sub, &compose(&sg, &sb));
+                        env_arm = apply_env(&env_arm, &sb);
+                    }
+                    let (sa, ta) = self.infer(&env_arm, &arm.body)?;
+                    sub = compose(&sub, &sa);
+                    let ta = ta.apply(&sub);
+                    match &result_ty {
+                        None => result_ty = Some(ta),
+                        Some(rt) => {
+                            let (sj, joined) = self.join_branches(rt, &ta, arm.span)?;
+                            result_ty = Some(joined);
+                            sub = compose(&sub, &sj);
+                        }
+                    }
+                }
+                let ty = result_ty.unwrap_or_else(Ty::unit);
+                Ok((sub.clone(), ty.apply(&sub)))
+            }
+
+            HirExprKind::Block(exprs) => {
+                let mut sub = Subst::new();
+                let mut env1 = env.clone();
+                let mut ty = Ty::unit();
+                for e in exprs {
+                    let (s, t) = self.infer(&env1, e)?;
+                    sub = compose(&sub, &s);
+                    env1 = apply_env(&env1, &s);
+                    ty = t.apply(&sub);
+                }
+                Ok((sub, ty))
+            }
+
+            HirExprKind::Binary { op, lhs, rhs } => {
+                self.infer_binary(env, op, lhs, rhs, span)
+            }
+
+            HirExprKind::Unary { op, expr: inner } => {
+                let (s, t) = self.infer(env, inner)?;
+                match op {
+                    UnOp::Neg => {
+                        let a = self.fresh_ty();
+                        let su = unify(&t, &a).map_err(|e| InferError::Unify(e, span))?;
+                        let ty = a.apply(&su);
+                        self.require_trait(&ty, "Num", span);
+                        Ok((compose(&s, &su), ty))
+                    }
+                    UnOp::Not => {
+                        let su = unify(&t, &Ty::bool())
+                            .map_err(|e| InferError::Unify(e, span))?;
+                        Ok((compose(&s, &su), Ty::bool()))
+                    }
+                    UnOp::Ref => Ok((s, Ty::Ref(Box::new(t)))),
+                    UnOp::Deref => {
+                        let a = self.fresh_ty();
+                        let su = unify(&t, &Ty::Ref(Box::new(a.clone())))
+                            .map_err(|e| InferError::Unify(e, span))?;
+                        Ok((compose(&s, &su), a.apply(&su)))
+                    }
+                    UnOp::Try => self.infer_try(s, t, span),
+                }
+            }
+
+            HirExprKind::Try(inner) => {
+                let (s, t) = self.infer(env, inner)?;
+                self.infer_try(s, t, span)
+            }
+
+            HirExprKind::Field { base, name, safe } => {
+                let (s, t) = self.infer(env, base)?;
+                let base_ty = t.apply(&s);
+                let field_ty = self
+                    .lookup_field(&base_ty, name)
+                    .map_err(|_| InferError::BadField {
+                        ty: base_ty.clone(),
+                        field: name.clone(),
+                        span,
+                    })?;
+                let ty = if *safe { Ty::Nullable(Box::new(field_ty)) } else { field_ty };
+                Ok((s, ty))
+            }
+
+            HirExprKind::Index { base, index } => {
+                let (s1, t_base) = self.infer(env, base)?;
+                let (s2, t_idx) = self.infer(&apply_env(env, &s1), index)?;
+                let sub = compose(&s1, &s2);
+                let elem = self.fresh_ty();
+                let expected = Ty::App("List".into(), vec![elem.clone()]);
+                let su = unify(&t_base.apply(&sub), &expected)
+                    .map_err(|e| InferError::Unify(e, span))?;
+                let si = unify(&t_idx.apply(&sub), &Ty::int())
+                    .map_err(|e| InferError::Unify(e, span))?;
+                Ok((compose(&sub, &compose(&su, &si)), elem))
+            }
+
+            HirExprKind::StructLit { path, fields } => {
+                let mut sub = Subst::new();
+                let mut value_tys = Vec::new();
+                for (_, e) in fields {
+                    let (s, t) = self.infer(env, e)?;
+                    sub = compose(&sub, &s);
+                    value_tys.push(t.apply(&sub));
+                }
+                let name = path.join("::");
+
+                // 具名结构体字面量
+                if let Some((generics, decls)) = self.struct_decls.get(&name).cloned() {
+                    let gargs: Vec<Ty> = (0..generics.len()).map(|_| self.fresh_ty()).collect();
+                    let vars: HashMap<String, Ty> =
+                        generics.iter().cloned().zip(gargs.iter().cloned()).collect();
+                    if fields.len() != decls.len() {
+                        return Err(InferError::Custom(
+                            format!(
+                                "struct {} expects {} fields, got {}",
+                                name,
+                                decls.len(),
+                                fields.len()
+                            ),
+                            span,
+                        ));
+                    }
+                    for ((fname, _), vty) in fields.iter().zip(value_tys.iter()) {
+                        let (_, ht) = decls.iter().find(|(n, _)| n == fname).ok_or_else(|| {
+                            InferError::BadField {
+                                ty: Ty::App(name.clone(), gargs.clone()),
+                                field: fname.clone(),
+                                span,
+                            }
+                        })?;
+                        let declared = resolve_hty(ht, &vars).apply(&sub);
+                        let su = unify(vty, &declared).map_err(|e| InferError::Unify(e, span))?;
+                        sub = compose(&sub, &su);
+                    }
+                    let ty = Ty::App(name, gargs.iter().map(|t| t.apply(&sub)).collect());
+                    return Ok((sub, ty));
+                }
+
+                // 枚举具名变体构造：`Shape::Rect { w: 1.0, h: 2.0 }`
+                if let Some(info) = self.variant_info.get(&name).cloned() {
+                    if info.named_fields.is_empty() {
+                        return Err(InferError::BadField {
+                            ty: Ty::App(info.enum_name.clone(), vec![]),
+                            field: name.clone(),
+                            span,
+                        });
+                    }
+                    let gargs: Vec<Ty> = (0..info.generics.len()).map(|_| self.fresh_ty()).collect();
+                    let vars: HashMap<String, Ty> = info
+                        .generics
+                        .iter()
+                        .cloned()
+                        .zip(gargs.iter().cloned())
+                        .collect();
+                    if fields.len() != info.named_fields.len() {
+                        return Err(InferError::Custom(
+                            format!(
+                                "变体 {} 期待 {} 个字段，实际 {}",
+                                name,
+                                info.named_fields.len(),
+                                fields.len()
+                            ),
+                            span,
+                        ));
+                    }
+                    for ((fname, _), vty) in fields.iter().zip(value_tys.iter()) {
+                        let (_, ht) = info
+                            .named_fields
+                            .iter()
+                            .find(|(n, _)| n == fname)
+                            .ok_or_else(|| InferError::BadField {
+                                ty: Ty::App(info.enum_name.clone(), gargs.clone()),
+                                field: fname.clone(),
+                                span,
+                            })?;
+                        let declared = resolve_hty(ht, &vars).apply(&sub);
+                        let su = unify(vty, &declared).map_err(|e| InferError::Unify(e, span))?;
+                        sub = compose(&sub, &su);
+                    }
+                    let ty = Ty::App(
+                        info.enum_name.clone(),
+                        gargs.iter().map(|t| t.apply(&sub)).collect(),
+                    );
+                    return Ok((sub, ty));
+                }
+
+                // 外部未知类型：按具名类型宽容构造
+                Ok((sub, Ty::App(name, Vec::new())))
+            }
+
+            HirExprKind::Tuple(items) => {
+                let mut sub = Subst::new();
+                let mut tys = Vec::new();
+                let mut env1 = env.clone();
+                for item in items {
+                    let (s, t) = self.infer(&env1, item)?;
+                    sub = compose(&sub, &s);
+                    env1 = apply_env(&env1, &s);
+                    tys.push(t.apply(&sub));
+                }
+                Ok((sub, Ty::Tuple(tys)))
+            }
+
+            HirExprKind::Array(items) => {
+                let mut sub = Subst::new();
+                let mut elem: Option<Ty> = None;
+                let mut env1 = env.clone();
+                for item in items {
+                    let (s, t) = self.infer(&env1, item)?;
+                    sub = compose(&sub, &s);
+                    env1 = apply_env(&env1, &s);
+                    let t = t.apply(&sub);
+                    match &elem {
+                        None => elem = Some(t),
+                        Some(e) => {
+                            let su = unify(e, &t).map_err(|err| InferError::Unify(err, span))?;
+                            elem = Some(e.apply(&su));
+                            sub = compose(&sub, &su);
+                        }
+                    }
+                }
+                let e = elem.unwrap_or_else(|| self.fresh_ty()).apply(&sub);
+                Ok((sub, Ty::App("List".into(), vec![e])))
+            }
+
+            HirExprKind::Cast { expr: inner, ty } => {
+                let (s, _) = self.infer(env, inner)?;
+                Ok((s, hir_ty_to_ty(ty, &[])))
+            }
+
+            HirExprKind::Await(inner) => {
+                let (s, t) = self.infer(env, inner)?;
+                let a = self.fresh_ty();
+                let su = unify(&t, &Ty::App("Future".into(), vec![a.clone()]))
+                    .map_err(|e| InferError::Unify(e, span))?;
+                Ok((compose(&s, &su), a.apply(&su)))
+            }
+
+            HirExprKind::Return(value) => {
+                let expected = self.current_ret.clone().unwrap_or_else(Ty::unit);
+                match value {
+                    Some(v) => {
+                        let (s, t) = self.infer(env, v)?;
+                        let su = unify(&t.apply(&s), &expected)
+                            .map_err(|e| InferError::Unify(e, span))?;
+                        Ok((compose(&s, &su), Ty::Never))
+                    }
+                    None => {
+                        let su = unify(&Ty::unit(), &expected)
+                            .map_err(|e| InferError::Unify(e, span))?;
+                        Ok((su, Ty::Never))
+                    }
+                }
+            }
+
+            HirExprKind::Break | HirExprKind::Continue => Ok((Subst::new(), Ty::Never)),
+
+            HirExprKind::Loop(body) => {
+                let (s, t) = self.infer(env, body)?;
+                let diverging = t.apply(&s).is_never();
+                Ok((s, if diverging { Ty::Never } else { Ty::unit() }))
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 子推导辅助：trait 求解
+    // ------------------------------------------------------------------
+
+    fn trait_closure(&self, start: &str) -> HashSet<String> {
+        let mut out = HashSet::new();
+        let mut stack = vec![start.to_string()];
+        while let Some(cur) = stack.pop() {
+            if cur == start && !out.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(info) = self.traits.get(&cur) {
+                for st in &info.supertraits {
+                    if out.insert(st.clone()) {
+                        stack.push(st.clone());
+                    }
+                }
+            }
+            for st in builtin_supertraits(&cur) {
+                if out.insert(st.to_string()) {
+                    stack.push(st.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    fn trait_implies(&self, bound: &str, tr: &str) -> bool {
+        if bound == tr {
+            return true;
+        }
+        self.trait_closure(bound).contains(tr)
+    }
+
+    fn generic_bound_implies(&self, idx: usize, tr: &str) -> bool {
+        self.current_generics
+            .get(idx)
+            .map(|bs| bs.iter().any(|b| self.trait_implies(b, tr)))
+            .unwrap_or(false)
+    }
+
+    /// 判断类型是否满足 trait 约束（含内建表、容器传递、泛型边界与用户 impl）。
+    fn satisfies(&self, ty: &Ty, tr: &str) -> bool {
+        if tr == "Cmp" {
+            return self.satisfies_cmp(ty);
+        }
+        match ty {
+            Ty::Var(v) => {
+                if (*v as usize) < self.current_generics.len() {
+                    self.generic_bound_implies(*v as usize, tr)
+                } else {
+                    true // 未定推导变量：留待具体化后再判
+                }
+            }
+            Ty::Rigid(v) => self.generic_bound_implies(*v as usize, tr),
+            Ty::Error | Ty::Never => true,
+            Ty::Constrained(inner, bounds) => {
+                bounds.iter().any(|b| self.trait_implies(b, tr)) || self.satisfies(inner, tr)
+            }
+            Ty::Ref(inner) | Ty::Nullable(inner) => self.satisfies(inner, tr),
+            Ty::App(name, args) => {
+                if name == "List" || name == "Option" || name == "Result" {
+                    return args.iter().all(|a| self.satisfies(a, tr));
+                }
+                if self
+                    .user_impls
+                    .get(name)
+                    .map(|ts| ts.iter().any(|t| self.trait_implies(t, tr)))
+                    .unwrap_or(false)
+                {
+                    return true;
+                }
+                is_builtin_impl(name, tr)
+            }
+            Ty::Con(name) => {
+                if self
+                    .user_impls
+                    .get(name)
+                    .map(|ts| ts.iter().any(|t| self.trait_implies(t, tr)))
+                    .unwrap_or(false)
+                {
+                    return true;
+                }
+                is_builtin_impl(name, tr)
+            }
+            Ty::Fun(..) | Ty::Tuple(_) => false,
+        }
+    }
+
+    /// 比较运算符（`< <= > >=`）的约束：数值与字符可比较；泛型要求 `Ord`/`Num` 边界。
+    fn satisfies_cmp(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Var(v) => {
+                if (*v as usize) < self.current_generics.len() {
+                    let idx = *v as usize;
+                    self.generic_bound_implies(idx, "Ord")
+                        || self.generic_bound_implies(idx, "Num")
+                } else {
+                    true
+                }
+            }
+            Ty::Rigid(v) => {
+                let idx = *v as usize;
+                self.generic_bound_implies(idx, "Ord") || self.generic_bound_implies(idx, "Num")
+            }
+            Ty::Error | Ty::Never => true,
+            Ty::Constrained(inner, bounds) => {
+                bounds.iter().any(|b| self.trait_implies(b, "Ord") || self.trait_implies(b, "Num"))
+                    || self.satisfies_cmp(inner)
+            }
+            Ty::Ref(inner) | Ty::Nullable(inner) => self.satisfies_cmp(inner),
+            Ty::Con(name) => is_numeric_name(name) || name == "char",
+            Ty::App(name, _) => self
+                .user_impls
+                .get(name)
+                .map(|ts| ts.iter().any(|t| t == "Ord" || t == "Num"))
+                .unwrap_or(false),
+            Ty::Fun(..) | Ty::Tuple(_) => false,
+        }
+    }
+
+    /// 在函数末尾解析所有待检查约束。
+    fn solve_predicates(&mut self, sub: &Subst) -> IResult<()> {
+        let preds = std::mem::take(&mut self.pending_preds);
+        for (tr, ty, span) in preds {
+            let resolved = apply_deep(&ty, sub);
+            if !self.satisfies(&resolved, &tr) {
+                return Err(InferError::Custom(
+                    format!("类型 {:?} 不满足约束 `{}`", resolved, tr),
+                    span,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// 检查模式与 scrutinee 类型的结构一致性，返回引入的绑定及其类型。
+    fn check_pattern(
+        &mut self,
+        pat: &HirPat,
+        scrut: &Ty,
+        span: Span,
+    ) -> IResult<(Subst, Vec<(BindId, Ty)>)> {
+        match &pat.kind {
+            HirPatKind::Wildcard => Ok((Subst::new(), Vec::new())),
+
+            HirPatKind::Bind(b) => {
+                self.bind_types.insert(b.id, scrut.clone());
+                Ok((Subst::new(), vec![(b.id, scrut.clone())]))
+            }
+
+            HirPatKind::Lit(lit) => {
+                let s = unify(scrut, &literal_ty(lit))
+                    .map_err(|e| InferError::Unify(e, span))?;
+                Ok((s.clone(), Vec::new()))
+            }
+
+            HirPatKind::Ref(inner) => {
+                let elem = self.fresh_ty();
+                let s = unify(scrut, &Ty::Ref(Box::new(elem.clone())))
+                    .map_err(|e| InferError::Unify(e, span))?;
+                let (s2, binds) = self.check_pattern(inner, &elem.apply(&s), span)?;
+                Ok((compose(&s, &s2), binds))
+            }
+
+            HirPatKind::Tuple(ps) => {
+                let elems: Vec<Ty> = (0..ps.len()).map(|_| self.fresh_ty()).collect();
+                let s = unify(scrut, &Ty::Tuple(elems.clone()))
+                    .map_err(|e| InferError::Unify(e, span))?;
+                let mut sub = s;
+                let mut binds = Vec::new();
+                for (p, e) in ps.iter().zip(elems) {
+                    let (sp, b) = self.check_pattern(p, &e.apply(&sub), span)?;
+                    sub = compose(&sub, &sp);
+                    binds.extend(b);
+                }
+                Ok((sub, binds))
+            }
+
+            HirPatKind::Variant { path, args } => {
+                let key = path.join("::");
+                let Some(info) = self.variant_info.get(&key).cloned() else {
+                    // 未知变体（外部枚举）：fresh 字段，宽容处理。
+                    let mut sub = Subst::new();
+                    let mut binds = Vec::new();
+                    for p in args {
+                        let fresh = self.fresh_ty();
+                        let (sp, b) = self.check_pattern(p, &fresh, span)?;
+                        sub = compose(&sub, &sp);
+                        binds.extend(b);
+                    }
+                    return Ok((sub, binds));
+                };
+                if !info.named_fields.is_empty() && args.is_empty() {
+                    return Err(InferError::InvalidPattern(span));
+                }
+                if info.tuple_fields.len() != args.len() {
+                    return Err(InferError::InvalidPattern(span));
+                }
+                let generics: Vec<Ty> = (0..info.generics.len())
+                    .map(|_| self.fresh_ty())
+                    .collect();
+                let vars: HashMap<String, Ty> = info
+                    .generics
+                    .iter()
+                    .cloned()
+                    .zip(generics.iter().cloned())
+                    .collect();
+                let enum_ty = Ty::App(info.enum_name.clone(), generics);
+                let s = unify(scrut, &enum_ty).map_err(|e| InferError::Unify(e, span))?;
+                let mut sub = s;
+                let mut binds = Vec::new();
+                for (p, ht) in args.iter().zip(info.tuple_fields.iter()) {
+                    let ft = resolve_hty(ht, &vars).apply(&sub);
+                    let (sp, b) = self.check_pattern(p, &ft, span)?;
+                    sub = compose(&sub, &sp);
+                    binds.extend(b);
+                }
+                Ok((sub, binds))
+            }
+
+            HirPatKind::Struct { path, fields } => {
+                let key = path.join("::");
+                if let Some(info) = self.variant_info.get(&key).cloned() {
+                    if info.named_fields.is_empty() {
+                        return Err(InferError::InvalidPattern(span));
+                    }
+                    let generics: Vec<Ty> = (0..info.generics.len())
+                        .map(|_| self.fresh_ty())
+                        .collect();
+                    let vars: HashMap<String, Ty> = info
+                        .generics
+                        .iter()
+                        .cloned()
+                        .zip(generics.iter().cloned())
+                        .collect();
+                    let enum_ty = Ty::App(info.enum_name.clone(), generics);
+                    let s = unify(scrut, &enum_ty).map_err(|e| InferError::Unify(e, span))?;
+                    let mut sub = s;
+                    let mut binds = Vec::new();
+                    for (fname, p) in fields {
+                        let (_, ht) = info
+                            .named_fields
+                            .iter()
+                            .find(|(n, _)| n == fname)
+                            .ok_or_else(|| InferError::BadField {
+                                ty: enum_ty.clone(),
+                                field: fname.clone(),
+                                span,
+                            })?;
+                        let ft = resolve_hty(ht, &vars).apply(&sub);
+                        let (sp, b) = self.check_pattern(p, &ft, span)?;
+                        sub = compose(&sub, &sp);
+                        binds.extend(b);
+                    }
+                    return Ok((sub, binds));
+                }
+                let Some(fs) = self.struct_fields.get(&key).cloned() else {
+                    // 未知结构体：宽容处理。
+                    let mut sub = Subst::new();
+                    let mut binds = Vec::new();
+                    for (_, p) in fields {
+                        let fresh = self.fresh_ty();
+                        let (sp, b) = self.check_pattern(p, &fresh, span)?;
+                        sub = compose(&sub, &sp);
+                        binds.extend(b);
+                    }
+                    return Ok((sub, binds));
+                };
+                let struct_ty = Ty::App(key.clone(), Vec::new());
+                let s = unify(scrut, &struct_ty).map_err(|e| InferError::Unify(e, span))?;
+                let mut sub = s;
+                let mut binds = Vec::new();
+                for (fname, p) in fields {
+                    let (_, ht) = fs
+                        .iter()
+                        .find(|(n, _)| n == fname)
+                        .ok_or_else(|| InferError::BadField {
+                            ty: struct_ty.clone(),
+                            field: fname.clone(),
+                            span,
+                        })?;
+                    let (sp, b) = self.check_pattern(p, ht, span)?;
+                    sub = compose(&sub, &sp);
+                    binds.extend(b);
+                }
+                Ok((sub, binds))
+            }
+
+            HirPatKind::Or(ps) => {
+                let mut sub = Subst::new();
+                let mut binds: Vec<(BindId, Ty)> = Vec::new();
+                for p in ps {
+                    let (sp, b) = self.check_pattern(p, &scrut.apply(&sub), span)?;
+                    sub = compose(&sub, &sp);
+                    for (id, ty) in b {
+                        if let Some((_, existing)) = binds.iter_mut().find(|(i, _)| *i == id) {
+                            let sj = unify(existing, &ty)
+                                .map_err(|e| InferError::Unify(e, span))?;
+                            *existing = existing.apply(&sj);
+                            sub = compose(&sub, &sj);
+                        } else {
+                            binds.push((id, ty));
+                        }
+                    }
+                }
+                Ok((sub, binds))
+            }
+        }
+    }
+
+    /// 合并两个分支的类型：Never 分支被吸收；否则要求二者合一。
+    fn join_branches(&self, a: &Ty, b: &Ty, span: Span) -> IResult<(Subst, Ty)> {
+        if a.is_never() {
+            return Ok((Subst::new(), b.clone()));
+        }
+        if b.is_never() {
+            return Ok((Subst::new(), a.clone()));
+        }
+        let s = unify(a, b).map_err(|e| InferError::Unify(e, span))?;
+        Ok((s.clone(), a.apply(&s)))
+    }
+
+    fn infer_binary(
+        &mut self,
+        env: &Env,
+        op: &BinOp,
+        lhs: &HirExpr,
+        rhs: &HirExpr,
+        span: Span,
+    ) -> IResult<(Subst, Ty)> {
+        let (s1, t1) = self.infer(env, lhs)?;
+        let env1 = apply_env(env, &s1);
+        let (s2, t2) = self.infer(&env1, rhs)?;
+        let sub = compose(&s1, &s2);
+        let a = t1.apply(&sub);
+        let b = t2.apply(&sub);
+
+        match op {
+            BinOp::Assign => {
+                let su = unify(&a, &b).map_err(|e| InferError::Unify(e, span))?;
+                Ok((compose(&sub, &su), Ty::unit()))
+            }
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                let su = unify(&a, &b).map_err(|e| InferError::Unify(e, span))?;
+                let ty = a.apply(&su);
+                self.require_trait(&ty, "Num", span);
+                Ok((compose(&sub, &su), ty))
+            }
+            BinOp::Eq | BinOp::Ne => {
+                let su = unify(&a, &b).map_err(|e| InferError::Unify(e, span))?;
+                let ty = a.apply(&su);
+                self.require_trait(&ty, "Eq", span);
+                Ok((compose(&sub, &su), Ty::bool()))
+            }
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let su = unify(&a, &b).map_err(|e| InferError::Unify(e, span))?;
+                let ty = a.apply(&su);
+                self.require_trait(&ty, "Cmp", span);
+                Ok((compose(&sub, &su), Ty::bool()))
+            }
+            BinOp::And | BinOp::Or => {
+                let su1 = unify(&a, &Ty::bool()).map_err(|e| InferError::Unify(e, span))?;
+                let su2 = unify(&b.apply(&su1), &Ty::bool())
+                    .map_err(|e| InferError::Unify(e, span))?;
+                Ok((compose(&sub, &compose(&su1, &su2)), Ty::bool()))
+            }
+            BinOp::BitAnd | BinOp::BitOr => {
+                let su1 = unify(&a, &Ty::int()).map_err(|e| InferError::Unify(e, span))?;
+                let su2 = unify(&b.apply(&su1), &Ty::int())
+                    .map_err(|e| InferError::Unify(e, span))?;
+                Ok((compose(&sub, &compose(&su1, &su2)), Ty::int()))
+            }
+            BinOp::Coalesce => {
+                let t = self.fresh_ty();
+                let su1 = unify(&a, &Ty::Nullable(Box::new(t.clone())))
+                    .or_else(|_| unify(&a, &Ty::App("Option".into(), vec![t.clone()])))
+                    .map_err(|e| InferError::Unify(e, span))?;
+                let su2 = unify(&b.apply(&su1), &t.apply(&su1))
+                    .map_err(|e| InferError::Unify(e, span))?;
+                Ok((compose(&sub, &compose(&su1, &su2)), t.apply(&su2)))
+            }
+            BinOp::Range | BinOp::RangeInclusive => {
+                let su1 = unify(&a, &Ty::int()).map_err(|e| InferError::Unify(e, span))?;
+                let su2 = unify(&b.apply(&su1), &Ty::int())
+                    .map_err(|e| InferError::Unify(e, span))?;
+                Ok((compose(&sub, &compose(&su1, &su2)), Ty::App("List".into(), vec![Ty::int()])))
+            }
+        }
+    }
+
+    /// `expr?`：从 `Result<T, E>` / `Option<T>` 中取出 T。
+    fn infer_try(&mut self, sub: Subst, t: Ty, span: Span) -> IResult<(Subst, Ty)> {
+        let a = self.fresh_ty();
+        let e = self.fresh_ty();
+        let result = Ty::App("Result".into(), vec![a.clone(), e]);
+        let option = Ty::App("Option".into(), vec![a.clone()]);
+        let su = unify(&t, &result)
+            .or_else(|_| unify(&t, &option))
+            .map_err(|err| InferError::Unify(err, span))?;
+        Ok((compose(&sub, &su), a.apply(&su)))
+    }
+
+    /// 查找字段/方法类型：结构体字段、impl 方法派发、trait 默认方法、内建方法。
+    fn lookup_field(&mut self, base: &Ty, name: &str) -> IResult<Ty> {
+        let bare = strip_refs(base);
+
+        match &bare {
+            Ty::App(type_name, args) => {
+                let args = args.clone();
+                // 1) 用户 struct 字段（泛型字段按实参替换）
+                if let Some(fields) = self.struct_fields.get(type_name).cloned() {
+                    if let Some((_, ty)) = fields.iter().find(|(n, _)| n == name) {
+                        return Ok(subst_vars(ty, &args));
+                    }
+                }
+                // 2) impl 方法派发（含 trait impl 方法）
+                if let Some(fn_name) = self
+                    .impl_methods
+                    .get(type_name)
+                    .and_then(|m| m.get(name))
+                    .cloned()
+                {
+                    if let Some(ty) = self.impl_method_callable(&fn_name, type_name)? {
+                        return Ok(ty);
+                    }
+                }
+                // 3) trait 默认方法
+                if let Some(ty) = self.trait_default_method(type_name, name)? {
+                    return Ok(ty);
+                }
+                // 4) 内建容器方法
+                if let Some(ty) = self.builtin_app_method(type_name, &args, name) {
+                    return Ok(ty);
+                }
+                Ok(self.fresh_ty())
+            }
+            Ty::Con(type_name) => {
+                if let Some(ty) = self.builtin_con_method(type_name, name) {
+                    return Ok(ty);
+                }
+                Ok(self.fresh_ty())
+            }
+            Ty::Rigid(v) | Ty::Var(v) => {
+                if let Some(ty) = self.generic_bound_method(*v, name)? {
+                    return Ok(ty);
+                }
+                Ok(self.fresh_ty())
+            }
+            _ => Ok(self.fresh_ty()),
+        }
+    }
+
+    /// 泛型参数上的 trait 方法派发：按边界（含超 trait）查方法签名，`Self` 绑定到该参数。
+    fn generic_bound_method(&mut self, v: TyVar, name: &str) -> IResult<Option<Ty>> {
+        let idx = v as usize;
+        let Some(bounds) = self.current_generics.get(idx).cloned() else {
+            return Ok(None);
+        };
+        let self_ty = Ty::Rigid(v);
+        for b in &bounds {
+            let mut candidates = vec![b.clone()];
+            let mut closure: Vec<String> = self.trait_closure(b).into_iter().collect();
+            closure.sort();
+            candidates.extend(closure);
+            for tn in candidates {
+                let Some(tinfo) = self.traits.get(&tn).cloned() else {
+                    continue;
+                };
+                let Some(mi) = tinfo.methods.get(name) else {
+                    continue;
+                };
+                let mut vars: HashMap<String, Ty> = HashMap::new();
+                for g in &tinfo.generics {
+                    vars.insert(g.clone(), self.fresh_ty());
+                }
+                vars.insert("Self".into(), self_ty.clone());
+                for (an, _) in &tinfo.assoc_types {
+                    vars.insert(format!("Self::{}", an), self.fresh_ty());
+                }
+                let params: Vec<Ty> = mi.params.iter().map(|h| resolve_hty(h, &vars)).collect();
+                let ret = mi
+                    .ret
+                    .as_ref()
+                    .map(|h| resolve_hty(h, &vars))
+                    .unwrap_or_else(Ty::unit);
+                if params.is_empty() {
+                    return Ok(Some(Ty::Fun(Vec::new(), Box::new(ret))));
+                }
+                return Ok(Some(Ty::Fun(params[1..].to_vec(), Box::new(ret))));
+            }
+        }
+        Ok(None)
+    }
+
+    /// impl 方法作为可调用值（去掉接收者参数）。
+    fn impl_method_callable(&mut self, fn_name: &str, target: &str) -> IResult<Option<Ty>> {
+        let Some(scheme) = self.globals.get(fn_name).cloned() else {
+            return Ok(None);
+        };
+        let ty = scheme.instantiate(&mut || {
+            let v = self.fresh;
+            self.fresh += 1;
+            v
+        });
+        match ty {
+            Ty::Fun(params, ret) if !params.is_empty() => {
+                if receiver_matches(&params[0], target) {
+                    Ok(Some(Ty::Fun(params[1..].to_vec(), ret)))
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// 查找由 trait 默认实现提供的实例方法。
+    fn trait_default_method(&mut self, target: &str, name: &str) -> IResult<Option<Ty>> {
+        let impls = self.impls.clone();
+        for im in &impls {
+            if im.target != target {
+                continue;
+            }
+            let Some(tr) = &im.trait_name else { continue };
+            let Some(tinfo) = self.traits.get(tr).cloned() else { continue };
+            let Some(mi) = tinfo.methods.get(name) else { continue };
+            if !mi.has_default {
+                continue;
+            }
+            let mut vars: HashMap<String, Ty> = HashMap::new();
+            for g in &tinfo.generics {
+                vars.insert(g.clone(), self.fresh_ty());
+            }
+            vars.insert("Self".into(), Ty::App(target.to_string(), Vec::new()));
+            for (an, default) in &tinfo.assoc_types {
+                let bound = im
+                    .assoc_types
+                    .iter()
+                    .find(|(n, _)| n == an)
+                    .map(|(_, h)| h.clone())
+                    .or_else(|| default.clone());
+                if let Some(h) = bound {
+                    vars.insert(format!("Self::{}", an), resolve_hty(&h, &HashMap::new()));
+                }
+            }
+            let params: Vec<Ty> = mi.params.iter().map(|h| resolve_hty(h, &vars)).collect();
+            let ret = mi.ret.as_ref().map(|h| resolve_hty(h, &vars)).unwrap_or_else(Ty::unit);
+            if params.is_empty() {
+                return Ok(Some(Ty::Fun(Vec::new(), Box::new(ret))));
+            }
+            return Ok(Some(Ty::Fun(params[1..].to_vec(), Box::new(ret))));
+        }
+        Ok(None)
+    }
+
+    fn builtin_app_method(&mut self, type_name: &str, args: &[Ty], name: &str) -> Option<Ty> {
+        if type_name == "List" {
+            let elem = args.first().cloned().unwrap_or_else(|| self.fresh_ty());
+            match name {
+                "map" => {
+                    let u = self.fresh_ty();
+                    return Some(Ty::Fun(
+                        vec![Ty::Fun(vec![elem], Box::new(u.clone()))],
+                        Box::new(Ty::App("List".into(), vec![u])),
+                    ));
+                }
+                "sum" => return Some(Ty::Fun(Vec::new(), Box::new(elem))),
+                "len" => return Some(Ty::Fun(Vec::new(), Box::new(Ty::int()))),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn builtin_con_method(&mut self, type_name: &str, name: &str) -> Option<Ty> {
+        match (type_name, name) {
+            ("String", "len") => Some(Ty::Fun(Vec::new(), Box::new(Ty::int()))),
+            ("f64", "sqrt") | ("f32", "sqrt") => {
+                Some(Ty::Fun(Vec::new(), Box::new(Ty::float())))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// 去掉 `&` / `T?` 外壳。
+fn strip_refs(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Ref(inner) | Ty::Nullable(inner) => strip_refs(inner),
+        other => other.clone(),
+    }
+}
+
+/// 接收者参数类型是否指向目标类型（忽略引用层）。
+fn receiver_matches(param: &Ty, target: &str) -> bool {
+    match strip_refs(param) {
+        Ty::App(n, _) | Ty::Con(n) => n == target,
+        _ => false,
+    }
+}
+
+fn subst_vars(ty: &Ty, args: &[Ty]) -> Ty {
+    if args.is_empty() {
+        return ty.clone();
+    }
+    let mut sub = Subst::new();
+    for (i, a) in args.iter().enumerate() {
+        sub.insert(i as TyVar, a.clone());
+    }
+    ty.apply(&sub)
+}
+
+fn is_numeric_name(name: &str) -> bool {
+    matches!(
+        name,
+        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64"
+    )
+}
+
+/// 内建 trait 之间的蕴含关系（如 `Ord: PartialOrd + Eq`、`Num: Ord + Copy`）。
+fn builtin_supertraits(tr: &str) -> &'static [&'static str] {
+    match tr {
+        "Ord" => &["PartialOrd", "Eq"],
+        "PartialOrd" => &["PartialEq"],
+        "Eq" => &["PartialEq"],
+        "Copy" => &["Clone"],
+        "Num" => &["Ord", "Copy", "PartialEq"],
+        _ => &[],
+    }
+}
+
+/// 构建函数签名：泛型参数使用量化变量 0..n，`_` / 缺省返回分配 fresh 变量。
+fn function_scheme(f: &HirFunction, fresh: TyVar) -> (Scheme, TyVar) {
+    let mut next = fresh;
+    let mut sig_vars: Vec<TyVar> = (0..f.generics.len() as TyVar).collect();
+
+    let params: Vec<Ty> = f
+        .param_types
+        .iter()
+        .map(|t| match t {
+            HType::Infer => {
+                let v = next;
+                next += 1;
+                sig_vars.push(v);
+                Ty::Var(v)
+            }
+            other => hir_ty_to_ty(other, &f.generics),
+        })
+        .collect();
+
+    let ret = match &f.ret {
+        Some(HType::Infer) | None => {
+            let v = next;
+            next += 1;
+            sig_vars.push(v);
+            Ty::Var(v)
+        }
+        Some(other) => hir_ty_to_ty(other, &f.generics),
+    };
+
+    sig_vars.sort_unstable();
+    sig_vars.dedup();
+    (Scheme { vars: sig_vars, ty: Ty::Fun(params, Box::new(ret)) }, next)
+}
+
+/// 把 HIR 类型转成推导类型；泛型参数名映射到量化变量索引。
+fn hir_ty_to_ty(t: &HType, generics: &[String]) -> Ty {
+    let vars: HashMap<String, Ty> = generics
+        .iter()
+        .enumerate()
+        .map(|(i, g)| (g.clone(), Ty::Var(i as TyVar)))
+        .collect();
+    resolve_hty(t, &vars)
+}
+
+/// 按给定的泛型名 → 类型映射解析 HIR 类型。
+fn resolve_hty(t: &HType, vars: &HashMap<String, Ty>) -> Ty {
+    match t {
+        HType::Var(name) => vars.get(name).cloned().unwrap_or_else(|| Ty::Var(0)),
+        HType::Named { path, args } => {
+            let name = path.join("::");
+            // 关联类型投影（`Self::Item`）与 `Self` 均按映射解析
+            if args.is_empty() {
+                if let Some(t) = vars.get(&name) {
+                    return t.clone();
+                }
+            }
+            let args: Vec<Ty> = args.iter().map(|a| resolve_hty(a, vars)).collect();
+            if args.is_empty() {
+                match name.as_str() {
+                    "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32"
+                    | "f64" | "bool" | "char" | "String" | "Unit" | "Error" => Ty::Con(name),
+                    _ => Ty::App(name, Vec::new()),
+                }
+            } else {
+                Ty::App(name, args)
+            }
+        }
+        HType::Ref(inner) => Ty::Ref(Box::new(resolve_hty(inner, vars))),
+        HType::Nullable(inner) => Ty::Nullable(Box::new(resolve_hty(inner, vars))),
+        HType::Tuple(elems) => Ty::Tuple(elems.iter().map(|e| resolve_hty(e, vars)).collect()),
+        HType::Slice(inner) => Ty::App("List".into(), vec![resolve_hty(inner, vars)]),
+        HType::Array(inner) => Ty::App("List".into(), vec![resolve_hty(inner, vars)]),
+        HType::Fn { params, ret } => Ty::Fun(
+            params.iter().map(|p| resolve_hty(p, vars)).collect(),
+            Box::new(resolve_hty(ret, vars)),
+        ),
+        HType::Never => Ty::Never,
+        HType::Infer => Ty::Var(0),
+    }
+}
+
+/// 内建类型实现的 trait。
+fn is_builtin_impl(type_name: &str, tr: &str) -> bool {
+    let numeric = is_numeric_name(type_name);
+    let ord_like = matches!(
+        tr,
+        "Ord" | "PartialOrd" | "Eq" | "PartialEq" | "Clone" | "Copy" | "Debug" | "Display" | "Hash"
+            | "Num" | "Default"
+    );
+    if numeric && ord_like {
+        return true;
+    }
+    match (type_name, tr) {
+        ("bool", "Ord" | "PartialOrd" | "Eq" | "PartialEq" | "Clone" | "Copy" | "Debug" | "Hash")
+        | ("char", "Ord" | "PartialOrd" | "Eq" | "PartialEq" | "Clone" | "Copy" | "Debug" | "Hash")
+        | ("Unit", "Eq" | "PartialEq" | "Clone" | "Copy" | "Debug" | "Default") => true,
+        ("String", "Eq" | "PartialEq" | "Clone" | "Debug" | "Display" | "Hash") => true,
+        _ => false,
+    }
+}
+
+fn literal_ty(lit: &Literal) -> Ty {
+    match lit {
+        Literal::Int(_) => Ty::int(),
+        Literal::Float(_) => Ty::float(),
+        Literal::Str(_) => Ty::string(),
+        Literal::Char(_) => Ty::Con("char".into()),
+        Literal::Bool(_) => Ty::bool(),
+    }
+}

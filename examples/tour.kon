@@ -1,0 +1,56 @@
+// Konlina 语法巡览（当前前端可解析）
+use std::json::Json;
+
+pub struct Point {
+    x: f64,
+    y: f64,
+}
+
+pub enum Shape<T> {
+    Circle(f64),
+    Rect { w: T, h: T },
+    Empty,
+}
+
+// 泛型 + 约束；T 为 clone/CoW 语义
+pub fn max<T: Ord + Clone>(a: T, b: T) -> T {
+    if a >= b { return a; } else { return b; }
+}
+
+// &T：共享可变引用，无生命周期标注
+fn distance(a: &Point, b: &Point) -> f64 {
+    let dx = a.x - b.x;
+    let dy = a.y - b.y;
+    return (dx * dx + dy * dy).sqrt();
+}
+
+// Result + ? 传播
+fn load(path: String) -> Result<Json, Error> {
+    let text = std::fs::read(path)?;
+    return Json::parse(text);
+}
+
+fn main() -> i32 {
+    let p = Point { x: 1.0, y: 2.0 };
+    let q = &Point { x: 4.0, y: 6.0 };
+    let d = distance(&p, q);
+
+    // Option + ?. / ??
+    let host = std::config::load()?.server?.host ?? "localhost";
+
+    // 方法链 + 闭包
+    let total = [1, 2, 3]
+        .map(|x| x * 2)
+        .sum();
+
+    match Shape::Circle(2.0) {
+        Shape::Circle(r) if r > 0.0 => print(r),
+        Shape::Rect { w, h } => print(w * h),
+        _ => print(0),
+    }
+
+    if let Some(v) = Some(total) {
+        return v;
+    }
+    return 0;
+}

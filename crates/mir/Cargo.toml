@@ -1,0 +1,10 @@
+[package]
+name = "konlina-mir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Konlina 中层中间表示：显式控制流，供后端消费"
+
+[dependencies]
+konlina-syntax = { path = "../syntax" }
+konlina-typeck = { path = "../typeck" }

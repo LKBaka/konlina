@@ -1,0 +1,10 @@
+[package]
+name = "konlina-syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Konlina 前端：token / lexer / AST / parser"
+
+[lib]
+name = "konlina_syntax"
+path = "src/lib.rs"

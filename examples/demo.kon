@@ -1,0 +1,69 @@
+// Konlina 编译器端到端示例（标量核心子集）
+// 编译：konlinac examples/demo.kon -o demo.exe
+// 运行：demo.exe
+
+fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+fn fact(n: i32) -> i32 {
+    if n <= 1 {
+        1
+    } else {
+        n * fact(n - 1)
+    }
+}
+
+fn classify(n: i32) -> i32 {
+    match n {
+        0 => 100,
+        1 | 2 => 200,
+        x if x < 0 => -x,
+        _ => n * 10,
+    }
+}
+
+fn sum_to(n: i32) -> i32 {
+    let acc = 0;
+    let i = 1;
+    loop {
+        if i > n {
+            break;
+        }
+        acc = acc + i;
+        i = i + 1;
+    }
+    acc
+}
+
+fn main() -> i32 {
+    print("hello from konlina\n");
+    print("add      = ");
+    print(add(20, 22));
+    print("\n");
+    print("fact(10) = ");
+    print(fact(10));
+    print("\n");
+    print("classify = ");
+    print(classify(0));
+    print(" ");
+    print(classify(2));
+    print(" ");
+    print(classify(-7));
+    print(" ");
+    print(classify(5));
+    print("\n");
+    print("sum_to   = ");
+    print(sum_to(100));
+    print("\n");
+    print("sqrt     = ");
+    print(sqrt(2.0));
+    print("\n");
+    print("float    = ");
+    print(1.5 + 2.25);
+    print("\n");
+    print("bool     = ");
+    print(true && !false);
+    print("\n");
+    0
+}

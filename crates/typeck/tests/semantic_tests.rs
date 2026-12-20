@@ -1,0 +1,419 @@
+use konlina_syntax::parse;
+use konlina_typeck::{
+    check, check_annotated, check_detailed, lower_program, CheckedProgram, HirExprKind, HirItem,
+    HirProgram, Ty,
+};
+
+fn parse_ok(src: &str) -> konlina_syntax::ast::Program {
+    parse(src).unwrap_or_else(|e| panic!("parse failed: {}\nsource:\n{}", e, src))
+}
+
+fn lower_ok(src: &str) -> HirProgram {
+    let program = parse_ok(src);
+    lower_program(&program).unwrap_or_else(|e| panic!("lower failed: {}\nsource:\n{}", e, src))
+}
+
+fn checked_ok(src: &str) -> CheckedProgram {
+    let hir = lower_ok(src);
+    check_detailed(&hir).unwrap_or_else(|e| panic!("infer failed: {}\nsource:\n{}", e, src))
+}
+
+/// 期望在降级或类型检查阶段失败，返回错误文本。
+fn check_err(src: &str) -> String {
+    let program = parse_ok(src);
+    let hir = match lower_program(&program) {
+        Ok(h) => h,
+        Err(e) => return format!("lower: {}", e.message),
+    };
+    match check_detailed(&hir) {
+        Ok(_) => panic!("expected error but check passed\nsource:\n{}", src),
+        Err(e) => e.to_string(),
+    }
+}
+
+fn lower_err(src: &str) -> String {
+    let program = parse_ok(src);
+    match lower_program(&program) {
+        Ok(_) => panic!("expected lower error but succeeded\nsource:\n{}", src),
+        Err(e) => e.message,
+    }
+}
+
+// ======================================================================
+// 名字解析：严格未绑定 + 外部库路径
+// ======================================================================
+
+#[test]
+fn strict_unbound_single_identifier_is_error() {
+    let msg = lower_err("fn f() -> i32 { not_defined }");
+    assert!(msg.contains("未绑定标识符 `not_defined`"), "{}", msg);
+}
+
+#[test]
+fn external_library_paths_are_accepted() {
+    let src = r#"
+use std::json::Json;
+fn load(text: String) -> Result<Json, Error> {
+    let parsed = Json::parse(text)?;
+    Ok(parsed)
+}
+"#;
+    let checked = checked_ok(src);
+    assert_eq!(checked.functions.len(), 1);
+}
+
+#[test]
+fn module_typos_and_private_access_are_rejected() {
+    let msg = lower_err(
+        "mod m { pub fn add() -> i32 { 1 } }\nfn main() -> i32 { m::ad() }",
+    );
+    assert!(msg.contains("成员不存在"), "{}", msg);
+
+    let msg = lower_err(
+        "mod m { fn hidden() -> i32 { 1 } }\nfn main() -> i32 { m::hidden() }",
+    );
+    assert!(msg.contains("私有"), "{}", msg);
+
+    let msg = check_err("mod m { pub fn add() -> i32 { 1 } }\nfn main() -> i32 { m::add(1) }");
+    assert!(msg.contains("arity"), "调用应为类型检查错误: {}", msg);
+}
+
+#[test]
+fn modules_use_imports_and_canonical_names() {
+    let src = r#"
+mod math {
+    pub fn add(a: i32, b: i32) -> i32 { a + b }
+    fn secret() -> i32 { 9 }
+    pub fn inside() -> i32 { secret() }
+}
+mod app {
+    use crate::math::add as sum;
+    pub fn run() -> i32 { sum(1, 2) }
+}
+fn main() -> i32 { app::run() + math::inside() }
+"#;
+    let checked = checked_ok(src);
+    let names: Vec<&str> = checked.functions.iter().map(|f| f.name.as_str()).collect();
+    assert!(names.contains(&"math::add"), "{:?}", names);
+    assert!(names.contains(&"app::run"), "{:?}", names);
+    assert!(names.contains(&"main"), "{:?}", names);
+}
+
+// ======================================================================
+// 泛型签名校验（刚性变量）
+// ======================================================================
+
+#[test]
+fn generic_body_cannot_specialize_type_parameter() {
+    let msg = check_err("fn bad<T>(x: T) -> T { 1 }");
+    assert!(msg.contains("Mismatch") || msg.contains("mismatch"), "{}", msg);
+    // 丢弃类型参数的写法也不允许
+    let msg = check_err("fn bad<T>(x: T) -> i32 { x }");
+    assert!(msg.contains("Mismatch") || msg.contains("mismatch"), "{}", msg);
+}
+
+#[test]
+fn generic_identity_and_underscore_inference_still_work() {
+    checked_ok("fn id<T>(x: T) -> T { x }");
+    checked_ok("fn inc(x: i32) -> i32 { x + 1 }");
+    checked_ok("fn apply_two() { let id = |x| x; id(1) + id(2) }");
+    checked_ok("fn pair<T, U>(a: T, b: U) -> (T, U) { (a, b) }");
+}
+
+// ======================================================================
+// 数值 / 比较运算约束
+// ======================================================================
+
+#[test]
+fn arithmetic_requires_numeric_trait() {
+    let msg = check_err("fn f() { true + false }");
+    assert!(msg.contains("Num"), "{}", msg);
+    let msg = check_err("fn f() { \"a\" - \"b\" }");
+    assert!(msg.contains("Num"), "{}", msg);
+    let msg = check_err("fn f() { () * () }");
+    assert!(msg.contains("Num"), "{}", msg);
+}
+
+#[test]
+fn generic_arithmetic_needs_num_bound() {
+    let msg = check_err("fn add<T>(a: T, b: T) -> T { a + b }");
+    assert!(msg.contains("Num"), "{}", msg);
+    checked_ok("fn add<T: Num>(a: T, b: T) -> T { a + b }");
+}
+
+#[test]
+fn ordering_requires_comparable_and_equality_requires_eq() {
+    let msg = check_err("fn f() { true < false }");
+    assert!(msg.contains("Cmp"), "{}", msg);
+    let msg = check_err("fn f() { \"a\" < \"b\" }");
+    assert!(msg.contains("Cmp"), "{}", msg);
+    checked_ok("fn f() { \"a\" == \"b\" }");
+    checked_ok("fn max<T: Ord>(a: T, b: T) -> T { if a >= b { a } else { b } }");
+    // 未约束的泛型比较应报错
+    let msg = check_err("fn max<T>(a: T, b: T) -> T { if a >= b { a } else { b } }");
+    assert!(msg.contains("Cmp"), "{}", msg);
+}
+
+// ======================================================================
+// 模式穷尽性与不可达臂
+// ======================================================================
+
+#[test]
+fn non_exhaustive_enum_reports_missing_variant() {
+    let msg = check_err(
+        "enum C { R, G, B }\nfn f(c: C) -> i32 { match c { C::R => 1, C::G => 2 } }",
+    );
+    assert!(msg.contains("non-exhaustive") || msg.contains("不穷尽"), "{}", msg);
+    assert!(msg.contains("C::B"), "应指出缺失变体: {}", msg);
+    checked_ok("enum C { R, G, B }\nfn f(c: C) -> i32 { match c { C::R => 1, C::G => 2, C::B => 3 } }");
+    checked_ok("enum C { R, G, B }\nfn f(c: C) -> i32 { match c { C::R => 1, _ => 0 } }");
+}
+
+#[test]
+fn non_exhaustive_option_bool_nested_and_guards() {
+    let msg = check_err("fn f(o: Option<i32>) -> i32 { match o { Some(x) => x } }");
+    assert!(msg.contains("Option::None"), "{}", msg);
+
+    let msg = check_err("fn f(b: bool) -> i32 { match b { true => 1 } }");
+    assert!(msg.contains("false"), "{}", msg);
+    checked_ok("fn f(b: bool) -> i32 { match b { true => 1, false => 0 } }");
+
+    let msg = check_err(
+        "fn f(o: Option<Option<i32>>) -> i32 { match o { Some(Some(x)) => x, None => 0 } }",
+    );
+    assert!(msg.contains("Option::Some(Option::None)"), "{}", msg);
+
+    // 带守卫的分支不构成覆盖
+    let msg = check_err("fn f(b: bool) -> i32 { match b { true if true => 1, false => 0 } }");
+    assert!(msg.contains("true"), "{}", msg);
+
+    // 带 `_` 兜底则穷尽
+    checked_ok("fn f(b: bool) -> i32 { match b { true if true => 1, true => 2, false => 0 } }");
+}
+
+#[test]
+fn unreachable_arm_produces_warning() {
+    let checked = checked_ok("fn f(b: bool) -> i32 { match b { _ => 0, true => 1 } }");
+    assert_eq!(checked.warnings.len(), 1, "{:?}", checked.warnings);
+    assert!(checked.warnings[0].message.contains("不可达"));
+
+    let checked = checked_ok("fn f(n: i32) -> i32 { match n { 0 => 1, 0 => 2, _ => 3 } }");
+    assert_eq!(checked.warnings.len(), 1, "{:?}", checked.warnings);
+
+    // 完全穷尽的 match 没有警告
+    let checked = checked_ok("enum C { A, B }\nfn f(c: C) -> i32 { match c { C::A => 1, C::B => 2 } }");
+    assert!(checked.warnings.is_empty(), "{:?}", checked.warnings);
+}
+
+// ======================================================================
+// trait 进阶
+// ======================================================================
+
+#[test]
+fn trait_impl_validates_methods_and_unknown_trait() {
+    let ok = r#"
+trait Show { fn show(&self) -> String; }
+struct P { x: i32 }
+impl Show for P { fn show(&self) -> String { "p" } }
+"#;
+    checked_ok(ok);
+
+    let msg = check_err(
+        "trait Show { fn show(&self) -> String; }\nstruct P { x: i32 }\nimpl Show for P {}",
+    );
+    assert!(msg.contains("缺少必需方法 `show`"), "{}", msg);
+
+    let msg = check_err(
+        "trait Show { fn show(&self) -> String; }\nstruct P { x: i32 }\nimpl Show for P { fn show(&self) -> i32 { 1 } }",
+    );
+    assert!(msg.contains("返回类型"), "{}", msg);
+
+    let msg = check_err(
+        "trait Show { fn show(&self) -> String; }\nstruct P { x: i32 }\nimpl Show for P { fn show(&self) -> String { \"p\" } fn extra(&self) -> i32 { 0 } }",
+    );
+    assert!(msg.contains("不在 trait"), "{}", msg);
+
+    let msg = check_err("struct P { x: i32 }\nimpl NoSuchTrait for P {}");
+    assert!(msg.contains("未知 trait"), "{}", msg);
+
+    // 参数个数不一致
+    let msg = check_err(
+        "trait Add { fn add(self: Self, other: Self) -> i32; }\nstruct P { x: i32 }\nimpl Add for P { fn add(self: P) -> i32 { 0 } }",
+    );
+    assert!(msg.contains("参数个数"), "{}", msg);
+}
+
+#[test]
+fn supertraits_are_checked_for_impls_and_bounds() {
+    let base = r#"
+trait Base {}
+trait Sub: Base {}
+struct S { x: i32 }
+"#;
+    // impl Sub for S 但缺少 Base
+    let msg = check_err(&format!("{}{}", base, "impl Sub for S {}"));
+    assert!(msg.contains("缺少 supertrait `Base`"), "{}", msg);
+
+    // 补上 Base 后通过
+    checked_ok(&format!("{}{}{}", base, "impl Base for S {}\n", "impl Sub for S {}"));
+
+    // 泛型边界：T: Sub 蕴含 T: Base
+    let ok = format!(
+        "{}{}",
+        base,
+        "fn need_base<T: Base>(x: T) -> i32 { 0 }\n\
+         fn need_sub<T: Sub>(x: T) -> i32 { need_base(x) }"
+    );
+    checked_ok(&ok);
+    let bad = format!(
+        "trait Base {{}}\ntrait Sub {{}}\nstruct S {{ x: i32 }}\n\
+         fn need_base<T: Base>(x: T) -> i32 {{ 0 }}\n\
+         fn need_sub<T: Sub>(x: T) -> i32 {{ need_base(x) }}"
+    );
+    let msg = check_err(&bad);
+    assert!(msg.contains("Base"), "{}", msg);
+}
+
+#[test]
+fn associated_types_and_projection_are_checked() {
+    let ok = r#"
+trait It {
+    type Item;
+    fn next(self: Self) -> Self::Item;
+}
+struct Counter { n: i32 }
+impl It for Counter {
+    type Item = i32;
+    fn next(self: Counter) -> i32 { 1 }
+}
+"#;
+    checked_ok(ok);
+
+    let msg = check_err(
+        "trait It { type Item; fn next(self: Self) -> Self::Item; }\n\
+         struct Counter { n: i32 }\n\
+         impl It for Counter { fn next(self: Counter) -> i32 { 1 } }",
+    );
+    assert!(msg.contains("缺少关联类型 `Item`"), "{}", msg);
+
+    let msg = check_err(
+        "trait It { type Item; fn next(self: Self) -> Self::Item; }\n\
+         struct Counter { n: i32 }\n\
+         impl It for Counter { type Other = i32; fn next(self: Counter) -> i32 { 1 } }",
+    );
+    assert!(msg.contains("不在 trait") || msg.contains("关联类型"), "{}", msg);
+}
+
+#[test]
+fn where_clause_bounds_are_solved() {
+    checked_ok(
+        "fn pick<T>(a: T, b: T) -> T where T: Ord { if a >= b { a } else { b } }",
+    );
+    checked_ok(
+        "fn pick<T>(a: T, b: T) -> T where T: Ord + Clone { if a >= b { a } else { b } }",
+    );
+    let msg = check_err("fn pick<T>(a: T, b: T) -> T { if a >= b { a } else { b } }");
+    assert!(msg.contains("Cmp"), "{}", msg);
+    // struct / impl 上的 where 也能解析
+    checked_ok(
+        "struct Boxed<T> where T: Ord { v: T }\n\
+         fn f<T>(b: Boxed<T>) -> T where T: Ord { b.v }",
+    );
+}
+
+#[test]
+fn trait_default_method_and_impl_method_dispatch() {
+    let src = r#"
+trait Greet {
+    fn name(self: Self) -> i32;
+    fn greet(self: Self) -> i32 { 0 }
+}
+struct P { x: i32 }
+impl Greet for P {
+    fn name(self: P) -> i32 { self.x }
+}
+fn use_it(p: P) -> i32 { p.name() + p.greet() }
+"#;
+    checked_ok(src);
+    let checked = checked_ok(src);
+    let f = checked.functions.iter().find(|f| f.name == "use_it").unwrap();
+    assert_eq!(f.ret, Ty::int());
+
+    // 固有 impl 方法派发与字段访问
+    let inherent = r#"
+struct Point { x: i32 }
+impl Point {
+    fn get(self: Point) -> i32 { self.x }
+    fn get_twice(self: &Point) -> i32 { self.x + self.x }
+}
+fn f(p: Point) -> i32 { p.get() + p.get_twice() }
+"#;
+    let checked = checked_ok(inherent);
+    let f = checked.functions.iter().find(|f| f.name == "f").unwrap();
+    assert_eq!(f.ret, Ty::int());
+
+    // 方法返回类型参与运算：返回非数值时报错
+    let msg = check_err(
+        "struct P { x: i32 }\nimpl P { fn flag(self: P) -> bool { true } }\nfn f(p: P) -> bool { p.flag() + p.flag() }",
+    );
+    assert!(msg.contains("Num"), "{}", msg);
+}
+
+#[test]
+fn generic_trait_method_dispatch_uses_bounds() {
+    let ok = r#"
+trait Greet { fn name(self: Self) -> i32; }
+struct P { x: i32 }
+impl Greet for P { fn name(self: P) -> i32 { self.x } }
+fn call<T: Greet>(x: T) -> i32 { x.name() }
+"#;
+    checked_ok(ok);
+
+    // 边界声明了方法返回 i32：若把结果当 bool 用应报错（证明方法派发生效而非 fresh 占位）
+    let bad = r#"
+trait Greet { fn name(self: Self) -> i32; }
+struct P { x: i32 }
+impl Greet for P { fn name(self: P) -> i32 { self.x } }
+fn call<T: Greet>(x: T) -> bool { x.name() }
+"#;
+    let msg = check_err(bad);
+    assert!(msg.contains("Mismatch") || msg.contains("mismatch"), "{}", msg);
+}
+
+// ======================================================================
+// 类型标注回填
+// ======================================================================
+
+#[test]
+fn check_annotated_backfills_hir_types() {
+    let src = "enum C { A(i32), B }\n\
+               fn f(c: C) -> i32 {\n\
+                   match c { C::A(x) => x, C::B => 0 }\n\
+               }";
+    let program = parse_ok(src);
+    let mut hir = lower_program(&program).unwrap();
+    let checked = check_annotated(&mut hir).unwrap();
+
+    let f = match &hir.items.iter().find(|i| matches!(i, HirItem::Function(f) if f.name == "f")) {
+        Some(HirItem::Function(f)) => f,
+        _ => panic!("missing f"),
+    };
+    assert!(matches!(f.params[0].ty, Some(Ty::App(ref n, _)) if n == "C"));
+    assert_eq!(f.body.ty, Some(Ty::int()), "match 表达式应回填 i32");
+    let HirExprKind::Match { arms, .. } = &f.body.kind else {
+        panic!("expected match");
+    };
+    // 模式绑定 x 应回填为 i32
+    match &arms[0].pat.kind {
+        konlina_typeck::HirPatKind::Variant { args, .. } => match &args[0].kind {
+            konlina_typeck::HirPatKind::Bind(b) => {
+                assert_eq!(b.ty, Some(Ty::int()), "绑定 x 应回填 i32");
+            }
+            other => panic!("{:?}", other),
+        },
+        other => panic!("{:?}", other),
+    }
+    assert_eq!(checked.expr_types.get(&f.body.id), Some(&Ty::int()));
+    // 普通 check() 不修改 HIR 节点
+    assert_eq!(check(&lower_program(&program).unwrap()).unwrap().len(), 1);
+}
