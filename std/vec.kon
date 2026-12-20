@@ -1,0 +1,122 @@
+// 标准库：泛型动态数组 `Vec<T>`（在 std 内用原始指针 `*mut T` + GC 原始分配实现）。
+//
+// 设计要点：
+// - 元素直接存放在 GC 托管的连续槽位块中，每元素一个机器槽（标量按宽度，
+//   String/struct/enum/List/指针均为 8 字节指针槽）。
+// - 使用 `konlina_rt_raw_alloc_traced`：GC 会保守扫描槽位里的堆对象指针，
+//   因此 `Vec<String>` / `Vec<结构体>` 的元素在 GC 后仍保持存活。
+// - 扩容时分配新块并按字节复制旧内容，旧块留给 GC 回收；空指针用 `0 as *mut T`。
+// - 方法通过 `&Vec<T>` 原地修改（与 std::bytes::Bytes 相同的可变句柄语义）。
+extern "C" {
+    fn konlina_rt_raw_alloc_traced(size: i64) -> *mut u8;
+}
+
+pub struct Vec<T> {
+    ptr: *mut T,
+    n: i32,
+    cap: i32,
+}
+
+impl<T> Vec<T> {
+    pub fn new() -> Vec<T> {
+        Vec { ptr: 0 as *mut T, n: 0, cap: 0 }
+    }
+
+    pub fn with_capacity(cap: i32) -> Vec<T> {
+        let c = if cap > 0 { cap } else { 0 };
+        if c == 0 {
+            return Vec { ptr: 0 as *mut T, n: 0, cap: 0 };
+        };
+        // 借助 `0 as *mut T` 的 offset(1) 取得单元素步长（字节数），与后端 `sizeof(T)` 一致
+        let stride = (0 as *mut T).offset(1) as i32;
+        let size = (c as i64) * (stride as i64);
+        let raw = konlina_rt_raw_alloc_traced(size) as *mut T;
+        if raw.is_null() {
+            return Vec { ptr: 0 as *mut T, n: 0, cap: 0 };
+        };
+        Vec { ptr: raw, n: 0, cap: c }
+    }
+
+    pub fn len(self: &Vec<T>) -> i32 {
+        self.n
+    }
+
+    pub fn capacity(self: &Vec<T>) -> i32 {
+        self.cap
+    }
+
+    pub fn is_empty(self: &Vec<T>) -> bool {
+        self.n == 0
+    }
+
+    pub fn get(self: &Vec<T>, i: i32) -> Option<T> {
+        if i < 0 {
+            return None;
+        };
+        if i >= self.n {
+            return None;
+        };
+        Some(*(self.ptr.offset(i)))
+    }
+
+    pub fn set(self: &Vec<T>, i: i32, v: T) {
+        if i < 0 {
+            return;
+        };
+        if i >= self.n {
+            return;
+        };
+        *(self.ptr.offset(i)) = v;
+    }
+
+    fn grow(self: &Vec<T>, need: i32) {
+        let stride = (0 as *mut T).offset(1) as i32;
+        let twice = self.cap * 2;
+        let base = if twice > 8 { twice } else { 8 };
+        let newcap = if need > base { need } else { base };
+        let size = (newcap as i64) * (stride as i64);
+        let newp = konlina_rt_raw_alloc_traced(size) as *mut T;
+        let old = self.ptr as *mut u8;
+        let dst = newp as *mut u8;
+        let bytes = self.n * stride;
+        let i = 0;
+        while i < bytes {
+            *(dst.offset(i)) = *(old.offset(i));
+            i = i + 1;
+        };
+        self.ptr = newp;
+        self.cap = newcap;
+    }
+
+    pub fn reserve(self: &Vec<T>, additional: i32) {
+        if additional <= 0 {
+            return;
+        };
+        let need = self.n + additional;
+        if need > self.cap {
+            self.grow(need);
+        };
+    }
+
+    pub fn push(self: &Vec<T>, v: T) {
+        if self.n >= self.cap {
+            self.grow(self.n + 1);
+        };
+        *(self.ptr.offset(self.n)) = v;
+        self.n = self.n + 1;
+    }
+
+    pub fn pop(self: &Vec<T>) -> Option<T> {
+        if self.n <= 0 {
+            return None;
+        };
+        let idx = self.n - 1;
+        let v = *(self.ptr.offset(idx));
+        self.n = idx;
+        Some(v)
+    }
+
+    pub fn clear(self: &Vec<T>) {
+        self.n = 0;
+    }
+}

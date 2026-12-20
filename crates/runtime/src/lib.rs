@@ -226,10 +226,19 @@ pub extern "C" fn konlina_rt_raw_alloc(size: i64) -> *mut u8 {
     unsafe { obj.add(gc::HEADER_SIZE) }
 }
 
+/// 分配一块已追踪的原始槽位块（如 `Vec<T>` 的元素缓冲区）：载荷按 8 字节槽扫描，
+/// 槽位里存的堆对象指针会保持其存活；其余与 `konlina_rt_raw_alloc` 相同。
+#[no_mangle]
+pub extern "C" fn konlina_rt_raw_alloc_traced(size: i64) -> *mut u8 {
+    let n = if size <= 0 { 1 } else { size as usize };
+    let obj = gc::alloc_object(gc::KIND_RAW_TRACED, n as u64, n);
+    unsafe { obj.add(gc::HEADER_SIZE) }
+}
+
 /// 强制链接器把全部运行时导出符号拉入最终可执行文件（供入口 shim 调用）。
 #[allow(function_casts_as_integer)]
 pub fn force_link() {
-    let refs: [usize; 23] = [
+    let refs: [usize; 24] = [
         konlina_rt_print_i32 as usize,
         konlina_rt_print_i64 as usize,
         konlina_rt_print_f64 as usize,
@@ -253,6 +262,7 @@ pub fn force_link() {
         konlina_rt_input_line as usize,
         konlina_rt_read_all as usize,
         konlina_rt_raw_alloc as usize,
+        konlina_rt_raw_alloc_traced as usize,
     ];
     std::hint::black_box(refs);
 }

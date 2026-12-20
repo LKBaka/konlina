@@ -125,74 +125,101 @@ fn is_composite_mir(m: MirTy) -> bool {
 }
 
 /// 指针指向类型的字节宽度（用于 offset 的元素步长）。
-fn ptr_elem_size(ty: &Ty, span: Span) -> MResult<i32> {
-    match ty {
-        Ty::Con(n) => match n.as_str() {
-            "u8" | "i8" | "bool" => Ok(1),
-            "u16" | "i16" => Ok(2),
-            "u32" | "i32" | "char" => Ok(4),
-            "u64" | "i64" | "f64" => Ok(8),
-            other => Err(err(
-                format!("指针算术暂不支持指向类型 `{}`（仅支持标量/指针）", other),
-                span,
-            )),
-        },
-        Ty::Ptr(..) => Ok(8),
-        other => Err(err(
-            format!("指针算术暂不支持指向类型 {:?}（仅支持标量/指针）", other),
-            span,
-        )),
+/// 标量按宽度；指针与堆复合类型（String/struct/enum/List/元组）在机器层都是一个 8 字节槽。
+impl<'a> ModuleCtx<'a> {
+    fn ptr_elem_size(&self, ty: &Ty, span: Span) -> MResult<i32> {
+        match ty {
+            Ty::Con(n) => match n.as_str() {
+                "u8" | "i8" | "bool" => Ok(1),
+                "u16" | "i16" => Ok(2),
+                "u32" | "i32" | "char" => Ok(4),
+                "u64" | "i64" | "f64" => Ok(8),
+                "String" => Ok(8),
+                other => Err(err(
+                    format!("指针算术暂不支持指向类型 `{}`（仅支持标量/指针/堆对象）", other),
+                    span,
+                )),
+            },
+            Ty::Ptr(..) => Ok(8),
+            other => {
+                let m = self.mir_ty(other, span)?;
+                if is_composite_mir(m) {
+                    Ok(8)
+                } else {
+                    Err(err(
+                        format!("指针算术暂不支持指向类型 {:?}（仅支持标量/指针/堆对象）", other),
+                        span,
+                    ))
+                }
+            }
+        }
     }
-}
 
-/// 指针解引用读取信息：结果机器类型、字节宽度、是否有符号。
-fn ptr_load_info(ty: &Ty, span: Span) -> MResult<(MirTy, u8, bool)> {
-    match ty {
-        Ty::Con(n) => match n.as_str() {
-            "u8" => Ok((MirTy::I32, 1, false)),
-            "i8" => Ok((MirTy::I32, 1, true)),
-            "u16" => Ok((MirTy::I32, 2, false)),
-            "i16" => Ok((MirTy::I32, 2, true)),
-            "u32" => Ok((MirTy::I32, 4, false)),
-            "i32" => Ok((MirTy::I32, 4, true)),
-            "u64" => Ok((MirTy::I64, 8, false)),
-            "i64" => Ok((MirTy::I64, 8, true)),
-            "bool" => Ok((MirTy::Bool, 1, false)),
-            "char" => Ok((MirTy::I32, 4, false)),
-            "f64" => Ok((MirTy::F64, 8, true)),
-            other => Err(err(
-                format!("指针解引用暂不支持指向类型 `{}`", other),
-                span,
-            )),
-        },
-        Ty::Ptr(..) => Ok((MirTy::I64, 8, false)),
-        other => Err(err(
-            format!("指针解引用暂不支持指向类型 {:?}", other),
-            span,
-        )),
+    /// 指针解引用读取信息：结果机器类型、字节宽度、是否有符号。
+    fn ptr_load_info(&self, ty: &Ty, span: Span) -> MResult<(MirTy, u8, bool)> {
+        match ty {
+            Ty::Con(n) => match n.as_str() {
+                "u8" => Ok((MirTy::I32, 1, false)),
+                "i8" => Ok((MirTy::I32, 1, true)),
+                "u16" => Ok((MirTy::I32, 2, false)),
+                "i16" => Ok((MirTy::I32, 2, true)),
+                "u32" => Ok((MirTy::I32, 4, false)),
+                "i32" => Ok((MirTy::I32, 4, true)),
+                "u64" => Ok((MirTy::I64, 8, false)),
+                "i64" => Ok((MirTy::I64, 8, true)),
+                "bool" => Ok((MirTy::Bool, 1, false)),
+                "char" => Ok((MirTy::I32, 4, false)),
+                "f64" => Ok((MirTy::F64, 8, true)),
+                "String" => Ok((MirTy::Str, 8, false)),
+                other => Err(err(
+                    format!("指针解引用暂不支持指向类型 `{}`", other),
+                    span,
+                )),
+            },
+            Ty::Ptr(..) => Ok((MirTy::I64, 8, false)),
+            other => {
+                let m = self.mir_ty(other, span)?;
+                if is_composite_mir(m) {
+                    Ok((m, 8, false))
+                } else {
+                    Err(err(
+                        format!("指针解引用暂不支持指向类型 {:?}", other),
+                        span,
+                    ))
+                }
+            }
+        }
     }
-}
 
-/// 指针写入信息：写入值机器类型、字节宽度。
-fn ptr_store_info(ty: &Ty, span: Span) -> MResult<(MirTy, u8)> {
-    match ty {
-        Ty::Con(n) => match n.as_str() {
-            "u8" | "i8" => Ok((MirTy::I32, 1)),
-            "u16" | "i16" => Ok((MirTy::I32, 2)),
-            "u32" | "i32" | "char" => Ok((MirTy::I32, 4)),
-            "u64" | "i64" => Ok((MirTy::I64, 8)),
-            "bool" => Ok((MirTy::Bool, 1)),
-            "f64" => Err(err("暂不支持通过原始指针写入浮点类型", span)),
-            other => Err(err(
-                format!("指针写入暂不支持指向类型 `{}`", other),
-                span,
-            )),
-        },
-        Ty::Ptr(..) => Ok((MirTy::I64, 8)),
-        other => Err(err(
-            format!("指针写入暂不支持指向类型 {:?}", other),
-            span,
-        )),
+    /// 指针写入信息：写入值机器类型、字节宽度。
+    fn ptr_store_info(&self, ty: &Ty, span: Span) -> MResult<(MirTy, u8)> {
+        match ty {
+            Ty::Con(n) => match n.as_str() {
+                "u8" | "i8" => Ok((MirTy::I32, 1)),
+                "u16" | "i16" => Ok((MirTy::I32, 2)),
+                "u32" | "i32" | "char" => Ok((MirTy::I32, 4)),
+                "u64" | "i64" => Ok((MirTy::I64, 8)),
+                "bool" => Ok((MirTy::Bool, 1)),
+                "f64" => Ok((MirTy::F64, 8)),
+                "String" => Ok((MirTy::Str, 8)),
+                other => Err(err(
+                    format!("指针写入暂不支持指向类型 `{}`", other),
+                    span,
+                )),
+            },
+            Ty::Ptr(..) => Ok((MirTy::I64, 8)),
+            other => {
+                let m = self.mir_ty(other, span)?;
+                if is_composite_mir(m) {
+                    Ok((m, 8))
+                } else {
+                    Err(err(
+                        format!("指针写入暂不支持指向类型 {:?}", other),
+                        span,
+                    ))
+                }
+            }
+        }
     }
 }
 
@@ -1482,7 +1509,7 @@ impl<'a> FnLower<'a> {
                 if !mutable {
                     return Err(err("不能通过 `*const` 指针写入", span));
                 }
-                let (ty, size) = ptr_store_info(&pointee, span)?;
+                let (ty, size) = self.ctx.ptr_store_info(&pointee, span)?;
                 let ptr_op = self.lower_expr(inner)?;
                 let value = self.lower_expr(rhs)?;
                 self.emit_stmt(MirStmt::PtrSet {
@@ -1667,7 +1694,7 @@ impl<'a> FnLower<'a> {
                 // 原始指针解引用：按指向类型宽度从内存读取一个值。
                 let ity = self.expr_ty(inner)?;
                 if let Ty::Ptr(pointee, _) = strip_refs_ty(&ity).clone() {
-                    let (res_mir, size, signed) = ptr_load_info(&pointee, span)?;
+                    let (res_mir, size, signed) = self.ctx.ptr_load_info(&pointee, span)?;
                     let ptr_op = self.lower_expr(inner)?;
                     let d = self.temp(res_mir);
                     self.emit_stmt(MirStmt::Assign {
@@ -1865,7 +1892,7 @@ impl<'a> FnLower<'a> {
                     }
                     let base_op = self.lower_expr(base)?;
                     let idx = self.lower_expr(&args[0])?;
-                    let scale = ptr_elem_size(inner, span)?;
+                    let scale = self.ctx.ptr_elem_size(inner, span)?;
                     let d = self.temp(MirTy::I64);
                     self.emit_stmt(MirStmt::Assign {
                         dest: d,

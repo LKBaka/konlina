@@ -1,0 +1,71 @@
+// std::vec::Vec<T> 示例：在 std 内用原始指针（*mut T）与 GC 可追踪槽位分配实现泛型动态数组。
+//
+// 编译运行（项目根目录）：
+//   target\release\konlinac.exe examples\vec_demo.kon -o vec_demo.exe
+//   .\vec_demo.exe
+//
+// 预期输出：
+//   len=3 cap=8
+//   get(1)=20
+//   pop=30 left=2
+//   f64=2.5
+//   point=3,4
+//   strings=item item item
+use std::vec::Vec;
+struct Point { x: i32, y: i32 }
+
+fn main() -> i32 {
+    // 泛型构造器需要上下文给出元素类型：用显式类型标注。
+    let v: Vec<i32> = Vec::with_capacity(2);
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    print("len="); print(v.len()); print(" cap="); print(v.capacity()); print("\n");
+
+    match v.get(1) {
+        Some(x) => { print("get(1)="); print(x); print("\n"); },
+        None => { print("get(1)=none\n"); },
+    }
+
+    match v.pop() {
+        Some(x) => { print("pop="); print(x); },
+        None => { print("pop=none"); },
+    }
+    print(" left="); print(v.len()); print("\n");
+
+    let fs: Vec<f64> = Vec::new();
+    fs.push(1.5);
+    fs.push(2.5);
+    match fs.get(1) {
+        Some(x) => { print("f64="); print(x); print("\n"); },
+        None => { print("f64=none\n"); },
+    }
+
+    let ps: Vec<Point> = Vec::new();
+    ps.push(Point { x: 1, y: 2 });
+    ps.push(Point { x: 3, y: 4 });
+    match ps.get(1) {
+        Some(p) => { print("point="); print(p.x); print(","); print(p.y); print("\n"); },
+        None => { print("point=none\n"); },
+    }
+
+    let ss: Vec<String> = Vec::new();
+    let i = 0;
+    while i < 3 {
+        ss.push("item");
+        i = i + 1;
+    };
+    match ss.get(0) {
+        Some(s) => { print("strings="); print(s); print(" "); },
+        None => { print("strings=none "); },
+    }
+    match ss.get(1) {
+        Some(s) => { print(s); print(" "); },
+        None => { print("none "); },
+    }
+    match ss.get(2) {
+        Some(s) => { print(s); print("\n"); },
+        None => { print("none\n"); },
+    }
+    0
+}

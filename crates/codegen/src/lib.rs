@@ -473,7 +473,7 @@ impl<'a> BodyGen<'a> {
                         }
                     }
                     8 => {
-                        if vt == types::I64 {
+                        if vt == types::I64 || vt == types::F64 {
                             v
                         } else if vt == types::I32 {
                             self.b.ins().sextend(types::I64, v)

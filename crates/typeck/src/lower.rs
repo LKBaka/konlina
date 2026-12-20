@@ -81,7 +81,6 @@ fn is_builtin_type(name: &str) -> bool {
             | "List"
             | "Option"
             | "Result"
-            | "Vec"
             | "Map"
             | "Future"
             | "Self"
@@ -454,7 +453,9 @@ impl<'a> LowerCtx<'a> {
                     let mut methods = Vec::new();
                     for m in &im.methods {
                         let mname = format!("{}::{}", target, m.name);
-                        let hf = self.lower_function(m, mname.clone())?;
+                        // impl<T> 的方法把 impl 的泛型参数并入函数泛型（先 impl 后方法自身，
+                        // 同名合并），这样 `Vec<T>` 的方法也会按接收者/实参单态化。
+                        let hf = self.lower_function_with_generics(m, mname.clone(), &im.generics)?;
                         methods.push(mname);
                         out.push(HirItem::Function(hf));
                     }
@@ -524,19 +525,32 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn lower_function(&mut self, f: &Function, canonical_name: String) -> LResult<HirFunction> {
+        self.lower_function_with_generics(f, canonical_name, &[])
+    }
+
+    fn lower_function_with_generics(
+        &mut self,
+        f: &Function,
+        canonical_name: String,
+        extra_generics: &[GenericParam],
+    ) -> LResult<HirFunction> {
         self.push_scope();
 
-        let generics: Vec<String> = f.generics.iter().map(|g| g.name.clone()).collect();
-        let bounds: Vec<Vec<String>> = f
-            .generics
-            .iter()
-            .map(|g| {
-                g.bounds
-                    .iter()
-                    .map(|b| self.resolve_trait_name(b))
-                    .collect::<LResult<Vec<_>>>()
-            })
-            .collect::<LResult<Vec<_>>>()?;
+        let mut generics: Vec<String> = Vec::new();
+        let mut bounds: Vec<Vec<String>> = Vec::new();
+        for g in extra_generics.iter().chain(f.generics.iter()) {
+            let bs = g
+                .bounds
+                .iter()
+                .map(|b| self.resolve_trait_name(b))
+                .collect::<LResult<Vec<_>>>()?;
+            if let Some(pos) = generics.iter().position(|x| x == &g.name) {
+                bounds[pos].extend(bs);
+            } else {
+                generics.push(g.name.clone());
+                bounds.push(bs);
+            }
+        }
         let generic_set: HashSet<&str> = generics.iter().map(|s| s.as_str()).collect();
 
         let params: Vec<Bind> = f

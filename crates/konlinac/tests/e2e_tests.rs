@@ -859,3 +859,80 @@ fn main() -> i32 {
     assert_eq!(out, "3000 0 255 183 -1 true true\n7\n", "Bytes 扩容/GC/FFI 输出不符");
     assert_eq!(code, 0);
 }
+
+
+#[test]
+fn std_vec_generic_ops_and_heap_elements_survive_gc() {
+    let src = r#"
+use std::vec::Vec;
+use std::gc::{collect, live};
+
+struct Point { x: i32, y: i32 }
+
+fn main() -> i32 {
+    let v: Vec<i32> = Vec::with_capacity(2);
+    v.push(10); v.push(20); v.push(30);
+    print(v.len()); print(" "); print(v.capacity() >= 3); print(" "); print(v.is_empty()); print("\n");
+
+    match v.get(1) { Some(x) => { print(x); }, None => { print(-1); } }; print("\n");
+    v.set(0, 7);
+    match v.get(0) { Some(x) => { print(x); }, None => { print(-1); } }; print("\n");
+    match v.get(99) { Some(x) => { print(x); }, None => { print(-1); } }; print("\n");
+
+    match v.pop() { Some(x) => { print(x); }, None => { print(-1); } }; print(" ");
+    match v.pop() { Some(x) => { print(x); }, None => { print(-1); } }; print(" ");
+    match v.pop() { Some(x) => { print(x); }, None => { print(-1); } }; print(" ");
+    match v.pop() { Some(x) => { print(x); }, None => { print(-1); } }; print("\n");
+
+    let r: Vec<i32> = Vec::new();
+    r.reserve(50);
+    print(r.capacity() >= 50); print(" "); print(r.len()); print("\n");
+    r.push(5); r.clear();
+    print(r.len()); print(" "); print(r.is_empty()); print("\n");
+
+    let fs: Vec<f64> = Vec::new();
+    fs.push(1.5); fs.push(2.5); fs.set(0, 9.5);
+    match fs.get(0) { Some(x) => { print(x); }, None => { print(-1.0); } }; print(" ");
+    match fs.get(1) { Some(x) => { print(x); }, None => { print(-1.0); } }; print("\n");
+
+    let ps: Vec<Point> = Vec::new();
+    ps.push(Point { x: 1, y: 2 });
+    ps.push(Point { x: 3, y: 4 });
+    ps.set(0, Point { x: 8, y: 9 });
+    match ps.get(0) { Some(p) => { print(p.x); print(","); print(p.y); }, None => { print("none"); } };
+    print(" ");
+    match ps.get(1) { Some(p) => { print(p.x); print(","); print(p.y); }, None => { print("none"); } };
+    print("\n");
+
+    let ss: Vec<String> = Vec::new();
+    let i = 0;
+    while i < 200 {
+        ss.push("item" + "!");
+        i = i + 1;
+    };
+    let k = 0;
+    while k < 5000 {
+        let junk = "junk" + "?";
+        k = k + 1;
+    };
+    collect();
+    print(live() > 150); print(" ");
+    match ss.get(199) { Some(s) => { print(s); }, None => { print("none"); } };
+    print(" "); print(ss.len()); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("vec", src);
+    let expected = concat!(
+        "3 true false\n",
+        "20\n7\n-1\n",
+        "30 20 7 -1\n",
+        "true 0\n",
+        "0 true\n",
+        "9.5 2.5\n",
+        "8,9 3,4\n",
+        "true item! 200\n",
+    );
+    assert_eq!(out, expected, "std::vec::Vec 泛型操作/GC 输出不符");
+    assert_eq!(code, 0);
+}

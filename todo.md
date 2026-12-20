@@ -292,3 +292,18 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
   - e2e 2 项：`use std::bytes::Bytes` 的 push/get/set/slice/memcpy/clone/句柄共享语义，以及 3000 次 push 扩容 + GC 后数据完好 + Bytes→String→`strlen`；
   - `examples/bytes_demo.kon` 实测输出 `len=5 text=hello / push=7 text=hello!! / copy=hello!!? orig=hello!! / slice=ell / patched=hElLo`。
 - **下一步**：基于 `*T` 指针与 `KIND_RAW` 原始分配，可以在 std 里实现更通用的 `RawVec<T>`（按元素宽度/槽位管理）、`Vec<T>` 以及最终重写 `String`（届时编译器只需保留字符串字面量/打印分派等最小特判）。
+
+
+---
+
+## std::vec::Vec<T>（2026-12-20 晚续 11）
+
+- **std/vec.kon**：在标准库里用原始指针 `*mut T` + GC 槽位分配实现泛型动态数组 `Vec<T> { ptr: *mut T, n: i32, cap: i32 }`；`std/mod.kon` 导出 `pub mod vec;`。
+  - 构造：`Vec::new()`、`Vec::with_capacity(cap)`；方法：`len/capacity/is_empty/get(i)->Option<T>/set(i,v)/reserve(additional)/push(v)/pop()->Option<T>/clear`。
+  - 步长（元素字节宽）用 `(0 as *mut T).offset(1) as i32` 取得，与后端 `sizeof(T)` 一致（标量按宽度、String/struct/enum/List/指针按 8 字节槽）；扩容按 `max(need, cap*2, 8)` 分配新块并按字节复制旧内容。
+  - 元素存储使用新增运行时原语 `konlina_rt_raw_alloc_traced(size)`：`KIND_RAW_TRACED` 块同样通过内部指针保活，但 GC 会按 8 字节槽扫描载荷中的堆对象指针，保证 `Vec<String>`/`Vec<结构体>` 元素跨 GC 存活（Bytes 仍用不扫描的 `KIND_RAW`）。
+- **编译器泛型补全**：
+  - `impl<T> Vec<T>` 的 incl 泛型并入每个方法的 HIR 泛型/约束（`lower_function_with_generics`），方法可按接收者类型单态化；`strict` 类型名中移除预留的 `Vec`，走正常 `use std::vec::Vec` 解析。
+  - 类型推导 `impl_method_callable` 把方法签名的接收者类型（`&Vec<T>`）与实参基类型（`Vec<i32>`）合一，绑定 impl 泛型实参并回填到参数/返回类型；泛型函数体内 `let x: T` / `as *mut T` 的类型标注按当前泛型名解析为 `Rigid(i)`；修正 `let` 类型标注的合一替换未并回整体替换的问题（`let v: Vec<i32> = Vec::new();` 的构造器返回类型变量现在会被具体化）。
+- **指针机器层扩展**：MIR `ptr_load_info`/`ptr_store_info`/`ptr_elem_size` 现在支持 String/struct/enum/List/元组等堆复合类型（统一 8 字节指针槽），并允许通过原始指针写入 `f64`（codegen PtrSet 8 字节支持 F64）。
+- **验证**：`cargo test --workspace --offline` 123 项全过（新增 runtime `traced_raw_alloc_keeps_heap_elements_alive_across_gc` + e2e `std_vec_generic_ops_and_heap_elements_survive_gc`），`cargo check --workspace --all-targets` 无警告；`examples/vec_demo.kon` 实测输出 `len=3 cap=8 / get(1)=20 / pop=30 left=2 / f64=2.5 / point=3,4 / strings=item item item`。

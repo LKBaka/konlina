@@ -206,6 +206,8 @@ pub struct Inferencer {
     current_ret: Option<Ty>,
     /// 当前泛型函数的各泛型参数边界（按泛型下标）。
     current_generics: Vec<Vec<String>>,
+    /// 当前泛型函数的泛型参数名（按下标）；用于把函数体内类型标注里的 `T` 解析成 `Rigid(i)`。
+    current_generic_names: Vec<String>,
     /// 待判定的 trait 约束 `(trait 名, 类型, span)`；在函数末尾用最终替换解析。
     pending_preds: Vec<(String, Ty, Span)>,
     /// 非致命警告。
@@ -235,6 +237,7 @@ impl Inferencer {
             user_impls: HashMap::new(),
             current_ret: None,
             current_generics: Vec::new(),
+            current_generic_names: Vec::new(),
             pending_preds: Vec::new(),
             warnings: Vec::new(),
             expr_types: HashMap::new(),
@@ -658,6 +661,18 @@ impl Inferencer {
             || is_builtin_impl(last, tr)
     }
 
+    /// 把类型标注解析为推导类型：当前泛型参数名映射为刚性占位 `Rigid(i)`，
+    /// 这样泛型体里的 `let x: T` / `0 as *mut T` 等标注不会被当成未知的具名类型。
+    fn resolve_current_ht(&self, ht: &HType) -> Ty {
+        let vars: HashMap<String, Ty> = self
+            .current_generic_names
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (g.clone(), Ty::Rigid(i as TyVar)))
+            .collect();
+        resolve_hty(ht, &vars)
+    }
+
     fn fresh_ty(&mut self) -> Ty {
         let v = self.fresh;
         self.fresh += 1;
@@ -688,7 +703,7 @@ impl Inferencer {
         let (sub, value_ty) = self.infer(&env, &c.value)?;
         let value_ty = value_ty.apply(&sub);
         if let Some(ht) = &c.ty {
-            let annotated = hir_ty_to_ty(ht, &[]);
+            let annotated = self.resolve_current_ht(ht);
             unify(&value_ty, &annotated).map_err(|e| InferError::Unify(e, c.span))?;
         }
         Ok(())
@@ -729,6 +744,8 @@ impl Inferencer {
 
         let prev_ret = self.current_ret.replace(ret_ty.clone());
         let prev_generics = std::mem::replace(&mut self.current_generics, f.bounds.clone());
+        let prev_generic_names =
+            std::mem::replace(&mut self.current_generic_names, f.generics.clone());
         let prev_preds = std::mem::take(&mut self.pending_preds);
 
         let (sub, body_ty) = self.infer(&env, &f.body)?;
@@ -760,6 +777,7 @@ impl Inferencer {
         self.check_body_matches(&f.body)?;
 
         self.current_generics = prev_generics;
+        self.current_generic_names = prev_generic_names;
 
         Ok(CheckedFunction {
             name: f.name.clone(),
@@ -1010,22 +1028,27 @@ impl Inferencer {
                 let (s1, t1) = self.infer(env, value)?;
                 let env1 = apply_env(env, &s1);
 
-                let value_ty = match ty {
+                let mut sub_ann = Subst::new();
+                let (value_ty, env_ann) = match ty {
                     Some(ht) => {
-                        let annotated = hir_ty_to_ty(ht, &[]);
+                        let annotated = self.resolve_current_ht(ht);
                         let s = unify(&t1.apply(&s1), &annotated)
                             .map_err(|e| InferError::Unify(e, value.span))?;
-                        annotated.apply(&s)
+                        // 标注上的合一替换必须并回整体替换，否则初值表达式内部的类型变量
+                        // （如 `let v: Vec<i32> = Vec::new();` 中构造器返回的类型变量）不会被具体化。
+                        let env_ann = apply_env(&env1, &s);
+                        sub_ann = s;
+                        (annotated.apply(&sub_ann), env_ann)
                     }
-                    None => t1.apply(&s1),
+                    None => (t1.apply(&s1), env1),
                 };
 
-                let scheme = Scheme::generalize(&env1, &value_ty);
+                let scheme = Scheme::generalize(&env_ann, &value_ty);
                 self.bind_types.insert(bind.id, value_ty);
-                let mut env2 = env1;
+                let mut env2 = env_ann;
                 env2.insert(bind.id, scheme);
                 let (s2, t2) = self.infer(&env2, body)?;
-                Ok((compose(&s1, &s2), t2))
+                Ok((compose(&compose(&s1, &sub_ann), &s2), t2))
             }
 
             HirExprKind::Call { callee, args } => {
@@ -1164,7 +1187,7 @@ impl Inferencer {
                 let (s, t) = self.infer(env, base)?;
                 let base_ty = t.apply(&s);
                 let field_ty = self
-                    .lookup_field(&base_ty, name)
+                    .lookup_field(&base_ty, name, span)
                     .map_err(|_| InferError::BadField {
                         ty: base_ty.clone(),
                         field: name.clone(),
@@ -1318,7 +1341,7 @@ impl Inferencer {
 
             HirExprKind::Cast { expr: inner, ty } => {
                 let (s, _) = self.infer(env, inner)?;
-                Ok((s, hir_ty_to_ty(ty, &[])))
+                Ok((s, self.resolve_current_ht(ty)))
             }
 
             HirExprKind::Await(inner) => {
@@ -1768,7 +1791,7 @@ impl Inferencer {
     }
 
     /// 查找字段/方法类型：结构体字段、impl 方法派发、trait 默认方法、内建方法。
-    fn lookup_field(&mut self, base: &Ty, name: &str) -> IResult<Ty> {
+    fn lookup_field(&mut self, base: &Ty, name: &str, span: Span) -> IResult<Ty> {
         let bare = strip_refs(base);
 
         match &bare {
@@ -1787,7 +1810,9 @@ impl Inferencer {
                     .and_then(|m| m.get(name))
                     .cloned()
                 {
-                    if let Some(ty) = self.impl_method_callable(&fn_name, type_name)? {
+                    if let Some(ty) =
+                        self.impl_method_callable(&fn_name, &Ty::App(type_name.clone(), args.clone()), span)?
+                    {
                         return Ok(ty);
                     }
                 }
@@ -1873,7 +1898,14 @@ impl Inferencer {
     }
 
     /// impl 方法作为可调用值（去掉接收者参数）。
-    fn impl_method_callable(&mut self, fn_name: &str, target: &str) -> IResult<Option<Ty>> {
+    /// 同时把方法签名里的接收者类型（如 `&Vec<T>`）与实参类型（如 `&Vec<i32>`）合一，
+    /// 从而把 impl 的泛型参数绑定到实际接收者上；返回的参数/返回类型已应用该替换。
+    fn impl_method_callable(
+        &mut self,
+        fn_name: &str,
+        receiver: &Ty,
+        span: Span,
+    ) -> IResult<Option<Ty>> {
         let Some(scheme) = self.globals.get(fn_name).cloned() else {
             return Ok(None);
         };
@@ -1884,11 +1916,20 @@ impl Inferencer {
         });
         match ty {
             Ty::Fun(params, ret) if !params.is_empty() => {
-                if receiver_matches(&params[0], target) {
-                    Ok(Some(Ty::Fun(params[1..].to_vec(), ret)))
-                } else {
-                    Ok(None)
+                let target_name = match strip_refs(receiver) {
+                    Ty::App(n, _) | Ty::Con(n) => n,
+                    _ => return Ok(None),
+                };
+                if !receiver_matches(&params[0], &target_name) {
+                    return Ok(None);
                 }
+                let recv_bare = strip_refs(&params[0]);
+                let base_bare = strip_refs(receiver);
+                let su = unify(&recv_bare, &base_bare)
+                    .map_err(|e| InferError::Unify(e, span))?;
+                let rest: Vec<Ty> = params[1..].iter().map(|p| p.apply(&su)).collect();
+                let ret = ret.apply(&su);
+                Ok(Some(Ty::Fun(rest, Box::new(ret))))
             }
             _ => Ok(None),
         }
