@@ -56,12 +56,8 @@ const RUNTIME_FNS: &[(&str, &[MirTy], MirTy)] = &[
     ("konlina_rt_print_char", &[MirTy::Char], MirTy::Unit),
     ("konlina_rt_print_unit", &[], MirTy::Unit),
     ("konlina_rt_sqrt", &[MirTy::F64], MirTy::F64),
-    ("konlina_rt_str_from_lit", &[MirTy::I64, MirTy::I64], MirTy::I64),
-    ("konlina_rt_str_print", &[MirTy::I64], MirTy::Unit),
-    ("konlina_rt_str_concat", &[MirTy::I64, MirTy::I64], MirTy::I64),
-    ("konlina_rt_str_eq", &[MirTy::I64, MirTy::I64], MirTy::Bool),
-    ("konlina_rt_str_len", &[MirTy::I64], MirTy::I32),
-    ("konlina_rt_str_cstr", &[MirTy::I64], MirTy::I64),
+    ("konlina_rt_lit_bytes", &[MirTy::I64, MirTy::I64], MirTy::I64),
+    ("konlina_rt_print_cstr", &[MirTy::I64], MirTy::Unit),
     ("konlina_rt_alloc", &[MirTy::I64, MirTy::I64, MirTy::I64], MirTy::I64),
     ("konlina_rt_cow_clone", &[MirTy::I64], MirTy::I64),
 ];
@@ -519,8 +515,8 @@ impl<'a> BodyGen<'a> {
                 let gv = self.module.declare_data_in_func(data_id, self.b.func);
                 let ptr = self.b.ins().symbol_value(self.ptr_ty, gv);
                 let lenv = self.b.ins().iconst(types::I64, len as i64);
-                self.invoke("konlina_rt_str_from_lit", &[ptr, lenv])?
-                    .ok_or_else(|| CodegenError::new("str_from_lit 未返回对象"))
+                self.invoke("konlina_rt_lit_bytes", &[ptr, lenv])?
+                    .ok_or_else(|| CodegenError::new("lit_bytes 未返回字节块"))
             }
             MirRvalue::Alloc { kind, aux, fields } => {
                 let k = self.b.ins().iconst(types::I64, *kind);

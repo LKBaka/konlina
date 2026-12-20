@@ -5,8 +5,10 @@
 pub mod link;
 
 use konlina_mir::lower_module;
-use konlina_syntax::ast::Program;
-use konlina_syntax::{load_program_with_config, parse_with_recovery, LoaderConfig};
+use konlina_syntax::ast::{Item, Program};
+use konlina_syntax::lexer::Lexer;
+use konlina_syntax::parser::Parser;
+use konlina_syntax::{load_program_with_config, load_std_module, tokens_need_std, LoaderConfig};
 use konlina_typeck::{check_annotated, lower_program, CheckedProgram};
 use std::path::{Path, PathBuf};
 
@@ -26,18 +28,33 @@ fn run_on_big_stack<T: Send + 'static>(
 }
 
 /// 解析源码并收集所有语法错误（词法错误为致命错误）。
+/// 若源码使用字符串字面量/`String`/`std::`，按标准库搜索路径自动注入 `std` 模块
+/// （`String` 的方法与运算实现位于 `std::string`）。
 fn parse_source(src: &str) -> Result<Program, String> {
-    let (program, errors) = parse_with_recovery(src)
+    let tokens = Lexer::new(src)
+        .tokenize()
         .map_err(|e| format!("词法错误 at {}: {}", e.span, e.message))?;
-    if errors.is_empty() {
-        Ok(program)
-    } else {
-        Err(errors
+    let need_std = tokens_need_std(&tokens);
+    let (mut program, errors) = Parser::new(tokens).parse_program_recovering();
+    if !errors.is_empty() {
+        return Err(errors
             .iter()
             .map(|e| format!("语法错误 at {}: {}", e.span, e.message))
             .collect::<Vec<_>>()
-            .join("\n"))
+            .join("\n"));
     }
+    if need_std && !program.items.iter().any(|i| matches!(i, Item::Mod(m) if m.name == "std")) {
+        let Some(std_item) = load_std_module(&LoaderConfig::default())
+            .map_err(|e| format!("加载标准库失败：{}", e))?
+        else {
+            return Err(
+                "找不到标准库 `std`：请通过 --std <dir> 或环境变量 KONLINA_STD 指定含 mod.kon 的目录"
+                    .into(),
+            );
+        };
+        program.items.push(std_item);
+    }
+    Ok(program)
 }
 
 fn check_program(program: &Program) -> Result<CheckedProgram, String> {

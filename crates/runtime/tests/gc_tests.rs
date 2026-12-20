@@ -17,23 +17,24 @@ fn gc_reclaims_unreachable_objects() {
 
 #[test]
 fn gc_keeps_stack_referenced_objects() {
-    let p = konlina_rt_alloc(1, 0, 2);
+    let p = konlina_rt_alloc(2, 0, 2);
     unsafe { *(p.add(16) as *mut u64) = 0x1234; }
     konlina_rt_gc_collect();
-    let q = konlina_rt_alloc(1, 0, 2);
+    let q = konlina_rt_alloc(2, 0, 2);
     assert!(!q.is_null());
     assert_eq!(unsafe { *(p.add(16) as *const u64) }, 0x1234, "stack-referenced object must survive");
 }
 
 #[test]
-fn string_objects_concat_compare_and_cow_clone() {
-    let a = konlina_rt_str_from_lit(b"hello".as_ptr(), 5);
-    let b = konlina_rt_str_from_lit(b" world".as_ptr(), 6);
-    let c = konlina_rt_str_concat(a, b);
-    assert_eq!(konlina_rt_str_len(c), 11);
-    let d = konlina_rt_str_from_lit(b"hello world".as_ptr(), 11);
-    assert_eq!(konlina_rt_str_eq(c, d), 1);
-    assert_eq!(konlina_rt_str_eq(a, b), 0);
+fn lit_bytes_are_nul_terminated_and_cow_clone_stays_independent() {
+    let a = konlina_rt_lit_bytes(b"hello".as_ptr(), 5);
+    let b = konlina_rt_lit_bytes(b" world".as_ptr(), 6);
+    unsafe {
+        assert_eq!(std::slice::from_raw_parts(a, 5), b"hello");
+        assert_eq!(*a.add(5), 0, "字面量字节块尾部应有 NUL");
+        assert_eq!(std::slice::from_raw_parts(b, 6), b" world");
+        assert_eq!(*b.add(6), 0);
+    }
 
     // CoW 克隆：修改克隆体不影响原对象
     let obj = konlina_rt_alloc(2, 0, 2);
@@ -46,41 +47,30 @@ fn string_objects_concat_compare_and_cow_clone() {
 }
 
 #[test]
-fn string_cstr_is_nul_terminated_for_literal_and_concat() {
-    let lit = konlina_rt_str_from_lit(b"abc".as_ptr(), 3);
-    let p = konlina_rt_str_cstr(lit);
+fn lit_bytes_respect_len_and_empty_block_has_nul() {
+    let lit = konlina_rt_lit_bytes(b"abc".as_ptr(), 3);
     unsafe {
-        assert_eq!(std::slice::from_raw_parts(p, 3), b"abc");
-        assert_eq!(*p.add(3), 0, "字面量 String 尾部应有 NUL");
+        assert_eq!(std::slice::from_raw_parts(lit, 3), b"abc");
+        assert_eq!(*lit.add(3), 0, "字面量字节块尾部应有 NUL");
     }
-    let joined = konlina_rt_str_concat(lit, lit);
-    let p2 = konlina_rt_str_cstr(joined);
+    let empty = konlina_rt_lit_bytes(b"".as_ptr(), 0);
     unsafe {
-        assert_eq!(std::slice::from_raw_parts(p2, 6), b"abcabc");
-        assert_eq!(*p2.add(6), 0, "拼接 String 尾部应有 NUL");
-    }
-    let empty = konlina_rt_str_from_lit(b"".as_ptr(), 0);
-    let p3 = konlina_rt_str_cstr(empty);
-    unsafe {
-        assert_eq!(*p3, 0, "空 String 应指向空 C 字符串");
+        assert_eq!(*empty, 0, "空字符串字节块首字节应为 NUL");
     }
 }
 
-
 #[test]
-fn string_from_buf_copies_bytes_and_nul() {
-    let src = b"xyz";
-    let s = konlina_rt_str_from_buf(src.as_ptr(), 3);
-    assert_eq!(konlina_rt_str_len(s), 3);
-    let p = konlina_rt_str_cstr(s);
-    unsafe {
-        assert_eq!(std::slice::from_raw_parts(p, 3), b"xyz");
-        assert_eq!(*p.add(3), 0);
+fn lit_bytes_blocks_survive_gc_via_stack_pointer() {
+    let lit = konlina_rt_lit_bytes(b"keepme".as_ptr(), 6);
+    for _ in 0..5000 {
+        let _ = konlina_rt_alloc(2, 0, 2);
     }
-    let empty = konlina_rt_str_from_buf(src.as_ptr(), -5);
-    assert_eq!(konlina_rt_str_len(empty), 0);
-    let pe = konlina_rt_str_cstr(empty);
+    konlina_rt_gc_collect();
+    for _ in 0..5000 {
+        let _ = konlina_rt_lit_bytes(b"XXXXXXXX".as_ptr(), 8);
+    }
     unsafe {
-        assert_eq!(*pe, 0);
+        assert_eq!(std::slice::from_raw_parts(lit, 6), b"keepme");
+        assert_eq!(*lit.add(6), 0);
     }
 }

@@ -1,4 +1,99 @@
-// 标准库：字符串辅助。
+// 标准库：String 实现。
+//
+// 表示：String 值是指向 GC 托管的 NUL 结尾原始字节块（`*mut u8`）的指针，
+// 编译器只为字符串字面量保留最小原语 `konlina_rt_lit_bytes`（分配并复制字节 + NUL）。
+// 长度、拼接、内容比较、as_str_ptr 等全部在这里用原始指针读写实现；
+// 拼接/比较等运算符在 MIR 中降级为调用本模块 `impl String` 的 `concat` / `equals`。
+extern "C" {
+    fn konlina_rt_raw_alloc(size: i64) -> *mut u8;
+}
+
+impl String {
+    pub fn len(self: &String) -> i32 {
+        let base = self as *const u8;
+        let i = 0;
+        while *(base.offset(i)) != (0 as u8) {
+            i = i + 1;
+        };
+        i
+    }
+
+    pub fn is_empty(self: &String) -> bool {
+        self.len() == 0
+    }
+
+    /// NUL 结尾字节指针的整数值（可直接作为 `extern "C"` 的 i64 char* 形参）。
+    pub fn as_str_ptr(self: &String) -> i64 {
+        let base = self as *const u8;
+        base as i64
+    }
+
+    /// 第 i 个字节（0..len）；越界返回 -1。
+    pub fn byte_at(self: &String, i: i32) -> i32 {
+        if i < 0 {
+            return -1;
+        };
+        if i >= self.len() {
+            return -1;
+        };
+        let base = self as *const u8;
+        *(base.offset(i)) as i32
+    }
+
+    /// 内容相等（与 `==` / `!=` 对应）。
+    pub fn equals(self: &String, other: String) -> bool {
+        let n = self.len();
+        if n != other.len() {
+            return false;
+        };
+        let a = self as *const u8;
+        let b = other as *const u8;
+        let i = 0;
+        while i < n {
+            if *(a.offset(i)) != *(b.offset(i)) {
+                return false;
+            };
+            i = i + 1;
+        };
+        true
+    }
+
+    /// 返回拼接后的新 String（与 `+` 对应）；分配新字节块并复制两边内容。
+    pub fn concat(self: &String, other: String) -> String {
+        let n1 = self.len();
+        let n2 = other.len();
+        let total = n1 + n2;
+        let dst = konlina_rt_raw_alloc((total + 1) as i64);
+        let a = self as *const u8;
+        let b = other as *const u8;
+        let i = 0;
+        while i < n1 {
+            *(dst.offset(i)) = *(a.offset(i));
+            i = i + 1;
+        };
+        let j = 0;
+        while j < n2 {
+            *(dst.offset(n1 + j)) = *(b.offset(j));
+            j = j + 1;
+        };
+        *(dst.offset(total)) = 0 as u8;
+        dst as String
+    }
+}
+
+/// 从任意字节缓冲区复制 `len` 字节创建 String（尾部补 NUL；负长度按 0）。
+pub fn from_buf(ptr: *const u8, len: i32) -> String {
+    let n = if len > 0 { len } else { 0 };
+    let out = konlina_rt_raw_alloc((n + 1) as i64);
+    let i = 0;
+    while i < n {
+        *(out.offset(i)) = *(ptr.offset(i));
+        i = i + 1;
+    };
+    *(out.offset(n)) = 0 as u8;
+    out as String
+}
+
 pub fn length(s: String) -> i32 {
     s.len()
 }

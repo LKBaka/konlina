@@ -12,7 +12,6 @@ use std::collections::{HashMap, HashSet};
 
 pub const HEADER_SIZE: usize = 16;
 
-pub const KIND_STRING: u64 = 1;
 pub const KIND_STRUCT: u64 = 2;
 pub const KIND_ENUM: u64 = 3;
 pub const KIND_LIST: u64 = 4;

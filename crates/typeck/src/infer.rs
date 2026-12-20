@@ -1827,6 +1827,19 @@ impl Inferencer {
                 Ok(self.fresh_ty())
             }
             Ty::Con(type_name) => {
+                // 用户/std 在原始/内建类型上声明的 impl 方法（如 `impl String { fn len ... }`）
+                if let Some(fn_name) = self
+                    .impl_methods
+                    .get(type_name)
+                    .and_then(|m| m.get(name))
+                    .cloned()
+                {
+                    if let Some(ty) =
+                        self.impl_method_callable(&fn_name, &Ty::Con(type_name.clone()), span)?
+                    {
+                        return Ok(ty);
+                    }
+                }
                 if let Some(ty) = self.builtin_con_method(type_name, name) {
                     return Ok(ty);
                 }
@@ -1986,12 +1999,7 @@ impl Inferencer {
 
     fn builtin_con_method(&mut self, type_name: &str, name: &str) -> Option<Ty> {
         match (type_name, name) {
-            ("String", "len") => Some(Ty::Fun(Vec::new(), Box::new(Ty::int()))),
-            // 返回指向 NUL 结尾字节的原始地址；可传给 `extern "C"` 的 i64 指针形参
-            ("String", "as_str_ptr") => Some(Ty::Fun(
-                Vec::new(),
-                Box::new(Ty::Con("i64".into())),
-            )),
+            // String 的 len/as_str_ptr 等已迁到 std::string 的 `impl String`
             ("f64", "sqrt") | ("f32", "sqrt") => {
                 Some(Ty::Fun(Vec::new(), Box::new(Ty::float())))
             }

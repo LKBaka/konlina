@@ -86,6 +86,40 @@ pub fn load_program_with_config(path: &Path, config: &LoaderConfig) -> ModResult
     Ok(program)
 }
 
+/// 源码 token 是否依赖标准库：`std::` 路径、`String` 标识符，或字符串字面量
+/// （String 的拼接/比较/方法等实现位于 `std::string`）。
+pub fn tokens_need_std(tokens: &[crate::token::Token]) -> bool {
+    tokens.windows(2).any(|w| {
+        w[0].kind == TokenKind::Ident
+            && w[0].lexeme == "std"
+            && w[1].kind == TokenKind::ColonColon
+    }) || tokens.iter().any(|t| {
+        t.kind == TokenKind::Str || (t.kind == TokenKind::Ident && t.lexeme == "String")
+    })
+}
+
+/// 按标准库搜索路径加载 `std` 根模块（用于源码字符串入口：无需真实入口文件）。
+/// 找不到标准库搜索根时返回 `Ok(None)`；显式 `config.std_dir` 无效时返回错误。
+pub fn load_std_module(config: &LoaderConfig) -> ModResult<Option<Item>> {
+    let entry = Path::new("main.kon");
+    let Some(std_root) = resolve_std_dir(entry, config)? else {
+        return Ok(None);
+    };
+    let mut loader = Loader {
+        visiting: HashSet::new(),
+        std_root: Some(std_root.clone()),
+        wants_std: false,
+    };
+    let std_prog = loader.load_file(&std_root.join("mod.kon"))?;
+    Ok(Some(Item::Mod(ModDecl {
+        name: "std".to_string(),
+        items: std_prog.items,
+        is_pub: true,
+        external: false,
+        span: Span::dummy(),
+    })))
+}
+
 /// 解析标准库目录：显式配置 > `KONLINA_STD` > 入口祖先目录的 `std/` > 当前目录
 /// > 编译器等可执行文件祖先目录的 `std/`。
 fn resolve_std_dir(entry: &Path, config: &LoaderConfig) -> ModResult<Option<PathBuf>> {
@@ -130,7 +164,9 @@ fn resolve_std_dir(entry: &Path, config: &LoaderConfig) -> ModResult<Option<Path
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("std"));
+        for anc in cwd.ancestors() {
+            candidates.push(anc.join("std"));
+        }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -169,11 +205,7 @@ impl Loader {
         let tokens = Lexer::new(&src).tokenize().map_err(|e| {
             ModuleError::new(format!("词法错误（{}）：{}", path.display(), e.message), e.span)
         })?;
-        if tokens.windows(2).any(|w| {
-            w[0].kind == TokenKind::Ident
-                && w[0].lexeme == "std"
-                && w[1].kind == TokenKind::ColonColon
-        }) {
+        if tokens_need_std(&tokens) {
             self.wants_std = true;
         }
         let mut program = Parser::new(tokens).parse_program().map_err(|e| {

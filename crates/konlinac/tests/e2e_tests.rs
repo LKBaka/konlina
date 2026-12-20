@@ -936,3 +936,42 @@ fn main() -> i32 {
     assert_eq!(out, expected, "std::vec::Vec 泛型操作/GC 输出不符");
     assert_eq!(code, 0);
 }
+
+#[test]
+fn std_string_methods_operators_and_gc_survival() {
+    let src = r#"
+use std::string::{concat, concat3, is_empty};
+use std::gc::collect;
+
+fn main() -> i32 {
+    let s = "hello" + " world";
+    print(s.len()); print(" "); print(s.is_empty()); print(" "); print(is_empty("")); print("\n");
+    print(s.byte_at(0)); print(" "); print(s.byte_at(4)); print(" "); print(s.byte_at(99)); print("\n");
+    print(s.equals("hello world")); print(" "); print(s.equals("hello")); print(" "); print(s != "hello"); print("\n");
+    print(concat("ab", "cd")); print(" "); print(concat3("x", "y", "z")); print("\n");
+
+    let i = 0;
+    while i < 1000 {
+        let tmp = "garbage" + "!";
+        i = i + 1;
+    };
+    collect();
+    print(s); print(" "); print(s.len()); print("\n");
+
+    let e = "";
+    print(e.len()); print(" "); print(e.is_empty()); print(" "); print(e == ""); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("stdstring", src);
+    let expected = concat!(
+        "11 false true\n",
+        "104 111 -1\n",
+        "true false true\n",
+        "abcd xyz\n",
+        "hello world 11\n",
+        "0 true true\n",
+    );
+    assert_eq!(out, expected, "std String 方法/运算符/GC 输出不符");
+    assert_eq!(code, 0);
+}

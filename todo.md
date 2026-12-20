@@ -307,3 +307,23 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
   - 类型推导 `impl_method_callable` 把方法签名的接收者类型（`&Vec<T>`）与实参基类型（`Vec<i32>`）合一，绑定 impl 泛型实参并回填到参数/返回类型；泛型函数体内 `let x: T` / `as *mut T` 的类型标注按当前泛型名解析为 `Rigid(i)`；修正 `let` 类型标注的合一替换未并回整体替换的问题（`let v: Vec<i32> = Vec::new();` 的构造器返回类型变量现在会被具体化）。
 - **指针机器层扩展**：MIR `ptr_load_info`/`ptr_store_info`/`ptr_elem_size` 现在支持 String/struct/enum/List/元组等堆复合类型（统一 8 字节指针槽），并允许通过原始指针写入 `f64`（codegen PtrSet 8 字节支持 F64）。
 - **验证**：`cargo test --workspace --offline` 123 项全过（新增 runtime `traced_raw_alloc_keeps_heap_elements_alive_across_gc` + e2e `std_vec_generic_ops_and_heap_elements_survive_gc`），`cargo check --workspace --all-targets` 无警告；`examples/vec_demo.kon` 实测输出 `len=3 cap=8 / get(1)=20 / pop=30 left=2 / f64=2.5 / point=3,4 / strings=item item item`。
+
+
+---
+
+## String 迁入 std::string（2026-12-20 晚续 12）
+
+- **表示与运行时大幅收敛**：删除 `KIND_STRING` 对象类型与 `konlina_rt_str_from_lit/str_print/str_concat/str_eq/str_len/str_cstr/str_from_buf` 等一整套 String 运行时实现。String 值现在就是指向 GC 托管的 NUL 结尾原始字节块（`KIND_RAW` 载荷）的指针；运行时只保留两个最小原语：
+  - `konlina_rt_lit_bytes(ptr, len)`：分配并复制字面量字节 + NUL，返回载荷指针（仅服务字符串字面量）。
+  - `konlina_rt_print_cstr(ptr)`：打印 NUL 结尾字节（仅服务 `print(String)` 分派）。
+  - 控制台输入 `konlina_rt_input_line/read_all` 改为返回原始字节块指针，std::io 仍直接作为 String 使用。
+- **`std/string.kon` 纯 Konlina 实现**：
+  - `impl String { len / is_empty / as_str_ptr / byte_at / equals / concat }`：长度扫描 NUL、`equals` 逐字节比较、`concat` 用 `konlina_rt_raw_alloc` 分配新块并复制两侧字节；`as_str_ptr` 返回指向字节块的 i64 地址；`byte_at` 越界返回 -1。
+  - 自由函数：`from_buf(ptr, len)`（复制字节 + NUL，供 std::bytes/std::fs 使用）、`length`、`is_empty`、`concat`、`concat3`。
+- **编译器最小特判保留**：`String` 仍是内建名义类型（`Ty::Con("String")` / `MirTy::Str`，8 字节指针），仅保留字面量/打印/`+`/`==` 运算符的降级：
+  - `+` 降级为调用 `String::concat`，`==`/`!=` 与字符串字面量模式测试降级为 `String::equals`。
+  - `.len()` / `.as_str_ptr()` 不再内建：typeck 让 `Ty::Con` 也走 `impl_methods` 派发，由 std 的 `impl String` 提供；MIR 普通方法调用解析到 `String::len` 等。
+  - MIR `as` 允许 `String <-> *T`（同为 8 字节字）位转换，std 用 `self as *const u8` / `bytes as String` 在原始指针与 String 间转换。
+- **标准库自动加载**：源码 token 中出现字符串字面量、`String` 标识符或 `std::` 路径时自动注入 `std` 根模块；`compile_object` / `check_source` 源码字符串入口也会在解析后按搜索路径注入 std（保留多语法错误恢复行为）；std 搜索新增当前目录祖先。
+- **迁移调用点**：`std::bytes::to_string` 与 `std::fs::read` 改用 `std::string::from_buf`；`std/io` 的 extern 返回类型仍为 String（ABI 同为指针）。
+- **验证**：workspace 124 项测试全过（新增 e2e `std_string_methods_operators_and_gc_survival`；重写 runtime 字面量字节块/GC 测试与 MIR 字符串降级断言），`cargo check --workspace --all-targets` 无警告；`examples/ffi.kon` 与 `examples/vec_demo.kon` 实测输出正常。

@@ -2,6 +2,7 @@
 // 路径与内容使用 String.as_str_ptr() 转成 NUL 结尾 C 字符串；
 // 指针/大小使用 i64（通过 `as i64` 转换），与 C 的 size_t / long 在 64 位平台上一致。
 use std::error::{new as error, Error};
+use std::string::from_buf;
 
 extern "C" {
     fn fopen(path: i64, mode: i64) -> i64;
@@ -12,7 +13,6 @@ extern "C" {
     fn fclose(stream: i64) -> i32;
     fn malloc(size: i64) -> i64;
     fn free(ptr: i64);
-    fn konlina_rt_str_from_buf(ptr: i64, len: i64) -> String;
 }
 
 /// 读取整个文件为 String（失败返回 `Err(error(...))`）。
@@ -35,7 +35,7 @@ pub fn read(path: String) -> Result<String, Error> {
     }
     let got = fread(buf, 1 as i64, size, file);
     let _closed = fclose(file);
-    let text = konlina_rt_str_from_buf(buf, got);
+    let text = from_buf(buf as *const u8, got as i32);
     free(buf);
     Ok(text)
 }

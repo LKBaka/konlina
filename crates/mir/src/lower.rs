@@ -1127,6 +1127,12 @@ impl<'a> FnLower<'a> {
                 if from_mir == to_mir {
                     return Ok(op);
                 }
+                // String 值在机器层就是指向 NUL 结尾字节块的指针：与原始指针同为 8 字节字，
+                // 允许 `String <-> *T` 位转换（std::string 用它将原始指针包装/拆解为 String）。
+                let is_str_word = |m: MirTy| matches!(m, MirTy::I64 | MirTy::Str);
+                if is_str_word(from_mir) && is_str_word(to_mir) {
+                    return Ok(op);
+                }
                 if !matches!(
                     (from_mir, to_mir),
                     (
@@ -1398,16 +1404,16 @@ impl<'a> FnLower<'a> {
         let lty = self.expr_ty(lhs)?;
         let operand_ty = self.ctx.mir_ty(&lty, lhs.span)?;
 
-        // String 运算走运行时内容操作
+        // String 运算调用 std::string 中 `impl String` 的实现（内容拼接/逐字节比较）
         if operand_ty == MirTy::Str {
             return match op {
                 BinOp::Add => Ok(self.raw_call(
-                    "konlina_rt_str_concat",
+                    "String::concat",
                     vec![l, r],
                     Some(MirTy::Str),
                 )),
                 BinOp::Eq | BinOp::Ne => {
-                    let eq = self.raw_call("konlina_rt_str_eq", vec![l, r], Some(MirTy::Bool));
+                    let eq = self.raw_call("String::equals", vec![l, r], Some(MirTy::Bool));
                     if matches!(op, BinOp::Ne) {
                         let ne = self.temp(MirTy::Bool);
                         self.emit_stmt(MirStmt::Assign {
@@ -1862,16 +1868,8 @@ impl<'a> FnLower<'a> {
         let bty = self.expr_ty(base)?;
         let bare = strip_refs_ty(&bty).clone();
 
-        // 内建方法
+        // 内建方法（String 的 len/as_str_ptr 已由 std::string 的 `impl String` 提供）
         match &bare {
-            Ty::Con(s) if s == "String" && name == "len" && args.is_empty() => {
-                let b = self.lower_expr(base)?;
-                return Ok(self.raw_call("konlina_rt_str_len", vec![b], Some(MirTy::I32)));
-            }
-            Ty::Con(s) if s == "String" && name == "as_str_ptr" && args.is_empty() => {
-                let b = self.lower_expr(base)?;
-                return Ok(self.raw_call("konlina_rt_str_cstr", vec![b], Some(MirTy::I64)));
-            }
             Ty::Con(s) if (s == "f64" || s == "f32") && name == "sqrt" && args.is_empty() => {
                 let b = self.lower_expr(base)?;
                 return Ok(self.raw_call("konlina_rt_sqrt", vec![b], Some(MirTy::F64)));
@@ -2080,7 +2078,7 @@ impl<'a> FnLower<'a> {
             MirTy::Bool => "konlina_rt_print_bool",
             MirTy::Char => "konlina_rt_print_char",
             MirTy::Unit => "konlina_rt_print_unit",
-            MirTy::Str => "konlina_rt_str_print",
+            MirTy::Str => "konlina_rt_print_cstr",
             _ => return Err(err("代码生成暂不支持打印该复合类型", span)),
         };
         let args = if mty == MirTy::Unit { Vec::new() } else { vec![op] };
@@ -2141,7 +2139,7 @@ impl<'a> FnLower<'a> {
                 self.emit_stmt(MirStmt::Assign {
                     dest: eq,
                     value: MirRvalue::Call {
-                        func: "konlina_rt_str_eq".into(),
+                        func: "String::equals".into(),
                         args: vec![scrut.clone(), MirOperand::Copy(sd)],
                     },
                 });

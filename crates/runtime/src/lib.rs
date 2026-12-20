@@ -91,13 +91,15 @@ pub extern "C" fn konlina_rt_gc_live() -> i32 {
 }
 
 // ----------------------------------------------------------------------
-// String 对象
+// 字符串/字节字面量原语（String 本身由 std::string 在 Konlina 中实现）
 // ----------------------------------------------------------------------
 
-/// 从只读字面量数据创建 String 堆对象（载荷多留 1 字节并写入 `\0`，方便 `as_str_ptr`）。
+/// 从只读字面量数据分配一个 NUL 结尾的 GC 原始字节块，返回载荷起始地址。
+/// `String` 值就是指向该字节块的指针；内容不可变，其余操作（长度/拼接/比较）
+/// 由 `std::string` 中的 Konlina 代码实现。
 #[no_mangle]
-pub extern "C" fn konlina_rt_str_from_lit(ptr: *const u8, len: usize) -> *mut u8 {
-    let obj = gc::alloc_object(gc::KIND_STRING, len as u64, len + 1);
+pub extern "C" fn konlina_rt_lit_bytes(ptr: *const u8, len: usize) -> *mut u8 {
+    let obj = gc::alloc_object(gc::KIND_RAW, len as u64, len + 1);
     if len > 0 && !ptr.is_null() {
         unsafe {
             std::ptr::copy_nonoverlapping(ptr, obj.add(gc::HEADER_SIZE), len);
@@ -105,103 +107,34 @@ pub extern "C" fn konlina_rt_str_from_lit(ptr: *const u8, len: usize) -> *mut u8
     }
     unsafe {
         *obj.add(gc::HEADER_SIZE + len) = 0;
+        obj.add(gc::HEADER_SIZE)
     }
-    obj
 }
 
-/// 返回 String 的 NUL 结尾字节指针（指向对象头之后的载荷起始地址）。
+/// 打印 NUL 结尾的字节缓冲区（`print(String)` 的最小运行时分派）。
 #[no_mangle]
-pub extern "C" fn konlina_rt_str_cstr(ptr: *const u8) -> *const u8 {
-    if ptr.is_null() {
-        return std::ptr::null();
-    }
-    unsafe { ptr.add(gc::HEADER_SIZE) }
-}
-
-/// 打印 String 对象。
-#[no_mangle]
-pub extern "C" fn konlina_rt_str_print(ptr: *const u8) {
+pub extern "C" fn konlina_rt_print_cstr(ptr: *const u8) {
     if ptr.is_null() {
         write_out("null");
         return;
     }
-    let len = gc::object_len(ptr);
-    let bytes = unsafe { std::slice::from_raw_parts(ptr.add(gc::HEADER_SIZE), len) };
-    write_out(&String::from_utf8_lossy(bytes));
-}
-
-/// 从任意字节缓冲区创建 String 对象（复制 `len` 字节，尾部补 NUL；供 std::fs 等 FFI 读取使用）。
-#[no_mangle]
-pub extern "C" fn konlina_rt_str_from_buf(ptr: *const u8, len: i64) -> *mut u8 {
-    let len = if len < 0 { 0 } else { len as usize };
-    let obj = gc::alloc_object(gc::KIND_STRING, len as u64, len + 1);
-    if len > 0 && !ptr.is_null() {
-        unsafe {
-            std::ptr::copy_nonoverlapping(ptr, obj.add(gc::HEADER_SIZE), len);
-        }
-    }
+    let mut len = 0usize;
     unsafe {
-        *obj.add(gc::HEADER_SIZE + len) = 0;
-    }
-    obj
-}
-
-/// 字符串拼接（返回新的 String 对象）。
-#[no_mangle]
-pub extern "C" fn konlina_rt_str_concat(a: *const u8, b: *const u8) -> *mut u8 {
-    gc::push_root(a);
-    gc::push_root(b);
-    let la = gc::object_len(a);
-    let lb = gc::object_len(b);
-    let out = gc::alloc_object(gc::KIND_STRING, (la + lb) as u64, la + lb + 1);
-    unsafe {
-        if la > 0 && !a.is_null() {
-            std::ptr::copy_nonoverlapping(a.add(gc::HEADER_SIZE), out.add(gc::HEADER_SIZE), la);
+        while *ptr.add(len) != 0 {
+            len += 1;
         }
-        if lb > 0 && !b.is_null() {
-            std::ptr::copy_nonoverlapping(
-                b.add(gc::HEADER_SIZE),
-                out.add(gc::HEADER_SIZE + la),
-                lb,
-            );
-        }
-        *out.add(gc::HEADER_SIZE + la + lb) = 0;
+        let bytes = std::slice::from_raw_parts(ptr, len);
+        write_out(&String::from_utf8_lossy(bytes));
     }
-    gc::pop_roots(2);
-    out
 }
 
-/// 字符串内容相等比较。
-#[no_mangle]
-pub extern "C" fn konlina_rt_str_eq(a: *const u8, b: *const u8) -> u8 {
-    let la = gc::object_len(a);
-    let lb = gc::object_len(b);
-    if la != lb {
-        return 0;
-    }
-    if la == 0 {
-        return 1;
-    }
-    if a.is_null() || b.is_null() {
-        return 0;
-    }
-    let sa = unsafe { std::slice::from_raw_parts(a.add(gc::HEADER_SIZE), la) };
-    let sb = unsafe { std::slice::from_raw_parts(b.add(gc::HEADER_SIZE), lb) };
-    if sa == sb { 1 } else { 0 }
-}
-
-#[no_mangle]
-pub extern "C" fn konlina_rt_str_len(ptr: *const u8) -> i32 {
-    gc::object_len(ptr) as i32
-}
-
-/// 控制台输入：读取一行（不含行尾 `\n` / `\r\n`），EOF 或读取失败时返回空 String。
+/// 控制台输入：读取一行（去掉行尾 `\n` / `\r\n`），EOF 或读取失败返回空字节块。
 #[no_mangle]
 pub extern "C" fn konlina_rt_input_line() -> *mut u8 {
     let mut line = String::new();
     let _ = std::io::stdin().read_line(&mut line);
     let bytes = line.trim_end_matches(['\r', '\n']).as_bytes();
-    konlina_rt_str_from_buf(bytes.as_ptr(), bytes.len() as i64)
+    konlina_rt_lit_bytes(bytes.as_ptr(), bytes.len())
 }
 
 /// 控制台输入：读取 stdin 剩余的全部内容到 EOF。
@@ -210,7 +143,7 @@ pub extern "C" fn konlina_rt_read_all() -> *mut u8 {
     let mut buf = String::new();
     let _ = std::io::stdin().read_to_string(&mut buf);
     let bytes = buf.as_bytes();
-    konlina_rt_str_from_buf(bytes.as_ptr(), bytes.len() as i64)
+    konlina_rt_lit_bytes(bytes.as_ptr(), bytes.len())
 }
 
 // ----------------------------------------------------------------------
@@ -238,7 +171,7 @@ pub extern "C" fn konlina_rt_raw_alloc_traced(size: i64) -> *mut u8 {
 /// 强制链接器把全部运行时导出符号拉入最终可执行文件（供入口 shim 调用）。
 #[allow(function_casts_as_integer)]
 pub fn force_link() {
-    let refs: [usize; 24] = [
+    let refs: [usize; 19] = [
         konlina_rt_print_i32 as usize,
         konlina_rt_print_i64 as usize,
         konlina_rt_print_f64 as usize,
@@ -250,15 +183,10 @@ pub fn force_link() {
         konlina_rt_cow_clone as usize,
         konlina_rt_gc_collect as usize,
         konlina_rt_gc_live as usize,
-        konlina_rt_str_from_lit as usize,
-        konlina_rt_str_print as usize,
-        konlina_rt_str_concat as usize,
-        konlina_rt_str_eq as usize,
-        konlina_rt_str_len as usize,
+        konlina_rt_lit_bytes as usize,
+        konlina_rt_print_cstr as usize,
         konlina_rt_abs_i32 as usize,
         konlina_rt_lerp as usize,
-        konlina_rt_str_cstr as usize,
-        konlina_rt_str_from_buf as usize,
         konlina_rt_input_line as usize,
         konlina_rt_read_all as usize,
         konlina_rt_raw_alloc as usize,

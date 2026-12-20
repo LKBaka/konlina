@@ -3,9 +3,10 @@
 // 语义说明：Bytes 是可变缓冲句柄（类似底层 buffer handle）：
 // - `let c = b;` 复制句柄，两者指向同一缓冲；需要独立副本请用 `b.clone()`。
 // - 通过 `&Bytes` 方法原地修改（扩容会替换底层原始块，句柄内指针随更新）。
+use std::string::from_buf;
+
 extern "C" {
     fn konlina_rt_raw_alloc(size: i64) -> *mut u8;
-    fn konlina_rt_str_from_buf(ptr: *const u8, len: i64) -> String;
 }
 
 pub struct Bytes {
@@ -145,6 +146,6 @@ impl Bytes {
     }
 
     pub fn to_string(self: &Bytes) -> String {
-        konlina_rt_str_from_buf(self.ptr as *const u8, self.n as i64)
+        from_buf(self.ptr as *const u8, self.n)
     }
 }

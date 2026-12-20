@@ -97,7 +97,7 @@ fn print_lowers_to_runtime_call() {
         .collect();
     assert_eq!(
         calls,
-        vec!["konlina_rt_str_print", "konlina_rt_print_i32", "konlina_rt_print_bool"]
+        vec!["konlina_rt_print_cstr", "konlina_rt_print_i32", "konlina_rt_print_bool"]
     );
 }
 
@@ -109,7 +109,7 @@ fn rejects_scalar_reference_with_span() {
 }
 
 #[test]
-fn string_ops_lower_to_runtime_calls() {
+fn string_ops_lower_to_std_string_methods() {
     let src = "fn main() -> i32 { let a = \"x\"; let b = a + a; print(b == \"xx\"); 0 }";
     let m = mir(src).unwrap();
     let f = &m.functions[0];
@@ -123,8 +123,8 @@ fn string_ops_lower_to_runtime_calls() {
             _ => None,
         })
         .collect();
-    assert!(calls.contains(&"konlina_rt_str_concat".to_string()), "{:?}", calls);
-    assert!(calls.contains(&"konlina_rt_str_eq".to_string()), "{:?}", calls);
+    assert!(calls.contains(&"String::concat".to_string()), "{:?}", calls);
+    assert!(calls.contains(&"String::equals".to_string()), "{:?}", calls);
 }
 
 #[test]
