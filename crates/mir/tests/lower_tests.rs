@@ -232,9 +232,47 @@ fn rejects_closure() {
 }
 
 #[test]
-fn rejects_generic_function_call() {
-    let err = mir("fn id<T>(x: T) -> T { x }\nfn main() -> i32 { id(1) }").unwrap_err();
-    assert!(err.message.contains("泛型函数"), "{}", err.message);
+fn monomorphizes_generic_functions_by_call_types() {
+    let src = r#"
+fn id<T>(x: T) -> T { x }
+fn max<T: Ord>(a: T, b: T) -> T { if a > b { a } else { b } }
+fn twice<T>(x: T) -> T { id(id(x)) }
+struct Wrap<T> { value: T }
+fn unwrap_id<T>(w: Wrap<T>) -> T { w.value }
+fn main() -> i32 {
+    let a = id(1);
+    let s = id("x");
+    let m = max(1.5, 2.5);
+    let t = twice(a);
+    let w = Wrap { value: "inner" };
+    print(unwrap_id(w));
+    0
+}
+"#;
+    let m = mir(src).unwrap();
+    let names: Vec<&str> = m.functions.iter().map(|f| f.name.as_str()).collect();
+    assert!(names.contains(&"id__mono__i32"), "{:?}", names);
+    assert!(names.contains(&"id__mono__String"), "{:?}", names);
+    assert!(names.contains(&"max__mono__f64"), "{:?}", names);
+    assert!(names.contains(&"twice__mono__i32"), "{:?}", names);
+    assert!(names.contains(&"unwrap_id__mono__String"), "{:?}", names);
+    assert!(!names.contains(&"id"), "泛型模板不应直接生成代码: {:?}", names);
+
+    let id_i32 = m.functions.iter().find(|f| f.name == "id__mono__i32").unwrap();
+    assert_eq!(id_i32.ret, MirTy::I32);
+    assert_eq!(id_i32.locals[id_i32.params[0] as usize].ty, MirTy::I32);
+
+    let twice = m.functions.iter().find(|f| f.name == "twice__mono__i32").unwrap();
+    let calls: Vec<String> = twice
+        .blocks
+        .iter()
+        .flat_map(|b| b.stmts.iter())
+        .filter_map(|s| match s {
+            MirStmt::Assign { value: MirRvalue::Call { func, .. }, .. } => Some(func.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(calls.contains(&"id__mono__i32".to_string()), "{:?}", calls);
 }
 
 #[test]

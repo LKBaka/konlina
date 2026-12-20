@@ -7,6 +7,7 @@
 //! - 值语义的字段/下标写入经 `CowFieldSet` / `ListSet { cow: true }` 写时复制；
 //! - 通过 `&T` 引用写入走 `FieldSet` / `ListSet { cow: false }` 直接共享修改。
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -80,8 +81,16 @@ struct VariantRef {
 
 struct ModuleCtx<'a> {
     checked: &'a CheckedProgram,
-    sigs: HashMap<String, FnSig>,
+    /// 所有已检查函数的类型产物（按规范名索引）。
+    checked_by_name: HashMap<String, &'a CheckedFunction>,
+    /// 所有 HIR 函数（含泛型模板，按规范名索引）。
+    functions: HashMap<String, HirFunction>,
+    /// 已生成签名的函数（非泛型函数 + 单态化实例）。
+    sigs: RefCell<HashMap<String, FnSig>>,
+    /// 泛型函数模板名（调用时按类型实参单态化）。
     generic_fns: HashSet<String>,
+    /// 按需生成并缓存的单态化函数体。
+    bodies: RefCell<Vec<MirFunction>>,
     structs: HashMap<String, StructDecl>,
     enums: HashMap<String, EnumDeclM>,
     variants: HashMap<String, VariantRef>,
@@ -133,10 +142,23 @@ fn generics_map(generics: &[String], args: &[Ty], span: Span) -> MResult<HashMap
 
 impl<'a> ModuleCtx<'a> {
     fn new(hir: &HirProgram, checked: &'a CheckedProgram) -> MResult<Self> {
+        let mut checked_by_name: HashMap<String, &'a CheckedFunction> = HashMap::new();
+        for cf in &checked.functions {
+            checked_by_name.insert(cf.name.clone(), cf);
+        }
+        let mut functions: HashMap<String, HirFunction> = HashMap::new();
+        for item in &hir.items {
+            if let HirItem::Function(f) = item {
+                functions.insert(f.name.clone(), f.clone());
+            }
+        }
         let mut ctx = Self {
             checked,
-            sigs: HashMap::new(),
+            checked_by_name,
+            functions,
+            sigs: RefCell::new(HashMap::new()),
             generic_fns: HashSet::new(),
+            bodies: RefCell::new(Vec::new()),
             structs: HashMap::new(),
             enums: HashMap::new(),
             variants: HashMap::new(),
@@ -210,18 +232,14 @@ impl<'a> ModuleCtx<'a> {
             }
         }
 
-        // 函数签名（泛型函数暂不生成代码，调用处会诊断）
-        let mut checked_by_name: HashMap<&str, &CheckedFunction> = HashMap::new();
-        for cf in &checked.functions {
-            checked_by_name.insert(cf.name.as_str(), cf);
-        }
+        // 非泛型函数预生成签名；泛型函数留待调用点单态化。
         for item in &hir.items {
             if let HirItem::Function(f) = item {
                 if !f.generics.is_empty() {
                     ctx.generic_fns.insert(f.name.clone());
                     continue;
                 }
-                let cf = checked_by_name.get(f.name.as_str()).ok_or_else(|| {
+                let cf = *ctx.checked_by_name.get(&f.name).ok_or_else(|| {
                     err(format!("内部错误：函数 `{}` 缺少类型检查结果", f.name), f.span)
                 })?;
                 let mut params = Vec::with_capacity(cf.params.len());
@@ -229,7 +247,7 @@ impl<'a> ModuleCtx<'a> {
                     params.push(ctx.mir_ty(t, f.span)?);
                 }
                 let ret = ctx.mir_ty(&cf.ret, f.span)?;
-                ctx.sigs.insert(
+                ctx.sigs.borrow_mut().insert(
                     f.name.clone(),
                     FnSig {
                         params,
@@ -240,6 +258,63 @@ impl<'a> ModuleCtx<'a> {
             }
         }
         Ok(ctx)
+    }
+
+    fn lookup_sig(&self, name: &str) -> Option<FnSig> {
+        self.sigs.borrow().get(name).cloned()
+    }
+
+    /// 取得泛型函数的单态化实例：不存在时生成签名并递归降级函数体。
+    /// 用 `RefCell` 缓存（先登记签名再降级函数体，递归调用同一实例会直接命中缓存）。
+    fn ensure_instance(
+        &self,
+        name: &str,
+        type_args: Vec<Ty>,
+        span: Span,
+    ) -> MResult<(String, FnSig)> {
+        let f = self.functions.get(name).cloned().ok_or_else(|| {
+            err(format!("未知泛型函数 `{}`", name), span)
+        })?;
+        if type_args.len() != f.generics.len() {
+            return Err(err(
+                format!(
+                    "泛型函数 `{}` 类型实参个数不匹配：期待 {}，实际 {}",
+                    name,
+                    f.generics.len(),
+                    type_args.len()
+                ),
+                span,
+            ));
+        }
+        let inst_name = format!("{}__mono__{}", name, mangle_type_args(&type_args, span)?);
+        if let Some(sig) = self.sigs.borrow().get(&inst_name).cloned() {
+            return Ok((inst_name, sig));
+        }
+        let cf: &CheckedFunction = *self.checked_by_name.get(name).ok_or_else(|| {
+            err(format!("内部错误：函数 `{}` 缺少类型检查结果", name), span)
+        })?;
+        let mut params = Vec::with_capacity(cf.params.len());
+        let mut param_tys = Vec::with_capacity(cf.params.len());
+        for t in &cf.params {
+            let ct = subst_rigid(t, &type_args);
+            params.push(self.mir_ty(&ct, span)?);
+            param_tys.push(ct);
+        }
+        let ret_ty = subst_rigid(&cf.ret, &type_args);
+        let ret = self.mir_ty(&ret_ty, span)?;
+        let sig = FnSig { params, ret, param_tys };
+        self.sigs.borrow_mut().insert(inst_name.clone(), sig.clone());
+
+        // 先登记签名再降级函数体：递归调用同一实例时直接命中缓存。
+        let func = lower_function_instance(
+            &f,
+            cf,
+            self,
+            inst_name.clone(),
+            Some(type_args),
+        )?;
+        self.bodies.borrow_mut().push(func);
+        Ok((inst_name, sig))
     }
 
     fn add_enum_decl(&mut self, name: &str, decl: EnumDeclM) {
@@ -448,26 +523,29 @@ impl<'a> ModuleCtx<'a> {
     }
 }
 
-/// 把整个程序降级为 MIR；泛型函数暂不生成代码（调用处会报错）。
+/// 把整个程序降级为 MIR：非泛型函数全部生成，泛型函数在调用点按具体类型单态化生成。
 pub fn lower_module(hir: &HirProgram, checked: &CheckedProgram) -> MResult<MirModule> {
     let ctx = ModuleCtx::new(hir, checked)?;
-    let mut checked_by_name: HashMap<&str, &CheckedFunction> = HashMap::new();
-    for cf in &checked.functions {
-        checked_by_name.insert(cf.name.as_str(), cf);
-    }
-
     let mut functions = Vec::new();
     for item in &hir.items {
         if let HirItem::Function(f) = item {
             if !f.generics.is_empty() {
                 continue;
             }
-            let cf = checked_by_name.get(f.name.as_str()).ok_or_else(|| {
+            let cf: &CheckedFunction = *ctx.checked_by_name.get(&f.name).ok_or_else(|| {
                 err(format!("内部错误：函数 `{}` 缺少类型检查结果", f.name), f.span)
             })?;
-            functions.push(lower_function(f, cf, &ctx)?);
+            functions.push(lower_function_instance(
+                f,
+                cf,
+                &ctx,
+                f.name.clone(),
+                None,
+            )?);
         }
     }
+    // 降级期间按需生成的泛型单态化实例
+    functions.extend(ctx.bodies.borrow_mut().drain(..));
     Ok(MirModule { functions })
 }
 
@@ -487,6 +565,8 @@ struct FnLower<'a> {
     alias_locals: HashSet<LocalId>,
     /// 函数体内被 `&x` 取过引用的绑定 id（预先扫描）。
     borrowed_binds: HashSet<u32>,
+    /// 当前正在降级的泛型实例的类型实参（用于替换标注中的 `Rigid(i)`）。
+    generic_args: Option<Vec<Ty>>,
     loops: Vec<LoopCtx>,
 }
 
@@ -524,21 +604,25 @@ impl<'a> FnLower<'a> {
     }
 
     fn expr_ty(&self, e: &HirExpr) -> MResult<Ty> {
-        self.ctx
+        let raw = self
+            .ctx
             .checked
             .expr_types
             .get(&e.id)
             .cloned()
-            .ok_or_else(|| err("内部错误：表达式缺少类型标注", e.span))
+            .ok_or_else(|| err("内部错误：表达式缺少类型标注", e.span))?;
+        Ok(subst_opt(&raw, &self.generic_args))
     }
 
     fn bind_ty(&self, id: u32, span: Span) -> MResult<Ty> {
-        self.ctx
+        let raw = self
+            .ctx
             .checked
             .bind_types
             .get(&id)
             .cloned()
-            .ok_or_else(|| err("内部错误：绑定缺少类型标注", span))
+            .ok_or_else(|| err("内部错误：绑定缺少类型标注", span))?;
+        Ok(subst_opt(&raw, &self.generic_args))
     }
 
     fn lookup_local(&self, id: u32, span: Span) -> MResult<LocalId> {
@@ -1508,12 +1592,9 @@ impl<'a> FnLower<'a> {
         }
 
         if self.ctx.generic_fns.contains(&name) {
-            return Err(err(
-                format!("代码生成暂不支持泛型函数 `{}`（单态化尚未实现）", name),
-                span,
-            ));
+            return self.lower_generic_call(e, &name, args, span);
         }
-        let sig = self.ctx.sigs.get(&name).cloned().ok_or_else(|| {
+        let sig = self.ctx.lookup_sig(&name).ok_or_else(|| {
             err(format!("未定义的函数 `{}`", name), span)
         })?;
         if args.len() != sig.params.len() {
@@ -1579,12 +1660,9 @@ impl<'a> FnLower<'a> {
         };
         let method_fn = format!("{}::{}", target_name, name);
         if self.ctx.generic_fns.contains(&method_fn) {
-            return Err(err(
-                format!("代码生成暂不支持泛型方法 `{}`（单态化尚未实现）", method_fn),
-                span,
-            ));
+            return self.lower_generic_method_call(e, base, &method_fn, args, span);
         }
-        let sig = self.ctx.sigs.get(&method_fn).cloned().ok_or_else(|| {
+        let sig = self.ctx.lookup_sig(&method_fn).ok_or_else(|| {
             err(
                 format!("代码生成暂不支持方法 `{}.{}()`", target_name, name),
                 span,
@@ -1617,6 +1695,104 @@ impl<'a> FnLower<'a> {
         }
         let _ = e;
         Ok(self.finish_call(&method_fn, &sig, ops))
+    }
+
+    fn lower_generic_call(
+        &mut self,
+        e: &HirExpr,
+        name: &str,
+        args: &[HirExpr],
+        span: Span,
+    ) -> MResult<MirOperand> {
+        let f = self.ctx.functions.get(name).cloned().ok_or_else(|| {
+            err(format!("未定义的泛型函数 `{}`", name), span)
+        })?;
+        if args.len() != f.param_types.len() {
+            return Err(err(
+                format!(
+                    "调用泛型函数 `{}` 参数个数不匹配：期待 {}，实际 {}",
+                    name,
+                    f.param_types.len(),
+                    args.len()
+                ),
+                span,
+            ));
+        }
+        let mut arg_tys = Vec::with_capacity(args.len());
+        for a in args {
+            arg_tys.push(self.expr_ty(a)?);
+        }
+        let ret_actual = self.expr_ty(e)?;
+        let type_args = infer_generic_call_args(&f, &arg_tys, &ret_actual, span)?;
+        let (inst_name, sig) = self.ctx.ensure_instance(name, type_args, span)?;
+        let mut ops = Vec::new();
+        for ((a, pty), pm) in args
+            .iter()
+            .zip(sig.param_tys.iter())
+            .zip(sig.params.iter())
+        {
+            if let Some(op) = self.lower_one_arg(a, pty, *pm)? {
+                ops.push(op);
+            }
+        }
+        Ok(self.finish_call(&inst_name, &sig, ops))
+    }
+
+    fn lower_generic_method_call(
+        &mut self,
+        e: &HirExpr,
+        base: &HirExpr,
+        method_fn: &str,
+        args: &[HirExpr],
+        span: Span,
+    ) -> MResult<MirOperand> {
+        let f = self.ctx.functions.get(method_fn).cloned().ok_or_else(|| {
+            err(format!("未定义的泛型方法 `{}`", method_fn), span)
+        })?;
+        if 1 + args.len() != f.param_types.len() {
+            return Err(err(
+                format!(
+                    "泛型方法 `{}` 参数个数不匹配：期待 {}，实际 {}",
+                    method_fn,
+                    f.param_types.len(),
+                    1 + args.len()
+                ),
+                span,
+            ));
+        }
+        let mut arg_tys = Vec::with_capacity(1 + args.len());
+        arg_tys.push(self.expr_ty(base)?);
+        for a in args {
+            arg_tys.push(self.expr_ty(a)?);
+        }
+        let ret_actual = self.expr_ty(e)?;
+        let type_args = infer_generic_call_args(&f, &arg_tys, &ret_actual, span)?;
+        let (inst_name, sig) = self.ctx.ensure_instance(method_fn, type_args, span)?;
+        if 1 + args.len() != sig.params.len() {
+            return Err(err(
+                format!(
+                    "泛型方法 `{}` 参数个数不匹配：期待 {}，实际 {}",
+                    method_fn,
+                    sig.params.len(),
+                    1 + args.len()
+                ),
+                span,
+            ));
+        }
+        let mut ops = Vec::new();
+        if let Some(op) = self.lower_one_arg(base, &sig.param_tys[0], sig.params[0])? {
+            ops.push(op);
+        }
+        for ((a, pty), pm) in args
+            .iter()
+            .zip(sig.param_tys.iter().skip(1))
+            .zip(sig.params.iter().skip(1))
+        {
+            if let Some(op) = self.lower_one_arg(a, pty, *pm)? {
+                ops.push(op);
+            }
+        }
+        Ok(self.finish_call(&inst_name, &sig, ops))
     }
 
     fn lower_print(&mut self, arg: &HirExpr) -> MResult<MirOperand> {
@@ -2078,7 +2254,13 @@ fn collect_borrowed(e: &HirExpr, out: &mut HashSet<u32>) {
     }
 }
 
-fn lower_function(f: &HirFunction, cf: &CheckedFunction, ctx: &ModuleCtx) -> MResult<MirFunction> {
+fn lower_function_instance(
+    f: &HirFunction,
+    cf: &CheckedFunction,
+    ctx: &ModuleCtx,
+    name: String,
+    generic_args: Option<Vec<Ty>>,
+) -> MResult<MirFunction> {
     let mut borrowed_binds = HashSet::new();
     collect_borrowed(&f.body, &mut borrowed_binds);
 
@@ -2090,12 +2272,14 @@ fn lower_function(f: &HirFunction, cf: &CheckedFunction, ctx: &ModuleCtx) -> MRe
         bind_map: HashMap::new(),
         alias_locals: HashSet::new(),
         borrowed_binds,
+        generic_args,
         loops: Vec::new(),
     };
 
     let mut params = Vec::new();
     for (i, bind) in f.params.iter().enumerate() {
-        let ty = cf.params.get(i).cloned().unwrap_or_else(Ty::unit);
+        let raw_ty = cf.params.get(i).cloned().unwrap_or_else(Ty::unit);
+        let ty = subst_opt(&raw_ty, &lw.generic_args);
         let mt = lw.ctx.mir_ty(&ty, bind.span)?;
         let lid = lw.new_local(&bind.name, mt);
         lw.bind_map.insert(bind.id, lid);
@@ -2104,7 +2288,8 @@ fn lower_function(f: &HirFunction, cf: &CheckedFunction, ctx: &ModuleCtx) -> MRe
         }
         params.push(lid);
     }
-    let ret = lw.ctx.mir_ty(&cf.ret, f.span)?;
+    let ret_ty = subst_opt(&cf.ret, &lw.generic_args);
+    let ret = lw.ctx.mir_ty(&ret_ty, f.span)?;
 
     let entry = lw.new_block();
     lw.cur = Some(entry);
@@ -2118,11 +2303,219 @@ fn lower_function(f: &HirFunction, cf: &CheckedFunction, ctx: &ModuleCtx) -> MRe
     }
 
     Ok(MirFunction {
-        name: f.name.clone(),
+        name,
         params,
         locals: lw.locals,
         ret,
         blocks: lw.blocks,
         entry,
     })
+}
+
+// ======================================================================
+// 泛型单态化辅助
+// ======================================================================
+
+/// 把类型中的刚性泛型占位 `Rigid(i)` 替换为具体类型实参。
+fn subst_rigid(ty: &Ty, args: &[Ty]) -> Ty {
+    match ty {
+        Ty::Rigid(v) => args
+            .get(*v as usize)
+            .cloned()
+            .unwrap_or_else(|| ty.clone()),
+        Ty::Con(_) | Ty::Var(_) | Ty::Never | Ty::Error => ty.clone(),
+        Ty::App(name, a) => Ty::App(
+            name.clone(),
+            a.iter().map(|x| subst_rigid(x, args)).collect(),
+        ),
+        Ty::Tuple(es) => Ty::Tuple(es.iter().map(|x| subst_rigid(x, args)).collect()),
+        Ty::Fun(ps, r) => Ty::Fun(
+            ps.iter().map(|x| subst_rigid(x, args)).collect(),
+            Box::new(subst_rigid(r, args)),
+        ),
+        Ty::Ref(inner) => Ty::Ref(Box::new(subst_rigid(inner, args))),
+        Ty::Nullable(inner) => Ty::Nullable(Box::new(subst_rigid(inner, args))),
+        Ty::Constrained(inner, bounds) => {
+            Ty::Constrained(Box::new(subst_rigid(inner, args)), bounds.clone())
+        }
+    }
+}
+
+fn subst_opt(ty: &Ty, args: &Option<Vec<Ty>>) -> Ty {
+    match args {
+        Some(a) => subst_rigid(ty, a),
+        None => ty.clone(),
+    }
+}
+
+fn sanitize_symbol(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
+/// 类型实参 → 链接符号安全的唯一后缀。
+fn mangle_ty(ty: &Ty, span: Span) -> MResult<String> {
+    Ok(match ty {
+        Ty::Con(n) => sanitize_symbol(n),
+        Ty::App(n, args) => {
+            let mut out = sanitize_symbol(n);
+            for a in args {
+                out.push('_');
+                out.push_str(&mangle_ty(a, span)?);
+            }
+            out
+        }
+        Ty::Tuple(es) => {
+            if es.is_empty() {
+                "unit".to_string()
+            } else {
+                let mut out = "tuple".to_string();
+                for e in es {
+                    out.push('_');
+                    out.push_str(&mangle_ty(e, span)?);
+                }
+                out
+            }
+        }
+        Ty::Ref(inner) => format!("ref_{}", mangle_ty(inner, span)?),
+        Ty::Nullable(inner) => format!("opt_{}", mangle_ty(inner, span)?),
+        Ty::Constrained(inner, _) => mangle_ty(inner, span)?,
+        Ty::Never => "never".to_string(),
+        Ty::Rigid(_) | Ty::Var(_) => {
+            return Err(err("无法单态化：存在未具体化的类型变量或泛型参数", span))
+        }
+        Ty::Fun(..) => {
+            return Err(err("代码生成暂不支持以函数类型作为泛型实参", span))
+        }
+        Ty::Error => return Err(err("无法单态化：类型推导失败的类型", span)),
+    })
+}
+
+fn mangle_type_args(args: &[Ty], span: Span) -> MResult<String> {
+    let mut out = String::new();
+    for (i, a) in args.iter().enumerate() {
+        if i > 0 {
+            out.push_str("__");
+        }
+        out.push_str(&mangle_ty(a, span)?);
+    }
+    Ok(out)
+}
+
+/// 从调用点的实参/返回类型反推泛型函数的类型实参。
+fn infer_generic_call_args(
+    f: &HirFunction,
+    arg_types: &[Ty],
+    ret_ty: &Ty,
+    span: Span,
+) -> MResult<Vec<Ty>> {
+    if arg_types.len() != f.param_types.len() {
+        return Err(err(
+            format!(
+                "调用泛型函数 `{}` 参数个数不匹配：期待 {}，实际 {}",
+                f.name,
+                f.param_types.len(),
+                arg_types.len()
+            ),
+            span,
+        ));
+    }
+    let generics: HashSet<&str> = f.generics.iter().map(|s| s.as_str()).collect();
+    let mut bindings: HashMap<String, Ty> = HashMap::new();
+    for (ht, at) in f.param_types.iter().zip(arg_types.iter()) {
+        bind_htype(ht, at, &generics, &mut bindings);
+    }
+    if let Some(ht) = &f.ret {
+        bind_htype(ht, ret_ty, &generics, &mut bindings);
+    }
+    let mut out = Vec::with_capacity(f.generics.len());
+    for g in &f.generics {
+        let ty = bindings.get(g).cloned().ok_or_else(|| {
+            err(
+                format!(
+                    "无法从调用点推导泛型函数 `{}` 的类型参数 `{}`",
+                    f.name, g
+                ),
+                span,
+            )
+        })?;
+        if matches!(ty, Ty::Rigid(_) | Ty::Var(_)) {
+            return Err(err(
+                format!(
+                    "泛型函数 `{}` 的类型参数 `{}` 未被具体化",
+                    f.name, g
+                ),
+                span,
+            ));
+        }
+        out.push(ty);
+    }
+    Ok(out)
+}
+
+fn bind_htype(
+    h: &HType,
+    actual: &Ty,
+    generics: &HashSet<&str>,
+    out: &mut HashMap<String, Ty>,
+) {
+    match h {
+        HType::Infer | HType::Never => {}
+        HType::Var(name) => {
+            if generics.contains(name.as_str()) {
+                out.entry(name.clone()).or_insert_with(|| actual.clone());
+            }
+        }
+        HType::Named { path, args } => {
+            if args.is_empty() && path.len() == 1 && generics.contains(path[0].as_str()) {
+                out.entry(path[0].clone()).or_insert_with(|| actual.clone());
+                return;
+            }
+            if args.is_empty() {
+                return;
+            }
+            let name = path.join("::");
+            if let Ty::App(n, a) = actual {
+                if n == &name && a.len() == args.len() {
+                    for (ha, ta) in args.iter().zip(a.iter()) {
+                        bind_htype(ha, ta, generics, out);
+                    }
+                }
+            }
+        }
+        HType::Ref(inner) => match actual {
+            Ty::Ref(t) => bind_htype(inner, t, generics, out),
+            other => bind_htype(inner, other, generics, out),
+        },
+        HType::Nullable(inner) => match actual {
+            Ty::Nullable(t) => bind_htype(inner, t, generics, out),
+            other => bind_htype(inner, other, generics, out),
+        },
+        HType::Tuple(es) => {
+            if let Ty::Tuple(at) = actual {
+                for (he, te) in es.iter().zip(at.iter()) {
+                    bind_htype(he, te, generics, out);
+                }
+            }
+        }
+        HType::Slice(inner) | HType::Array(inner) => {
+            if let Ty::App(n, a) = actual {
+                if n == "List" {
+                    if let Some(elem) = a.first() {
+                        bind_htype(inner, elem, generics, out);
+                    }
+                }
+            }
+        }
+        HType::Fn { params, ret } => {
+            // 函数值/闭包暂不走代码生成；这里只做结构匹配为后续预留。
+            if let Ty::Fun(ap, ar) = actual {
+                for (hp, tp) in params.iter().zip(ap.iter()) {
+                    bind_htype(hp, tp, generics, out);
+                }
+                bind_htype(ret, ar, generics, out);
+            }
+        }
+    }
 }

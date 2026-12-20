@@ -1,26 +1,26 @@
 # Konlina 开发路线图
 
-> 语言：Konlina（`.kon`）　编译器：konlinac　包管理：kongo
-> 目标：语法现代（Rust 系）、轻 GC（Go 风格）、工具链精简、单文件自包含 exe（≤5MB）
+> 语言：Konlina（`.kon`）　编译器：konlinac　包管理：kongo  
+> 目标：语法现代（Rust 系）、轻 GC（Go 风格）、工具链精简、单文件自包含 exe（≤5MB）  
 > 更新：2026-12-20
 
 ## 当前状态
 
 Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文件」：
 
-| crate | 包 | 职责 |
-| --- | --- | --- |
-| `crates/syntax` | `konlina-syntax` | token / lexer / ast / parser（多错误恢复） / 模块系统（文件加载、可见性、use 解析） |
-| `crates/typeck` | `konlina-typeck` | HIR / 严格名字解析 / HM 推导（刚性泛型）/ trait/impl / 穷尽性 / 类型回填 |
-| `crates/mir` | `konlina-mir` | 显式控制流 MIR（基本块 + 局部变量 + 标量类型）与 HIR 降级 |
-| `crates/codegen` | `konlina-codegen` | Cranelift 0.110 后端：MIR → 目标文件（COFF/ELF） |
-| `crates/runtime` | `konlina-runtime` | 静态内嵌运行时（首版：标量打印、sqrt） |
-| `crates/konlinac` | `konlinac` | 编译器驱动 + 流水线库：默认编译链接为 exe |
+| crate             | 包                 | 职责                                                          |
+| ----------------- | ----------------- | ----------------------------------------------------------- |
+| `crates/syntax`   | `konlina-syntax`  | token / lexer / ast / parser（多错误恢复） / 模块系统（文件加载、可见性、use 解析） |
+| `crates/typeck`   | `konlina-typeck`  | HIR / 严格名字解析 / HM 推导（刚性泛型）/ trait/impl / 穷尽性 / 类型回填         |
+| `crates/mir`      | `konlina-mir`     | 显式控制流 MIR（基本块 + 局部变量 + 标量类型）与 HIR 降级                        |
+| `crates/codegen`  | `konlina-codegen` | Cranelift 0.110 后端：MIR → 目标文件（COFF/ELF）                     |
+| `crates/runtime`  | `konlina-runtime` | 静态内嵌运行时（首版：标量打印、sqrt）                                       |
+| `crates/konlinac` | `konlinac`        | 编译器驱动 + 流水线库：默认编译链接为 exe                                    |
 
-当前可编译的语言子集：`i32/i64/f64/bool/char/Unit`、String、struct、enum（含 Option/Result）、List、元组、`&T`（堆对象引用）；函数/方法（含递归）、`let`/赋值、算术/比较/逻辑（含短路）、`if/else`、`while`/`loop`/`break`/`continue`、结构体/枚举/元组/List/字符串字面量模式 `match`（含嵌套模式、守卫、or-pattern）、`print(...)`（标量与 String）、`sqrt`、`len(List/String)`、`gc_collect`/`gc_live`、`return`。
+当前可编译的语言子集：`i32/i64/f64/bool/char/Unit`、String、struct、enum（含 Option/Result）、List、元组、`&T`（堆对象引用）；函数/方法（含递归、泛型函数按调用点单态化）、`let`/赋值、算术/比较/逻辑（含短路）、`if/else`、`while`/`loop`/`break`/`continue`、结构体/枚举/元组/List/字符串字面量模式 `match`（含嵌套模式、守卫、or-pattern）、`print(...)`（标量与 String）、`sqrt`、`len(List/String)`、`gc_collect`/`gc_live`、`return`。  
 `konlinac examples/demo.kon -o demo.exe` 产出可运行原生 exe（约 170KB，链接 Rust 运行时后单文件）。
 
-测试基线：`cargo test --workspace` 97 项全过（9 lexer + 13 parser + 7 module + 19 infer + 19 semantic + 14 mir + 12 e2e + 3 runtime GC + 1 doc），`cargo check --workspace --all-targets` 无警告。
+测试基线：`cargo test --workspace` 98 项全过（9 lexer + 14 parser + 7 module + 19 infer + 19 semantic + 13 mir + 13 e2e + 3 runtime GC + 1 doc），`cargo check --workspace --all-targets` 无警告。
 
 ---
 
@@ -30,7 +30,9 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - [x] 词法：关键字、多进制数字、字符串/字符转义、可嵌套块注释、最长匹配运算符
 - [x] 递归下降 + Pratt 表达式；HashMap 分派表、独立小解析函数；优先级表独立成 `precedence.rs`
 - [x] 类型语法：`&T`、`T?`、`Result<T,E>`、`[T;N]`、函数类型、泛型约束
-- [x] 表达式：`match` + 守卫 + or-pattern、`if let`/`while let`、`?`/`??`/`?.`、闭包、结构体字面量
+- [x] 表达式：`match` + 守卫 + or-pattern、`if let`/`while let`、`?`/`??`/`?.`、闭包、结构体字面量  
+  |  |  |  
+  | --- | --- |
 - [x] 砍掉 `|>`（已定案，不再加回）
 - [x] `mod` 从占位升级为真正的模块解析（文件定位 `name.kon`/`name/mod.kon`、`pub` 可见性、`use` 别名/分组/通配/`pub use` 重导出）
 - [x] 错误恢复：顶层项 / 语句块 / 内联模块内同步恢复，单文件收集多个语法错误；驱动一次性输出全部错误
@@ -61,7 +63,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - [x] String 堆对象代码生成：字面量经运行时分配、`+` 拼接、`==`/`!=` 内容比较、打印（对象由 GC 托管）
 - [x] 复合类型后端布局与指令：`MirTy::{Str,List,Struct,Enum}` 统一指针；Alloc（16 字节头 + 8 字节槽）/ FieldGet / ListGet / EnumTag / CowFieldSet 的 Cranelift 代码生成
 - [x] struct/enum/List/元组与 `&T` 引用语义的 MIR 降级：结构体/具名变体/元组/List 字面量构造、字段读、字段写（值语义 CoW / 引用直写、含嵌套字段逐级 CoW）、List 下标读写、枚举 tag 与嵌套模式解构、泛型结构体/枚举字段按表达式具体类型解析、元组模式解析
-- [ ] 泛型函数单态化（当前泛型函数跳过生成，调用处给诊断）
+- [x] 泛型函数单态化：调用点按实参/返回类型反推类型实参，按需生成 `name__mono__<类型>` 实例（签名 + 体递归降级，缓存签名防递归/互递归死循环）；泛型体类型标注按 `Rigid(i)` 替换具体类型；支持泛型结构体字段、泛型方法、跨实例调用（`twice<T>` 内部 `id(id(x))`）
 - [ ] 闭包与函数值（当前不支持）
 - [ ] `?` / `??` / `?.` 与 `Result`/`Option` 的代码生成
 - [ ] 调用约定与 GC 根报告：栈映射（stack map）让 GC 能找到活跃指针
@@ -72,7 +74,6 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - [x] 运行时骨架：`konlina-runtime` 静态链接进 exe，无独立 DLL（首版：标量打印、sqrt）
 - [x] 非移动标记-清除 GC 首版：16 字节对象头 + 8 字节槽；阈值触发 + 显式 `gc_collect`；根扫描为保守式（线程栈 `[rsp, StackBase)`、callee-saved 寄存器快照、运行时根栈），堆内槽位保守追踪，对象地址终生不变（满足 FFI 前提）
 - [ ] 分代策略与精确栈映射安全点（当前单代 + 保守扫描）
-- [ ] GC 触发钩子：消息循环/空闲时触发，停顿目标 <1ms
 - [x] 写时复制运行时与指令原语：`konlina_rt_cow_clone`（对象字节克隆）、MIR `CowFieldSet`、codegen 写前克隆并写回变量槽
 - [ ] 引用计数 + 共享判定：当前写点保守地一律克隆（语义正确，未省拷贝）；需精确引用计数/栈映射后只对共享对象复制，并在 MIR 暴露字段/集合写点
 - [x] 堆对象运行时（首版）：`konlina_rt_alloc`、String（字面量/拼接/相等/长度/打印）、`gc_collect` / `gc_live` 内建
@@ -100,18 +101,20 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 
 ## 近期优先级建议
 
-1. **泛型单态化**：按调用点具体类型生成 `fn name$T` 实例，打通 `max/identity` 等（复合类型 MIR 已打通）
-2. **错误处理糖**：`?` / `??` / `?.` 在 MIR 层展开为分支与提前返回（Option/Result 布局已就绪）
-3. **闭包与函数值**：闭包转换 + 统一调用约定（与 GC 根报告一起设计）
-4. **精确 GC**：把保守栈扫描换成精确栈映射 + 分代 + 引用计数型 CoW（当前写点一律克隆）
-5. **独立链接**：`konlinac` 直接调用平台链接器（`rust-lld` / `link.exe`），不依赖宿主 rustc
+1. **错误处理糖**：`?` / `??` / `?.` 在 MIR 层展开为分支与提前返回（Option/Result 布局已就绪）
+2. **闭包与函数值**：闭包转换 + 统一调用约定（与 GC 根报告一起设计）
+3. **精确 GC**：把保守栈扫描换成精确栈映射 + 分代 + 引用计数型 CoW（当前写点一律克隆）
+4. **独立链接**：`konlinac` 直接调用平台链接器（`rust-lld` / `link.exe`），不依赖宿主 rustc
+5. **运行时补全**：复合类型打印、`List.map/sum`、边界检查、格式化输出
 6. 工具链：`konfmt`、LSP、CI
 
 ## 实现要点（已落地，避免返工）
 
 - **编译工作线程**：嵌套 `let` 链使类型推导/降级递归深度随语句数增长，调试构建默认栈会溢出；`konlinac::compile_object` 在 64MB 栈线程中执行编译（与 rustc 做法一致）。
 - **链接方式**：生成 `konlina_main` 导出符号 + 只读字符串数据段；链接阶段由 rustc 编译一个极小 shim（调用 `konlina_runtime::force_link()` 与 `konlina_main`），通过 `--extern konlina_runtime=<rlib>` 与 `-C link-arg=<obj>` 生成单文件 exe。链接临时目录需按进程 + 时间 + 序号唯一（并发测试会同时链接）。
-- **类型标注**：`check_detailed` 返回 `CheckedProgram`（函数签名具体化后的 `params`/`ret` + `expr_types`/`bind_types`），最终类型用 `apply_deep` 深度展开替换链；`check()` 保持原接口。
+- **类型标注**：`check_detailed` 返回 `CheckedProgram`（函数签名具体化后的 `params`/`ret` + `expr_types`/`bind_types`），最终类型用 `apply_deep` 深度展开替换链；`check()` 保持原接口。  
+  |  |  |  |  
+  | --- | --- | --- |
 - **短路逻辑**：`&&`/`||` 在 MIR 中展开为分支（右侧按需求值），不能降成单条指令。
 - **块尾语句**：未加分号的块状表达式（`if ... { }` 等）若后面还有语句，`lower_block` 会把它降级为丢弃语句，而不是覆盖块尾。
 
@@ -120,24 +123,26 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - 不做 class：统一 struct + `&T` 表达引用语义
 - 不做 `&mut T`：`&T` 默认可变
 - 无生命周期标注：GC 保活，`&T` 可自由返回
-- 不做逃逸分析：复合类型一律 GC 堆，基本类型留栈
+- 不做逃逸分析：复合类型一律 GC 堆，基本类型留栈  
+  |  |  |  
+  | --- | --- |
 - 不做 `|>`：管道已删，用方法链
 - 首版不做并发：`async/await`/Thread 留后续版本
 - 维护优先于微观性能：parser 分派表用 HashMap，不为查表开销上数组索引
-
 
 ---
 
 ## 语义层这批改动的实现要点（2026-12-20）
 
 - **模块**：`Item::Mod(ModDecl)` 同时承载内联与外部模块；`syntax::load_program(path)` 按 `name.kon` → `name/mod.kon` 定位并递归展开（含循环引用检测）。`ModuleTable::build` 收集项/模块、解析 `use`（按模块深度+字典序，先声明别名可供后续使用）；可见性规则：`pub` 全局可见，私有项仅在声明模块及其后代模块内可见；未知根段的多段路径归为外部库路径。
-- **规范名**：降级后项名统一为 `mod::...::name`，方法为 `<Target>::<method>`，类型名带模块前缀；MIR/代码生成沿用规范名，链接符号把 `::` 转为 `__`（`main` 仍导出 `konlina_main`）。
+- **规范名**：降级后项名统一为 `mod::...::name`，方法为 `<Target>::<method>`，类型名带模块前缀；MIR/代码生成沿用规范名，链接符号把 `::` 转为 `__`（`main` 仍导出 `konlina_main`）。  
+  |  |  |  
+  | --- | --- |
 - **穷尽性**：`exhaust.rs` 将模式转为矩阵，支持枚举/内建 Option/Result/bool/元组/结构体/字面量/`|` 展开；守卫臂不参与覆盖，但参与可达性判断；缺失模式作为 `InferError::NonExhaustive` 错误，不可达臂写入 `CheckedProgram.warnings`（`--check` 在 stderr 输出）。
 - **trait**：`HirTrait`/`HirImpl` 保留声明信息；`validate_declarations` 校验未知 trait、supertrait 显式实现、方法集合/签名（关联类型投影 `Self::Item` 参与签名替换）、关联类型绑定；内建 trait 蕴含（`Ord: PartialOrd + Eq`、`Num: Ord + Copy` 等）；`where` 并入泛型 `bounds`。
 - **运算符**：算术 `Num`、排序比较专用 `Cmp`（具体类型仅数值/char 或用户 `Ord`/`Num` impl；泛型要求 `Ord`/`Num` 边界）、相等 `Eq`，在函数末尾按最终替换求解。
 - **刚性泛型**：泛型参数在函数体内实例化为 `Ty::Rigid(i)`，只与自身合一；`_`/缺省推断仍用 fresh 推导变量；`current_generics` 保存各泛型边界闭包用于约束判定。
 - **测试入口**：单段未绑定/私有/成员缺失在 typeck 降级测试；穷尽性/警告/约束/trait/回填在 `semantic_tests.rs`；多文件模块与多语法错误、CLI 警告输出在 `konlinac/tests/e2e_tests.rs`。
-
 
 ---
 
@@ -149,7 +154,6 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - 语言/后端：`String + String` 拼接、`==`/`!=` 内容比较（类型层放宽 `Num` 约束仅对 String）、字符串字面量走 `MirRvalue::StrLit` → 运行时分配；`gc_collect()` / `gc_live()` 内建；`MirTy::{Str,List,Struct,Enum}` 均为 I64 指针；codegen 已实现 Alloc/FieldGet/ListGet/EnumTag/CowFieldSet/StrLit 及新运行时调用表。
 - 验证：runtime 3 项 GC/字符串/CoW 单测（不可达回收、栈引用保活、concat/eq/clone）；mir 11 项（新增 String/GC 降级测试）；e2e 新增原生 exe 测试：`hello world` 拼接、内容比较、循环分配 300 次后 `gc_collect` 对象存活完好、输出 `live<1000=true`。
 - 尚未接线（首轮时）：struct/enum/List 的 MIR 降级与字段赋值 CoW 写点——已由下方「复合类型 MIR / 值语义」补齐；精确栈映射/分代/引用计数优化仍留待后续。
-
 
 ---
 
@@ -163,3 +167,16 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - **方法**：`p.method(args)` 解析为 `Target::method` 函数调用（接收者作为首参）；内建 `String.len()`、`List.len()`、`f64.sqrt()` 与自由函数 `len(List/String)` 已接线（List.len 读头 aux 偏移 8）。
 - **边界**：泛型函数仍跳过生成；闭包/`?`/`??`/`?.`/cast/await 仍给带 span 诊断；复合值 `print` 暂报不支持；含绑定的 or-pattern 暂不支持；标量引用 `&i32` 不支持（仅堆对象引用）。
 - **验证**：全 workspace 97 项测试通过、无警告；e2e 原生 exe 综合测试覆盖 struct CoW 隔离、嵌套字段写、`&Point` 原地修改、enum 匹配/嵌套模式、Option、List 读写与 CoW、元组匹配、String 字段、200 次循环分配后 GC 存活正常。
+
+
+---
+
+## 泛型单态化（2026-12-20 晚续 2）
+
+- **调用点类型实参推导**：从 `HirFunction.param_types` / `ret` 的 HType 与实参 `Ty`、调用表达式返回 `Ty` 结构匹配，绑定泛型参数（支持 `T`、`&T`、`Option<T>`、`List<T>`、元组等；接收者参数 `&Self` 对 `Self` 值也兼容匹配）。
+- **实例生成**：`ModuleCtx` 增加 `RefCell` 缓存 `sigs` 与 `bodies`；`ensure_instance` 先登记实例签名（`原规范名__mono__<类型mangle>`，只含字母数字下划线）再递归降级函数体，因此自递归/互递归调用同一实例直接命中缓存不会死循环；实例体在 non-generic 函数降级期间按需追加到模块。
+- **泛型体类型替换**：`FnLower.generic_args` 保存当前实例的 `Vec<Ty>`；`expr_ty` / `bind_ty` 对 typeck 产物里的 `Ty::Rigid(i)` 做替换，因此字段访问、模式绑定、结构体/枚举构造、内建方法都自动拿到具体类型；泛型结构体 `Wrap<T>` 字段类型由既有表达式具体类型机制解析。
+- **方法**：`p.method(args)` 同样可触发泛型方法实例化（接收者作为实参 0 参与推导）；关联函数 `Type::func(args)` 走普通泛型调用路径。
+- **Mangle 限制**：类型实参 → 安全符号后缀（`i32`、`String`、`List_i32`、`ref_Point` 等，非字母数字替换 `_`）；函数类型/未具体化类型变量作为实参会报诊断。
+- **验证**：全 workspace 98 项测试通过、无警告；新增 MIR 测试检查实例名/签名/内部调用指向，e2e 原生 exe 测试覆盖 `id`（i32/String）、`max`（i32/f64）、`pick`、`twice` 嵌套泛型、`Wrap<T>` + `unwrap_id`、泛型递归 `count_down<T:Num>`、泛型方法 `Box2::same<T>`。
+- **剩余边界**：泛型函数/方法模板不直接生成代码；`impl<T>` 级泛型方法、泛型约束运行期检查（已在 typeck）不影响单态化；函数值/闭包仍不支持。

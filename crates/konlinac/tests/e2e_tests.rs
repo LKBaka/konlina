@@ -393,3 +393,46 @@ fn main() -> i32 {
     assert_eq!(out, "str-hit\n10 7 34 -1\n");
     assert_eq!(code, 0);
 }
+
+#[test]
+fn monomorphizes_generic_functions_structs_and_methods() {
+    let src = r#"
+struct Wrap<T> { value: T }
+struct Box2 { v: i32 }
+
+impl Box2 {
+    fn same<T>(self: &Box2, x: T) -> T { x }
+}
+
+fn id<T>(x: T) -> T { x }
+fn max<T: Ord>(a: T, b: T) -> T { if a > b { a } else { b } }
+fn pick<T>(a: T, b: T, first: bool) -> T { if first { a } else { b } }
+fn twice<T>(x: T) -> T { id(id(x)) }
+fn unwrap_id<T>(w: Wrap<T>) -> T { w.value }
+fn count_down<T: Num>(x: T, n: i32) -> T {
+    if n <= 0 { x } else { count_down(x + x, n - 1) }
+}
+
+fn main() -> i32 {
+    print(id(41)); print("\n");
+    print(id("ok")); print("\n");
+    print(max(3, 9)); print(" "); print(max(2.5, 1.5)); print("\n");
+    print(pick("left", "right", false)); print(" ");
+    print(pick(7, 8, true)); print("\n");
+    print(twice(21)); print(" ");
+    print(twice("ha")); print("\n");
+    let w = Wrap { value: 55 };
+    print(unwrap_id(w)); print("\n");
+    let ws = Wrap { value: "str" };
+    print(unwrap_id(ws)); print("\n");
+    print(count_down(1, 4)); print("\n");
+    let b = Box2 { v: 0 };
+    print(b.same(99)); print(" "); print(b.same("method")); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run("generic", src);
+    let expected = "41\nok\n9 2.5\nright 7\n21 ha\n55\nstr\n16\n99 method\n";
+    assert_eq!(out, expected, "泛型单态化输出不符");
+    assert_eq!(code, 0);
+}
