@@ -1652,18 +1652,6 @@ impl<'a> FnLower<'a> {
             let d = self.emit_alloc(2, 0, vec![(MirTy::Str, msg)], MirTy::Struct);
             return Ok(MirOperand::Copy(d));
         }
-        if path.len() == 1 && name == "input" {
-            if !args.is_empty() {
-                return Err(err("`input` 不接受参数", span));
-            }
-            return Ok(self.raw_call("konlina_rt_input_line", Vec::new(), Some(MirTy::Str)));
-        }
-        if path.len() == 1 && name == "read_all" {
-            if !args.is_empty() {
-                return Err(err("`read_all` 不接受参数", span));
-            }
-            return Ok(self.raw_call("konlina_rt_read_all", Vec::new(), Some(MirTy::Str)));
-        }
         if path.len() == 1 && name == "print" {
             if args.len() != 1 {
                 return Err(err("`print` 期待 1 个参数", span));

@@ -681,21 +681,29 @@ fn run_exe_with_stdin(exe: &std::path::Path, input: &str) -> std::process::Outpu
 #[test]
 fn reads_console_input_lines_and_rest() {
     let dir = unique_dir("input");
+    let main_path = dir.join("main.kon");
     let exe = dir.join("prog.exe");
-    let src = r#"
+    fs::write(
+        &main_path,
+        r#"
+use std::io::{read_line, read_rest};
 fn main() -> i32 {
-    let name = input();
-    let age = input();
+    let name = read_line();
+    let age = read_line();
     print("hello "); print(name); print("\n");
     print("age="); print(age); print("\n");
-    let rest = read_all();
+    let rest = read_rest();
     print("rest="); print(rest); print("\n");
-    let eof = input();
+    let eof = read_line();
     print("eof_len="); print(eof.len()); print("\n");
     0
 }
-"#;
-    konlinac::build_executable(src, &exe).unwrap_or_else(|e| panic!("构建失败:\n{}", e));
+"#,
+    )
+    .unwrap();
+    let cfg = konlina_syntax::LoaderConfig { std_dir: Some(workspace_std_dir()) };
+    konlinac::build_executable_file_with_config(&main_path, &exe, &cfg)
+        .unwrap_or_else(|e| panic!("构建失败:\n{}", e));
     let out = run_exe_with_stdin(&exe, "Konlina\n42\nlineA\nlineB\n");
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     assert_eq!(
@@ -705,6 +713,15 @@ fn main() -> i32 {
     );
     assert_eq!(out.status.code(), Some(0));
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn console_input_is_std_not_builtin() {
+    // 不引入 std 时 `input` 不应作为内建全局存在
+    let err = konlinac::check_source("fn main() -> i32 { input(); 0 }").unwrap_err();
+    assert!(err.contains("未绑定"), "{}", err);
+    let err = konlinac::check_source("fn main() -> i32 { read_all(); 0 }").unwrap_err();
+    assert!(err.contains("未绑定"), "{}", err);
 }
 
 #[test]

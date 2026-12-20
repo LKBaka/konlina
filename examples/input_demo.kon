@@ -1,4 +1,4 @@
-// 控制台输入示例：input() 读一行（去掉行尾换行），read_all() 读到 EOF。
+// 控制台输入示例：std::io::read_line() 读一行（去掉行尾换行），read_rest() 读到 EOF。
 //
 // 编译（项目根目录）：
 //   target\release\konlinac.exe examples\input_demo.kon -o input_demo.exe
@@ -13,14 +13,14 @@
 //   line2: Grace
 //   rest: rest line
 
-use std::io::{read_line, prompt};
+use std::io::{read_line, read_rest, prompt};
 
 fn main() -> i32 {
     let name = prompt("name? ");
     print("hello, "); print(name); print("\n");
     let second = read_line();
     print("line2: "); print(second); print("\n");
-    let rest = read_all();
+    let rest = read_rest();
     print("rest: "); print(rest); print("\n");
     0
 }

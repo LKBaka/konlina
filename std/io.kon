@@ -1,13 +1,22 @@
-// 标准库：控制台输入辅助（底层由运行时内建 `input()` / `read_all()` 提供）。
+// 标准库：控制台输入。
+// 直接绑定运行时导出的 C 符号，而不是编译器 builtin；只有引入 std::io 才能使用。
+extern "C" {
+    fn konlina_rt_input_line() -> String;
+    fn konlina_rt_read_all() -> String;
+}
+
+/// 读取标准输入一行（去掉行尾 `\n` / `\r\n`）；EOF 返回空 String。
 pub fn read_line() -> String {
-    input()
+    konlina_rt_input_line()
 }
 
+/// 读取标准输入剩余的全部内容到 EOF（保留原始换行）。
 pub fn read_rest() -> String {
-    read_all()
+    konlina_rt_read_all()
 }
 
+/// 先打印提示语（不自动换行）再读取一行。
 pub fn prompt(question: String) -> String {
     print(question);
-    input()
+    konlina_rt_input_line()
 }

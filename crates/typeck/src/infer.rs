@@ -290,15 +290,6 @@ impl Inferencer {
                 Box::new(Ty::Con("Error".into())),
             )),
         );
-        // 控制台输入：input() 读一行（去掉行尾换行），read_all() 读到 EOF
-        self.globals.insert(
-            "input".into(),
-            Scheme::mono(Ty::Fun(Vec::new(), Box::new(Ty::string()))),
-        );
-        self.globals.insert(
-            "read_all".into(),
-            Scheme::mono(Ty::Fun(Vec::new(), Box::new(Ty::string()))),
-        );
         // 较少直接使用的自由函数名：宽松多态占位
         for name in ["map", "sum"] {
             self.globals

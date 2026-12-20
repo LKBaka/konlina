@@ -238,10 +238,10 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - **注意**：`std/fs` 的 `fseek(offset)` / `ftell` 按 64 位 long/size_t 假设（Windows long 为 32 位但成功路径小文件可用；错误路径值可能不准确，待平台抽象）；`std::json`/`config` 仍占位。
 
 
-### 控制台输入 `input()` / `read_all()`（2026-12-20 晚续 8）
+### 控制台输入 `std::io`（2026-12-20 晚续 8）
 
-- **内建**：`input() -> String` 读取标准输入一行并去掉行尾 `\n` / `\r\n`（EOF 或读取失败返回空 String）；`read_all() -> String` 读取 stdin 剩余内容到 EOF（保留原始换行）。均无参数；传参会在 MIR 报错。
-- **运行时**：`crates/runtime/src/lib.rs` 新增 `konlina_rt_input_line()` / `konlina_rt_read_all()`（`std::io::stdin().read_line/read_to_string` + `konlina_rt_str_from_buf` 构造 GC String），纳入 `force_link`（22 项）。
-- **typeck/MIR/codegen**：`register_builtins` 注册两个无参 `() -> String` 全局；`BUILTIN_FNS` 白名单加入 `input`/`read_all`；MIR `lower_call` 直接降级为运行时调用；codegen `RUNTIME_FNS` 增加两项返回 `I64` 指针。
-- **std**：新增 `std/io.kon`（`read_line`、`read_rest`、`prompt(question)` 先打印再读行），`std/mod.kon` 导出 `io`。
-- **验证**：全 workspace 112 项测试通过、无警告。新增 e2e `reads_console_input_lines_and_rest`（管道喂入多行，校验 `input` 去换行、`read_all` 保留原始内容、EOF 返回空串）与 `std_io_read_line_and_prompt`（`use std::io::{read_line, prompt}`）；`examples/input_demo.kon` 用重定向 stdin 实测输出正确。注意：当前按 UTF-8 文本读取（`read_line`），非 UTF-8 字节会读取失败返回空串；Windows/POSIX 换行均已通过 `trim_end_matches(['\r','\n'])` 处理。
+- **分层更正**：控制台输入不属于语言内建，已从 typeck globals / `BUILTIN_FNS` / MIR 特殊分支 / codegen `RUNTIME_FNS` 中全部撤出；现在只有 `use std::io::...` 才可用，单独写 `input()` / `read_all()` 会报“未绑定标识符”。
+- **std/io.kon**：模块内 `extern "C" { fn konlina_rt_input_line() -> String; fn konlina_rt_read_all() -> String; }` 绑定运行时符号，导出 `read_line()`、`read_rest()`、`prompt(question)`；`std/mod.kon` 导出 `io`。调用走已有的 extern 声明/导入链路，无需任何编译器特判。
+- **运行时**：`crates/runtime/src/lib.rs` 新增 `konlina_rt_input_line()` / `konlina_rt_read_all()`（`stdin().read_line/read_to_string` + `konlina_rt_str_from_buf` 构造 GC String），纳入 `force_link`（22 项）。`read_line` 去掉行尾 `\n` / `\r\n`，EOF 或读取失败返回空串；`read_rest` 保留原始换行读到 EOF。
+- **验证**：全 workspace 113 项测试通过、无警告。e2e `reads_console_input_lines_and_rest` 改用 `use std::io::{read_line, read_rest}`；新增 `console_input_is_std_not_builtin` 断言未引入 std 时 `input`/`read_all` 报未绑定；`std_io_read_line_and_prompt` 与 `examples/input_demo.kon` 实测输出正确。
+- **遗留分层债（待迁移出 builtins）**：`len`/`sqrt`/`gc_collect`/`gc_live`/`error` 仍硬编码在 typeck/MIR；`read`/`map`/`sum` 是废弃占位；`print` 因需按实参类型分派，暂留语言内建。
