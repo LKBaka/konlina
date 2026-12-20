@@ -20,7 +20,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 当前可编译的语言子集：`i32/i64/f64/bool/char/Unit`、String、struct、enum（含 Option/Result）、List、元组、`&T`（堆对象引用）；函数/方法（含递归、泛型函数按调用点单态化）、`let`/赋值、算术/比较/逻辑（含短路）、`if/else`、`while`/`loop`/`break`/`continue`、结构体/枚举/元组/List/字符串字面量模式 `match`（含嵌套模式、守卫、or-pattern）、`print(...)`（标量与 String）、`sqrt`、`len(List/String)`、`gc_collect`/`gc_live`、`extern "C"` 外部函数声明与调用、`return`。  
 `konlinac examples/demo.kon -o demo.exe` 产出可运行原生 exe（约 170KB，链接 Rust 运行时后单文件）。
 
-测试基线：`cargo test --workspace` 106 项全过（9 lexer + 15 parser + 8 module + 19 infer + 19 semantic + 14 mir + 18 e2e + 3 runtime GC + 1 doc），`cargo check --workspace --all-targets` 无警告。
+测试基线：`cargo test --workspace` 108 项全过（9 lexer + 15 parser + 8 module + 19 infer + 19 semantic + 14 mir + 19 e2e + 4 runtime GC + 1 doc），`cargo check --workspace --all-targets` 无警告。
 
 标准库目录 `std/` 已建立骨架（`std/mod.kon` + math/string/fs/json/config），通过 `use std::...` 自动加载；`--std <dir>` 或 `KONLINA_STD` 可显式指定标准库根。
 
@@ -82,7 +82,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - [x] struct/enum/List 语言层构造/字段/索引/模式解构（复用通用堆分配；String 拼接/相等/长度/打印已有）
 - [ ] 复合类型运行时增强：复合值打印、`List.map/sum`、列表边界检查与更多运行时辅助
 - [ ] 体积目标：总 exe ≤5MB，核心运行时 1–3MB（当前 demo exe ≈170KB，Release 构建可进一步压缩）
-- [x] `extern "C"` 外部函数声明与调用首版：块声明/单项声明、模块内 `pub extern` 与 `use` 别名、C ABI 签名（标量/堆对象指针映射）、MIR `MirExtern`（只导入实际调用到的符号）、Cranelift 原始符号 Import 与运行时导出符号去重复用；默认链接系统 C 运行时（Linux GNU 显式追加 `-lm -lc -lpthread -ldl -lrt` 走 glibc/libm，Windows 走 rustc 默认 UCRT）；非移动 GC 保证跨 FFI 指针稳定
+- [x] `extern "C"` 外部函数声明与调用首版：块声明/单项声明、模块内 `pub extern` 与 `use` 别名、C ABI 签名（标量/堆对象指针映射）、MIR `MirExtern`（只导入实际调用到的符号）、Cranelift 原始符号 Import 与运行时导出符号去重复用；默认链接系统 C 运行时（Linux GNU 显式追加 `-lm -lc -lpthread -ldl -lrt` 走 glibc/libm，Windows 走 rustc 默认 UCRT）；`String.as_str_ptr()` 返回 NUL 结尾 C 字节指针（String 载荷尾部保留 `\0`，供 `extern "C"` 的 i64 指针形参直接使用）；非移动 GC 保证跨 FFI 指针稳定
 - [ ] FFI 进阶：`#[link]`/系统库链接、C 字符串与裸指针类型、结构体按 C 布局传参、回调函数指针
 - [ ] 独立分发：`konlinac` 不再依赖宿主 `rustc` 做最终链接（直接调 `rust-lld`/`link.exe` + 系统 CRT）
 
@@ -215,3 +215,12 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - **MIR 模式修复**：`lower_pattern_test` 遇到通配子模式 `_` 直接跳过字段加载/类型检查，这样 `match result { Err(_) => ... }` 中 `Error` 类型（无机器布局）不再触发 `mir_ty` 报错。
 - **验证**：全 workspace 106 项全过、无警告；新增 `module_tests::std_tree_loads_from_search_root_and_only_when_referenced`、e2e `stdlib_modules_compile_and_run`（输出 42/10/konlina/|/raw）、`cli_std_flag_checks_program_using_stdlib`；`examples/std_demo.kon` 实测可编译运行并输出预期（含 `std::fs::read` 占位 Ok("")、`Json::parse`、`config::load`）；`--check examples/tour.kon` 仍通过且现在解析到真实 `std` 模块。
 - **边界**：`std::fs/json/config` 仅占位；std 所有模块会在引用 std 时一并编译进模块树（后续可做按需子模块加载）；std 函数目前全部进入 exe（未做 dead code 裁剪）。
+
+
+### String.as_str_ptr 与 C 字符串互操作（2026-12-20 晚续 6）
+
+- String 对象布局调整：`str_from_lit` 与 `str_concat` 分配载荷为 `len + 1` 字节并在末尾写 `\0`（头部 aux 仍记录真实字节长度，`len`/`print`/`eq` 语义不变；GC 槽位扫描与 `cow_clone` 复制整个载荷自然包含尾部 NUL）。
+- 运行时新增导出 `konlina_rt_str_cstr(ptr) -> ptr + 16`（空指针返回 null）；codegen 运行时表新增 `konlina_rt_str_cstr`，`force_link` 数组 19 项。
+- typeck 内建方法 `String.as_str_ptr() -> i64`；MIR 方法调用分派走 `konlina_rt_str_cstr`。目前没有裸指针类型，所以返回 `i64` 原始地址，extern 侧用 `fn strlen(p: i64) -> i64;` 这类声明接收。
+- 验证：runtime 新增 `string_cstr_is_nul_terminated_for_literal_and_concat`（字面量/拼接/空串尾部 NUL）；e2e 新增 `string_as_str_ptr_passes_c_strings_to_extern_c`（`strlen` 实测 3/11/0/12）；全 workspace 108 项过、无警告；新增 `examples/ffi.kon` 实测输出 3/7/0/hello from ffi/3.25。
+- 边界：`as_str_ptr` 返回的指针指向 String 载荷，生命周期依赖该 String 对象仍存活（不要保存裸地址跨 GC/超出变量作用域）；外部分配的 C 字符串导入、`*const u8` 具名指针类型后续再加。

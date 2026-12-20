@@ -1730,6 +1730,10 @@ impl<'a> FnLower<'a> {
                 let b = self.lower_expr(base)?;
                 return Ok(self.raw_call("konlina_rt_str_len", vec![b], Some(MirTy::I32)));
             }
+            Ty::Con(s) if s == "String" && name == "as_str_ptr" && args.is_empty() => {
+                let b = self.lower_expr(base)?;
+                return Ok(self.raw_call("konlina_rt_str_cstr", vec![b], Some(MirTy::I64)));
+            }
             Ty::Con(s) if (s == "f64" || s == "f32") && name == "sqrt" && args.is_empty() => {
                 let b = self.lower_expr(base)?;
                 return Ok(self.raw_call("konlina_rt_sqrt", vec![b], Some(MirTy::F64)));

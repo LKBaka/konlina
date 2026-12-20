@@ -94,16 +94,28 @@ pub extern "C" fn konlina_rt_gc_live() -> i32 {
 // String 对象
 // ----------------------------------------------------------------------
 
-/// 从只读字面量数据创建 String 堆对象。
+/// 从只读字面量数据创建 String 堆对象（载荷多留 1 字节并写入 `\0`，方便 `as_str_ptr`）。
 #[no_mangle]
 pub extern "C" fn konlina_rt_str_from_lit(ptr: *const u8, len: usize) -> *mut u8 {
-    let obj = gc::alloc_object(gc::KIND_STRING, len as u64, len);
+    let obj = gc::alloc_object(gc::KIND_STRING, len as u64, len + 1);
     if len > 0 && !ptr.is_null() {
         unsafe {
             std::ptr::copy_nonoverlapping(ptr, obj.add(gc::HEADER_SIZE), len);
         }
     }
+    unsafe {
+        *obj.add(gc::HEADER_SIZE + len) = 0;
+    }
     obj
+}
+
+/// 返回 String 的 NUL 结尾字节指针（指向对象头之后的载荷起始地址）。
+#[no_mangle]
+pub extern "C" fn konlina_rt_str_cstr(ptr: *const u8) -> *const u8 {
+    if ptr.is_null() {
+        return std::ptr::null();
+    }
+    unsafe { ptr.add(gc::HEADER_SIZE) }
 }
 
 /// 打印 String 对象。
@@ -125,7 +137,7 @@ pub extern "C" fn konlina_rt_str_concat(a: *const u8, b: *const u8) -> *mut u8 {
     gc::push_root(b);
     let la = gc::object_len(a);
     let lb = gc::object_len(b);
-    let out = gc::alloc_object(gc::KIND_STRING, (la + lb) as u64, la + lb);
+    let out = gc::alloc_object(gc::KIND_STRING, (la + lb) as u64, la + lb + 1);
     unsafe {
         if la > 0 && !a.is_null() {
             std::ptr::copy_nonoverlapping(a.add(gc::HEADER_SIZE), out.add(gc::HEADER_SIZE), la);
@@ -137,6 +149,7 @@ pub extern "C" fn konlina_rt_str_concat(a: *const u8, b: *const u8) -> *mut u8 {
                 lb,
             );
         }
+        *out.add(gc::HEADER_SIZE + la + lb) = 0;
     }
     gc::pop_roots(2);
     out
@@ -169,7 +182,7 @@ pub extern "C" fn konlina_rt_str_len(ptr: *const u8) -> i32 {
 /// 强制链接器把全部运行时导出符号拉入最终可执行文件（供入口 shim 调用）。
 #[allow(function_casts_as_integer)]
 pub fn force_link() {
-    let refs: [usize; 18] = [
+    let refs: [usize; 19] = [
         konlina_rt_print_i32 as usize,
         konlina_rt_print_i64 as usize,
         konlina_rt_print_f64 as usize,
@@ -188,6 +201,7 @@ pub fn force_link() {
         konlina_rt_str_len as usize,
         konlina_rt_abs_i32 as usize,
         konlina_rt_lerp as usize,
+        konlina_rt_str_cstr as usize,
     ];
     std::hint::black_box(refs);
 }

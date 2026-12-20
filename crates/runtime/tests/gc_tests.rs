@@ -44,3 +44,24 @@ fn string_objects_concat_compare_and_cow_clone() {
     assert_eq!(unsafe { *(obj.add(16) as *const u64) }, 7);
     assert_eq!(unsafe { *(copy.add(16) as *const u64) }, 9);
 }
+
+#[test]
+fn string_cstr_is_nul_terminated_for_literal_and_concat() {
+    let lit = konlina_rt_str_from_lit(b"abc".as_ptr(), 3);
+    let p = konlina_rt_str_cstr(lit);
+    unsafe {
+        assert_eq!(std::slice::from_raw_parts(p, 3), b"abc");
+        assert_eq!(*p.add(3), 0, "字面量 String 尾部应有 NUL");
+    }
+    let joined = konlina_rt_str_concat(lit, lit);
+    let p2 = konlina_rt_str_cstr(joined);
+    unsafe {
+        assert_eq!(std::slice::from_raw_parts(p2, 6), b"abcabc");
+        assert_eq!(*p2.add(6), 0, "拼接 String 尾部应有 NUL");
+    }
+    let empty = konlina_rt_str_from_lit(b"".as_ptr(), 0);
+    let p3 = konlina_rt_str_cstr(empty);
+    unsafe {
+        assert_eq!(*p3, 0, "空 String 应指向空 C 字符串");
+    }
+}

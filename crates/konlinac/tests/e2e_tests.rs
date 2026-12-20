@@ -590,3 +590,25 @@ fn cli_std_flag_checks_program_using_stdlib() {
     assert!(String::from_utf8_lossy(&bad.stderr).contains("mod.kon"));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn string_as_str_ptr_passes_c_strings_to_extern_c() {
+    let src = r#"
+extern "C" {
+    fn strlen(p: i64) -> i64;
+}
+
+fn main() -> i32 {
+    let s = "hello" + " world";
+    print(strlen("abc".as_str_ptr())); print("\n");
+    print(strlen(s.as_str_ptr())); print("\n");
+    print(strlen("".as_str_ptr())); print("\n");
+    let t = s + "!";
+    print(strlen(t.as_str_ptr())); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run("cstrptr", src);
+    assert_eq!(out, "3\n11\n0\n12\n", "as_str_ptr 传给 strlen 的结果不符");
+    assert_eq!(code, 0);
+}

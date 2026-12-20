@@ -1971,6 +1971,11 @@ impl Inferencer {
     fn builtin_con_method(&mut self, type_name: &str, name: &str) -> Option<Ty> {
         match (type_name, name) {
             ("String", "len") => Some(Ty::Fun(Vec::new(), Box::new(Ty::int()))),
+            // 返回指向 NUL 结尾字节的原始地址；可传给 `extern "C"` 的 i64 指针形参
+            ("String", "as_str_ptr") => Some(Ty::Fun(
+                Vec::new(),
+                Box::new(Ty::Con("i64".into())),
+            )),
             ("f64", "sqrt") | ("f32", "sqrt") => {
                 Some(Ty::Fun(Vec::new(), Box::new(Ty::float())))
             }

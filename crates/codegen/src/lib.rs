@@ -61,6 +61,7 @@ const RUNTIME_FNS: &[(&str, &[MirTy], MirTy)] = &[
     ("konlina_rt_str_concat", &[MirTy::I64, MirTy::I64], MirTy::I64),
     ("konlina_rt_str_eq", &[MirTy::I64, MirTy::I64], MirTy::Bool),
     ("konlina_rt_str_len", &[MirTy::I64], MirTy::I32),
+    ("konlina_rt_str_cstr", &[MirTy::I64], MirTy::I64),
     ("konlina_rt_alloc", &[MirTy::I64, MirTy::I64, MirTy::I64], MirTy::I64),
     ("konlina_rt_cow_clone", &[MirTy::I64], MirTy::I64),
     ("konlina_rt_gc_collect", &[], MirTy::Unit),

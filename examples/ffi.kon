@@ -1,0 +1,30 @@
+// extern "C" + String.as_str_ptr() 示例：把 Konlina String 当作 NUL 结尾 C 字符串传给 libc/CRT。
+//
+// 编译运行（项目根目录）：
+//   target\release\konlinac.exe examples\ffi.kon -o ffi.exe
+//   .\ffi.exe
+//
+// 预期输出：
+//   3
+//   7
+//   0
+//   hello from ffi
+//   3.25
+
+extern "C" {
+    fn strlen(p: i64) -> i64;
+}
+
+extern "C" {
+    fn konlina_rt_lerp(a: f64, b: f64, t: f64) -> f64;
+}
+
+fn main() -> i32 {
+    let s = "kon" + "lina";
+    print(strlen("abc".as_str_ptr())); print("\n");
+    print(strlen(s.as_str_ptr())); print("\n");
+    print(strlen("".as_str_ptr())); print("\n");
+    print("hello from ffi\n");
+    print(konlina_rt_lerp(1.0, 10.0, 0.25)); print("\n");
+    0
+}
