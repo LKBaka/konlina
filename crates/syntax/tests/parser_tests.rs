@@ -263,7 +263,7 @@ fn parses_control_flow() {
 fn parses_example_tour_file() {
     let src = include_str!("../../../examples/tour.kon");
     let p = program(src);
-    assert_eq!(p.items.len(), 7);
+    assert_eq!(p.items.len(), 8);
     assert!(p.items.iter().any(|i| matches!(
         i,
         Item::Function(f) if f.name == "main"

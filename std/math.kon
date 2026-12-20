@@ -14,3 +14,7 @@ pub fn max_i32(a: i32, b: i32) -> i32 {
 pub fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
     if x < lo { lo } else { if x > hi { hi } else { x } }
 }
+
+pub fn sqrt(x: f64) -> f64 {
+    x.sqrt()
+}

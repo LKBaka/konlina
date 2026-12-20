@@ -1,4 +1,5 @@
 // 标准库：配置接口占位。
+use std::error::Error;
 pub struct Server {
     host: String,
 }

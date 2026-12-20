@@ -1,6 +1,8 @@
 // 标准库：文件系统（通过 libc/CRT 的 FILE* 接口实现）。
 // 路径与内容使用 String.as_str_ptr() 转成 NUL 结尾 C 字符串；
 // 指针/大小使用 i64（通过 `as i64` 转换），与 C 的 size_t / long 在 64 位平台上一致。
+use std::error::{new as error, Error};
+
 extern "C" {
     fn fopen(path: i64, mode: i64) -> i64;
     fn fseek(stream: i64, offset: i64, whence: i32) -> i32;

@@ -45,6 +45,23 @@ fn build_and_run(tag: &str, src: &str) -> (i32, String) {
     (code, format!("{}{}", stdout, stderr))
 }
 
+/// 写临时入口文件、带仓库 std/ 配置编译并运行。
+fn build_and_run_std(tag: &str, src: &str) -> (i32, String) {
+    let dir = unique_dir(tag);
+    let main_path = dir.join("main.kon");
+    let exe = dir.join("prog.exe");
+    fs::write(&main_path, src).unwrap();
+    let cfg = konlina_syntax::LoaderConfig { std_dir: Some(workspace_std_dir()) };
+    konlinac::build_executable_file_with_config(&main_path, &exe, &cfg)
+        .unwrap_or_else(|e| panic!("构建失败:\n{}", e));
+    let out = run_exe(&exe);
+    let _ = fs::remove_dir_all(&dir);
+    let code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    (code, format!("{}{}", stdout, stderr))
+}
+
 #[test]
 fn compiles_and_runs_scalar_program() {
     let src = r#"
@@ -102,7 +119,7 @@ fn main() -> i32 {
         total = total + i;
     }
     print(total); print("\n");
-    print(sqrt(16.0)); print("\n");
+    print((16.0).sqrt()); print("\n");
     0
 }
 "#;
@@ -253,6 +270,7 @@ fn cli_check_prints_warnings_for_unreachable_arm() {
 #[test]
 fn heap_strings_gc_and_concat_work_in_native_exe() {
     let src = r#"
+use std::gc::{collect, live};
 fn main() -> i32 {
     let a = "hello";
     let b = " world";
@@ -268,16 +286,16 @@ fn main() -> i32 {
         total = total + 1;
         i = i + 1;
     }
-    gc_collect();
-    let live = gc_live();
-    print("live<1000="); print(live < 1000); print("\n");
+    collect();
+    let live_count = live();
+    print("live<1000="); print(live_count < 1000); print("\n");
     // 回收后仍存活的字符串必须内容完好
     print(a + "!"); print("\n");
     print(total); print("\n");
     0
 }
 "#;
-    let (code, out) = build_and_run("heapstr", src);
+    let (code, out) = build_and_run_std("heapstr", src);
     let expected_prefix = "hello world\ntrue\ntrue\nlive<1000=true\nhello!\n300\n";
     assert_eq!(out, expected_prefix, "字符串/GC 输出不符");
     assert_eq!(code, 0);
@@ -286,6 +304,7 @@ fn main() -> i32 {
 #[test]
 fn compiles_composite_values_cow_patterns_lists_and_refs() {
     let src = r#"
+use std::gc::{collect, live};
 struct Point { x: i32, y: i32 }
 struct Boxed { name: String, p: Point }
 enum Shape { Circle(f64), Rect { w: f64, h: f64 }, Empty }
@@ -326,7 +345,7 @@ fn main() -> i32 {
     print(area(c)); print(" "); print(area(r)); print(" "); print(area(e)); print("\n");
 
     let l = [1, 2, 3];
-    print(len(l)); print(" "); print(l[0]); print(" ");
+    print(l.len()); print(" "); print(l[0]); print(" ");
     let l2 = l;
     l2[1] = 20;
     print(l[1]); print(" "); print(l2[1]); print("\n");
@@ -352,12 +371,12 @@ fn main() -> i32 {
         n = n + x.x;
         i = i + 1;
     }
-    gc_collect();
-    print(n); print(" "); print(gc_live() < 2000); print("\n");
+    collect();
+    print(n); print(" "); print(live() < 2000); print("\n");
     0
 }
 "#;
-    let (code, out) = build_and_run("composite", src);
+    let (code, out) = build_and_run_std("composite", src);
     let expected = "3\n1 100\n9\n19 17\n12 12 0\n3 1 2 20\n7 true\n42\nhi 5 6\n9 6\n19900 true\n";
     assert_eq!(out, expected, "复合类型/CoW/模式匹配输出不符");
     assert_eq!(code, 0);
@@ -528,6 +547,7 @@ fn stdlib_modules_compile_and_run() {
     let template = r#"
 use std::math::abs_i32 as abs;
 use std::math::clamp_i32;
+use std::math::sqrt;
 use std::string::concat3;
 use std::fs::{read, write};
 use std::json::Json;
@@ -535,6 +555,7 @@ use std::json::Json;
 fn main() -> i32 {
     print(abs(-42)); print("\n");
     print(clamp_i32(15, 0, 10)); print("\n");
+    print(sqrt(81.0)); print("\n");
     print(concat3("kon", "li", "na")); print("\n");
     match write("__DATA__", "hello std::fs") {
         Ok(_) => { print("write-ok\n"); },
@@ -567,7 +588,7 @@ fn main() -> i32 {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(
         stdout,
-        "42\n10\nkonlina\nwrite-ok\nhello std::fs|\nmissing-err\nraw\n",
+        "42\n10\n9\nkonlina\nwrite-ok\nhello std::fs|\nmissing-err\nraw\n",
         "std 模块输出不符"
     );
     assert_eq!(out.status.code(), Some(0));

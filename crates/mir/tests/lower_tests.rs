@@ -109,8 +109,8 @@ fn rejects_scalar_reference_with_span() {
 }
 
 #[test]
-fn string_ops_and_gc_builtins_lower_to_runtime_calls() {
-    let src = "fn main() -> i32 { let a = \"x\"; let b = a + a; print(b == \"xx\"); gc_collect(); gc_live() }";
+fn string_ops_lower_to_runtime_calls() {
+    let src = "fn main() -> i32 { let a = \"x\"; let b = a + a; print(b == \"xx\"); 0 }";
     let m = mir(src).unwrap();
     let f = &m.functions[0];
     let calls: Vec<String> = f
@@ -125,8 +125,6 @@ fn string_ops_and_gc_builtins_lower_to_runtime_calls() {
         .collect();
     assert!(calls.contains(&"konlina_rt_str_concat".to_string()), "{:?}", calls);
     assert!(calls.contains(&"konlina_rt_str_eq".to_string()), "{:?}", calls);
-    assert!(calls.contains(&"konlina_rt_gc_collect".to_string()), "{:?}", calls);
-    assert!(calls.contains(&"konlina_rt_gc_live".to_string()), "{:?}", calls);
 }
 
 #[test]
@@ -174,7 +172,7 @@ fn main() -> i32 {
     match r { Shape::Circle(rad) => print(rad), Shape::Rect { w, h } => print(w + h), Shape::Empty => print(0.0) }
     match e { Shape::Circle(rad) => print(rad), Shape::Rect { w, h } => print(w + h), Shape::Empty => print(0.0) }
     match t { (a, b) => print(a) }
-    match l { _ => print(len(l)) }
+    match l { _ => print(l.len()) }
     first
 }
 "#;

@@ -25,6 +25,8 @@
 //   ffi=42
 //   19900 true
 
+use std::gc::{collect, live};
+
 // extern "C"：直接调用静态运行时导出的 C ABI 符号
 extern "C" {
     fn konlina_rt_abs_i32(x: i32) -> i32;
@@ -110,7 +112,7 @@ fn main() -> i32 {
 
     // List 字面量、下标读写、len、值语义 CoW
     let l = [1, 2, 3];
-    print(len(l)); print(" "); print(l[0]); print(" ");
+    print(l.len()); print(" "); print(l[0]); print(" ");
     let l2 = l;
     l2[1] = 20;
     print(l[1]); print(" "); print(l2[1]); print("\n");
@@ -146,7 +148,7 @@ fn main() -> i32 {
         n = n + x.x;
         i = i + 1;
     }
-    gc_collect();
-    print(n); print(" "); print(gc_live() < 2000); print("\n");
+    collect();
+    print(n); print(" "); print(live() < 2000); print("\n");
     0
 }

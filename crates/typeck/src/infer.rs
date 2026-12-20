@@ -246,55 +246,13 @@ impl Inferencer {
     }
 
     fn register_builtins(&mut self) {
+        // 唯一保留的语言内建：`print`（需按实参类型分派到不同运行时打印函数）。
+        // 其余原 std 能力（sqrt/gc/error/输入等）已迁到 std/ 模块，经 extern "C" 或普通函数实现。
         let t = Ty::Var(0);
         self.globals.insert(
             "print".into(),
             Scheme { vars: vec![0], ty: Ty::Fun(vec![t], Box::new(Ty::unit())) },
         );
-        self.globals.insert(
-            "sqrt".into(),
-            Scheme::mono(Ty::Fun(vec![Ty::float()], Box::new(Ty::float()))),
-        );
-        self.globals.insert(
-            "len".into(),
-            Scheme {
-                vars: vec![0],
-                ty: Ty::Fun(
-                    vec![Ty::App("List".into(), vec![Ty::Var(0)])],
-                    Box::new(Ty::int()),
-                ),
-            },
-        );
-        self.globals.insert(
-            "read".into(),
-            Scheme::mono(Ty::Fun(
-                vec![Ty::string()],
-                Box::new(Ty::App(
-                    "Result".into(),
-                    vec![Ty::string(), Ty::App("Error".into(), vec![])],
-                )),
-            )),
-        );
-        self.globals.insert(
-            "gc_collect".into(),
-            Scheme::mono(Ty::Fun(Vec::new(), Box::new(Ty::unit()))),
-        );
-        self.globals.insert(
-            "gc_live".into(),
-            Scheme::mono(Ty::Fun(Vec::new(), Box::new(Ty::int()))),
-        );
-        self.globals.insert(
-            "error".into(),
-            Scheme::mono(Ty::Fun(
-                vec![Ty::string()],
-                Box::new(Ty::Con("Error".into())),
-            )),
-        );
-        // 较少直接使用的自由函数名：宽松多态占位
-        for name in ["map", "sum"] {
-            self.globals
-                .insert(name.into(), Scheme { vars: vec![0], ty: Ty::Var(0) });
-        }
 
         // 内建枚举 Option / Result
         self.register_enum(
@@ -1958,18 +1916,9 @@ impl Inferencer {
 
     fn builtin_app_method(&mut self, type_name: &str, args: &[Ty], name: &str) -> Option<Ty> {
         if type_name == "List" {
-            let elem = args.first().cloned().unwrap_or_else(|| self.fresh_ty());
-            match name {
-                "map" => {
-                    let u = self.fresh_ty();
-                    return Some(Ty::Fun(
-                        vec![Ty::Fun(vec![elem], Box::new(u.clone()))],
-                        Box::new(Ty::App("List".into(), vec![u])),
-                    ));
-                }
-                "sum" => return Some(Ty::Fun(Vec::new(), Box::new(elem))),
-                "len" => return Some(Ty::Fun(Vec::new(), Box::new(Ty::int()))),
-                _ => {}
+            let _ = args;
+            if name == "len" {
+                return Some(Ty::Fun(Vec::new(), Box::new(Ty::int())));
             }
         }
         None
@@ -2099,7 +2048,7 @@ fn resolve_hty(t: &HType, vars: &HashMap<String, Ty>) -> Ty {
                     // `()` 与 `Unit` 统一为 Tuple([])，避免 `Ok(())` 与 `Result<Unit, E>` 不一致
                     "Unit" => Ty::unit(),
                     "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32"
-                    | "f64" | "bool" | "char" | "String" | "Error" => Ty::Con(name),
+                    | "f64" | "bool" | "char" | "String" => Ty::Con(name),
                     _ => Ty::App(name, Vec::new()),
                 }
             } else {

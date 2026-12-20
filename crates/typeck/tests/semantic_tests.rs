@@ -50,6 +50,30 @@ fn strict_unbound_single_identifier_is_error() {
 }
 
 #[test]
+fn std_capabilities_are_not_builtin_globals() {
+    // 这些原本被塞进 builtins 的名字现在由 std/ 提供；未引入 std 时应报未绑定。
+    for name in [
+        "sqrt(1.0)",
+        "len(1)",
+        "gc_collect()",
+        "gc_live()",
+        "error(\"x\")",
+        "read(\"p\")",
+        "map",
+        "sum",
+    ] {
+        let src = format!("fn f() {{ {} }}", name);
+        let msg = lower_err(&src);
+        assert!(
+            msg.contains("未绑定标识符"),
+            "`{}` 不应再是 builtin 全局: {}",
+            name,
+            msg
+        );
+    }
+}
+
+#[test]
 fn external_library_paths_are_accepted() {
     let src = r#"
 use std::json::Json;

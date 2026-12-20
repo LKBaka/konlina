@@ -57,7 +57,7 @@ fn main() -> i32 {
     print(sum_to(100));
     print("\n");
     print("sqrt     = ");
-    print(sqrt(2.0));
+    print((2.0).sqrt());
     print("\n");
     print("float    = ");
     print(1.5 + 2.25);

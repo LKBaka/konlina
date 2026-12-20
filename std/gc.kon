@@ -1,0 +1,17 @@
+// 标准库：GC 调试钩子。
+// 正常分配时 GC 由运行时按阈值自动触发，程序不需要手动调用这里；
+// `collect` / `live` 仅用于测试与诊断。
+extern "C" {
+    fn konlina_rt_gc_collect();
+    fn konlina_rt_gc_live() -> i32;
+}
+
+/// 立即触发一次标记-清除回收（仅测试/诊断用）。
+pub fn collect() {
+    konlina_rt_gc_collect()
+}
+
+/// 当前存活对象数（仅测试/诊断用）。
+pub fn live() -> i32 {
+    konlina_rt_gc_live()
+}

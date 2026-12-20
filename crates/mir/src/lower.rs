@@ -385,8 +385,6 @@ impl<'a> ModuleCtx<'a> {
             "char" => Ok(MirTy::Char),
             "Unit" | "Never" => Ok(MirTy::Unit),
             "String" => Ok(MirTy::Str),
-            // 内建 Error 值：用一个单字段（message: String）的堆对象承载
-            "Error" => Ok(MirTy::Struct),
             n if self.structs.contains_key(n) => Ok(MirTy::Struct),
             n if self.enums.contains_key(n) => Ok(MirTy::Enum),
             other => Err(err(
@@ -460,7 +458,7 @@ impl<'a> ModuleCtx<'a> {
                     .collect();
                 match name.as_str() {
                     "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32"
-                    | "f64" | "bool" | "char" | "String" | "Unit" | "Error" => Ty::Con(name),
+                    | "f64" | "bool" | "char" | "String" | "Unit" => Ty::Con(name),
                     _ => Ty::App(name, args),
                 }
             }
@@ -1644,54 +1642,12 @@ impl<'a> FnLower<'a> {
             return Ok(self.finish_call(&ext.symbol, &sig, ops));
         }
 
-        if path.len() == 1 && name == "error" {
-            if args.len() != 1 {
-                return Err(err("`error` 期待 1 个参数（消息 String）", span));
-            }
-            let msg = self.lower_expr(&args[0])?;
-            let d = self.emit_alloc(2, 0, vec![(MirTy::Str, msg)], MirTy::Struct);
-            return Ok(MirOperand::Copy(d));
-        }
         if path.len() == 1 && name == "print" {
             if args.len() != 1 {
                 return Err(err("`print` 期待 1 个参数", span));
             }
             return self.lower_print(&args[0]);
         }
-        if path.len() == 1 && name == "sqrt" {
-            if args.len() != 1 {
-                return Err(err("`sqrt` 期待 1 个参数", span));
-            }
-            let v = self.lower_expr(&args[0])?;
-            return Ok(self.raw_call("konlina_rt_sqrt", vec![v], Some(MirTy::F64)));
-        }
-        if path.len() == 1 && name == "len" {
-            if args.len() != 1 {
-                return Err(err("`len` 期待 1 个参数", span));
-            }
-            let aty = self.expr_ty(&args[0])?;
-            let v = self.lower_expr(&args[0])?;
-            match strip_refs_ty(&aty) {
-                Ty::Con(s) if s == "String" => {
-                    return Ok(self.raw_call("konlina_rt_str_len", vec![v], Some(MirTy::I32)));
-                }
-                Ty::App(n, _) if n == "List" => {
-                    return Ok(self.field_get(&v, MirTy::I32, 8));
-                }
-                _ => return Err(err("`len` 当前只支持 List / String", span)),
-            }
-        }
-        if path.len() == 1 && name == "gc_collect" {
-            self.emit_stmt(MirStmt::Call {
-                func: "konlina_rt_gc_collect".into(),
-                args: vec![],
-            });
-            return Ok(MirOperand::Const(MirConst::Unit));
-        }
-        if path.len() == 1 && name == "gc_live" {
-            return Ok(self.raw_call("konlina_rt_gc_live", vec![], Some(MirTy::I32)));
-        }
-
         // 枚举元组变体构造：`Shape::Circle(2.0)`、`Some(x)`、`Ok(v)`
         if let Some(vref) = self.ctx.variants.get(&name).cloned() {
             if vref.tuple_fields.is_empty() {

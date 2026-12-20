@@ -73,10 +73,11 @@ fn infers_identity_and_polymorphic_let() {
 }
 
 #[test]
-fn infers_method_chain_with_closure() {
-    // [1,2,3] : List<i32>; .map(|x| x*2) : List<i32>; .sum() : i32
-    let t = body("fn f() { [1, 2, 3].map(|x| x * 2).sum() }");
-    assert_eq!(t, Ty::int(), "方法链 + 闭包类型推导");
+fn infers_len_method_on_list_and_string() {
+    let t = body("fn f() { [1, 2, 3].len() }");
+    assert_eq!(t, Ty::int(), "List.len() 应推导为 i32");
+    let t2 = body("fn f() { \"abc\".len() }");
+    assert_eq!(t2, Ty::int(), "String.len() 应推导为 i32");
 }
 
 #[test]

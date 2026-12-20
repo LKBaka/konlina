@@ -1,5 +1,6 @@
 // Konlina 语法巡览（当前前端可解析）
 use std::json::Json;
+use std::error::Error;
 
 pub struct Point {
     x: f64,
@@ -38,10 +39,8 @@ fn main() -> i32 {
     // Option + ?. / ??
     let host = std::config::load()?.server?.host ?? "localhost";
 
-    // 方法链 + 闭包
-    let total = [1, 2, 3]
-        .map(|x| x * 2)
-        .sum();
+    // 方法链
+    let total = [1, 2, 3].len();
 
     match Shape::Circle(2.0) {
         Shape::Circle(r) if r > 0.0 => print(r),

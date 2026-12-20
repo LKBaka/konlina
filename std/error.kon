@@ -1,0 +1,19 @@
+// 标准库：错误类型（`Result<T, Error>` 的错误载荷）。
+pub struct Error {
+    message: String,
+}
+
+impl Error {
+    pub fn new(message: String) -> Error {
+        Error { message: message }
+    }
+
+    pub fn message(self: &Error) -> String {
+        self.message
+    }
+}
+
+/// 便捷构造：`error("msg")`。
+pub fn new(message: String) -> Error {
+    Error { message: message }
+}

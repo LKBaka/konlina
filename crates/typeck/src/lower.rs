@@ -57,9 +57,9 @@ impl IdGen {
     }
 }
 
-const BUILTIN_FNS: &[&str] = &[
-    "print", "sqrt", "len", "map", "sum", "read", "gc_collect", "gc_live", "error",
-];
+/// 语言级内建函数：仅保留需要编译器按实参类型分派的 `print`。
+/// 其余标准能力（sqrt/gc/error/输入等）在 `std/` 中实现。
+const BUILTIN_FNS: &[&str] = &["print"];
 
 fn is_builtin_type(name: &str) -> bool {
     matches!(
@@ -78,7 +78,6 @@ fn is_builtin_type(name: &str) -> bool {
             | "String"
             | "Unit"
             | "Never"
-            | "Error"
             | "List"
             | "Option"
             | "Result"

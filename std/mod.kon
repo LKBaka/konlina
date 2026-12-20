@@ -5,4 +5,6 @@ pub mod string;
 pub mod fs;
 pub mod json;
 pub mod config;
+pub mod error;
+pub mod gc;
 pub mod io;
