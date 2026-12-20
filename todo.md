@@ -10,7 +10,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 
 | crate             | 包                 | 职责                                                          |
 | ----------------- | ----------------- | ----------------------------------------------------------- |
-| `crates/syntax`   | `konlina-syntax`  | token / lexer / ast / parser（多错误恢复） / 模块系统（文件加载、可见性、use 解析） |
+| `crates/syntax`   | `konlina-syntax`  | token / lexer / ast / parser（多错误恢复） / 模块系统（文件加载、标准库搜索路径、可见性、use 解析） |
 | `crates/typeck`   | `konlina-typeck`  | HIR / 严格名字解析 / HM 推导（刚性泛型）/ trait/impl / 穷尽性 / 类型回填         |
 | `crates/mir`      | `konlina-mir`     | 显式控制流 MIR（基本块 + 局部变量 + 标量类型）与 HIR 降级                        |
 | `crates/codegen`  | `konlina-codegen` | Cranelift 0.110 后端：MIR → 目标文件（COFF/ELF）                     |
@@ -20,7 +20,9 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 当前可编译的语言子集：`i32/i64/f64/bool/char/Unit`、String、struct、enum（含 Option/Result）、List、元组、`&T`（堆对象引用）；函数/方法（含递归、泛型函数按调用点单态化）、`let`/赋值、算术/比较/逻辑（含短路）、`if/else`、`while`/`loop`/`break`/`continue`、结构体/枚举/元组/List/字符串字面量模式 `match`（含嵌套模式、守卫、or-pattern）、`print(...)`（标量与 String）、`sqrt`、`len(List/String)`、`gc_collect`/`gc_live`、`extern "C"` 外部函数声明与调用、`return`。  
 `konlinac examples/demo.kon -o demo.exe` 产出可运行原生 exe（约 170KB，链接 Rust 运行时后单文件）。
 
-测试基线：`cargo test --workspace` 103 项全过（9 lexer + 15 parser + 7 module + 19 infer + 19 semantic + 14 mir + 16 e2e + 3 runtime GC + 1 doc），`cargo check --workspace --all-targets` 无警告。
+测试基线：`cargo test --workspace` 106 项全过（9 lexer + 15 parser + 8 module + 19 infer + 19 semantic + 14 mir + 18 e2e + 3 runtime GC + 1 doc），`cargo check --workspace --all-targets` 无警告。
+
+标准库目录 `std/` 已建立骨架（`std/mod.kon` + math/string/fs/json/config），通过 `use std::...` 自动加载；`--std <dir>` 或 `KONLINA_STD` 可显式指定标准库根。
 
 ---
 
@@ -86,7 +88,9 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 
 ## 五、标准库与包管理
 
-- [ ] 标准库核心：文件、网络、JSON、时间、正则
+- [x] `std/` 目录骨架与编译器标准库搜索路径：`std/mod.kon` 根与 `math/string/fs/json/config` 模块；搜索顺序 `--std` > `KONLINA_STD` > 入口文件祖先 `std/` > 当前目录 `std/` > 编译器可执行文件祖先 `std/`；源码出现 `std::` 路径时自动注入 `std` 模块树（未引用不注入），显式 `mod std;` 也可从搜索根定位；未找到时给明确诊断
+- [x] `std::math`（abs/min/max/clamp）、`std::string`（length/is_empty/concat/concat3）纯 Konlina 实现并可用于原生 exe
+- [ ] 标准库核心真实实现：文件、网络、JSON、时间、正则（当前 `std::fs`/`std::json`/`std::config` 为占位实现，待裸指针/C 字符串 FFI 与真实 syscall 接入）
 - [ ] 包仓库：SQLite、HTTP server 等扩展包
 - [ ] `kongo`：类 cargo 的包管理器（`kongo.toml`、依赖解析、锁文件、中心仓库）
 
@@ -199,3 +203,15 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 
 - `crates/konlinac/src/link.rs` 新增 `default_system_link_args()`：`cfg(all(target_os="linux", target_env="gnu"))` 时给 rustc 追加 `-C link-arg=-lm/-lc/-lpthread/-ldl/-lrt`（glibc 系统显式默认链接）；Windows 沿用 rustc 默认 MSVC/UCRT（`abs`/`floor`/`pow` 等直接可用），其他平台沿用目标默认 libc（如 macOS libSystem）。
 - e2e 新增 `extern_c_can_call_default_system_c_library`：`extern "C"` 声明直接调用 `abs`/`floor`/`pow`，输出 `13 / 3 / 1024`；当前宿主机 Windows 实测通过，Linux glibc 分支为条件编译路径、未在 Linux 宿主实测。
+
+
+---
+
+## `std` 骨架与标准库搜索路径（2026-12-20 晚续 5）
+
+- **目录**：仓库根 `std/`：`mod.kon` 导出 `math/string/fs/json/config`；`math.kon` 实现 abs_i32/min_i32/max_i32/clamp_i32，`string.kon` 实现 length/is_empty/concat/concat3；`fs.kon`（read -> Result<String,Error>）、`json.kon`（`Json { raw }` + `Json::parse`）、`config.kon`（`Config { server: Option<Server> }` + `load`）为占位实现，接口形态对齐 `examples/tour.kon` 用法。
+- **加载器**：`syntax::module` 新增 `LoaderConfig { std_dir }` 与 `load_program_with_config`；`resolve_std_dir` 按 `--std` → `KONLINA_STD` → 入口文件祖先 `std/` → cwd `std/` → 可执行文件祖先 `std/` 查找含 `mod.kon` 的目录（显式/环境变量目录缺失 `mod.kon` 报错）。`Loader.load_file` 扫描 token 序列中 `Ident("std") + ::` 设置 `wants_std`；入口完成后若引用了 std 且根无 `mod std` 才加载并注入 `Item::Mod { name:"std", is_pub:true }`；未引用不注入（不影响原有模块计数测试）。显式 `mod std;` 找不到本地文件时回退 `std_root/mod.kon`。
+- **CLI/流水线**：`konlinac` lib 增加 `*_with_config`（compile_file_object/check_file/build_executable_file）；旧接口用默认配置。CLI 新增 `--std <dir>`，usage 更新。
+- **MIR 模式修复**：`lower_pattern_test` 遇到通配子模式 `_` 直接跳过字段加载/类型检查，这样 `match result { Err(_) => ... }` 中 `Error` 类型（无机器布局）不再触发 `mir_ty` 报错。
+- **验证**：全 workspace 106 项全过、无警告；新增 `module_tests::std_tree_loads_from_search_root_and_only_when_referenced`、e2e `stdlib_modules_compile_and_run`（输出 42/10/konlina/|/raw）、`cli_std_flag_checks_program_using_stdlib`；`examples/std_demo.kon` 实测可编译运行并输出预期（含 `std::fs::read` 占位 Ok("")、`Json::parse`、`config::load`）；`--check examples/tour.kon` 仍通过且现在解析到真实 `std` 模块。
+- **边界**：`std::fs/json/config` 仅占位；std 所有模块会在引用 std 时一并编译进模块树（后续可做按需子模块加载）；std 函数目前全部进入 exe（未做 dead code 裁剪）。

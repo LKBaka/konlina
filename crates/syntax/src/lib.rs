@@ -20,7 +20,9 @@ pub mod token;
 
 pub use ast::{Expr, Item, Pattern, Program, Stmt, Type};
 pub use lexer::{LexError, Lexer};
-pub use module::{load_program, ModuleError, ModuleTable, ResolveOutcome};
+pub use module::{
+    load_program, load_program_with_config, LoaderConfig, ModuleError, ModuleTable, ResolveOutcome,
+};
 pub use parser::{ParseError, Parser};
 pub use token::{Span, Token, TokenKind};
 

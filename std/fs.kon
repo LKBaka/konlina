@@ -1,0 +1,7 @@
+// 标准库：文件系统接口占位。
+// 当前尚无 C 字符串/裸指针 FFI，先用占位实现打通 std 加载与类型检查；
+// 待 FFI 进阶后替换为真实的 syscall/libc 实现。
+pub fn read(path: String) -> Result<String, Error> {
+    let _path = path;
+    Ok("")
+}

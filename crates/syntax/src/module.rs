@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::ast::*;
-use crate::token::Span;
+use crate::token::{Span, TokenKind};
 use crate::{Lexer, Parser};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -42,64 +42,192 @@ pub type ModResult<T> = Result<T, ModuleError>;
 // 一、文件加载
 // ======================================================================
 
-/// 从入口文件加载程序：解析源码，并把所有 `mod name;` 展开为内联 `Item::Mod`。
-///
-/// 查找顺序：与当前文件同目录的 `name.kon`，其次 `name/mod.kon`。
-pub fn load_program(path: &Path) -> ModResult<Program> {
-    let mut visiting: HashSet<PathBuf> = HashSet::new();
-    load_file(path, &mut visiting)
+/// 标准库加载配置。
+#[derive(Debug, Clone, Default)]
+pub struct LoaderConfig {
+    /// 显式指定的标准库目录（其中应包含 `mod.kon`）；为空时自动探测。
+    pub std_dir: Option<PathBuf>,
 }
 
-fn load_file(path: &Path, visiting: &mut HashSet<PathBuf>) -> ModResult<Program> {
-    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if !visiting.insert(canon.clone()) {
-        return Err(ModuleError::new(
-            format!("模块循环引用：{}", path.display()),
-            Span::dummy(),
-        ));
+/// 从入口文件加载程序：解析源码，并把所有 `mod name;` 展开为内联 `Item::Mod`。
+///
+/// 查找顺序：与当前文件同目录的 `name.kon`，其次 `name/mod.kon`；
+/// 当源码引用 `std::...`（或显式 `mod std;`）时，从标准库搜索根加载 `std/mod.kon`。
+pub fn load_program(path: &Path) -> ModResult<Program> {
+    load_program_with_config(path, &LoaderConfig::default())
+}
+
+/// 带显式标准库配置的加载入口。
+pub fn load_program_with_config(path: &Path, config: &LoaderConfig) -> ModResult<Program> {
+    let std_root = resolve_std_dir(path, config)?;
+    let mut loader = Loader {
+        visiting: HashSet::new(),
+        std_root,
+        wants_std: false,
+    };
+    let mut program = loader.load_file(path)?;
+    if loader.wants_std && !program.items.iter().any(|i| matches!(i, Item::Mod(m) if m.name == "std")) {
+        let Some(std_dir) = loader.std_root.clone() else {
+            return Err(ModuleError::new(
+                "找不到标准库 `std`：请通过 --std <dir> 或环境变量 KONLINA_STD 指定含 mod.kon 的目录",
+                Span::dummy(),
+            ));
+        };
+        let std_mod = std_dir.join("mod.kon");
+        let std_prog = loader.load_file(&std_mod)?;
+        program.items.push(Item::Mod(ModDecl {
+            name: "std".to_string(),
+            items: std_prog.items,
+            is_pub: true,
+            external: false,
+            span: Span::dummy(),
+        }));
     }
-    let src = fs::read_to_string(path).map_err(|e| {
-        ModuleError::new(format!("无法读取模块文件 {}：{}", path.display(), e), Span::dummy())
-    })?;
-    let tokens = Lexer::new(&src).tokenize().map_err(|e| {
-        ModuleError::new(format!("词法错误（{}）：{}", path.display(), e.message), e.span)
-    })?;
-    let mut program = Parser::new(tokens).parse_program().map_err(|e| {
-        ModuleError::new(format!("语法错误（{}）：{}", path.display(), e.message), e.span)
-    })?;
-    let base_dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
-    expand_modules(&mut program.items, &base_dir, visiting)?;
-    visiting.remove(&canon);
     Ok(program)
 }
 
-fn expand_modules(items: &mut [Item], base_dir: &Path, visiting: &mut HashSet<PathBuf>) -> ModResult<()> {
-    for item in items.iter_mut() {
-        if let Item::Mod(m) = item {
-            if m.external {
-                let file = resolve_mod_file(base_dir, &m.name);
-                let Some(file) = file else {
-                    return Err(ModuleError::new(
-                        format!(
-                            "找不到模块 `{}`：已查找 {}/{}.kon 与 {}/{}/mod.kon",
-                            m.name,
-                            base_dir.display(),
-                            m.name,
-                            base_dir.display(),
-                            m.name
-                        ),
-                        m.span,
-                    ));
-                };
-                let sub = load_file(&file, visiting)?;
-                m.items = sub.items;
-                m.external = false;
-            } else if !m.items.is_empty() {
-                expand_modules(&mut m.items, base_dir, visiting)?;
+/// 解析标准库目录：显式配置 > `KONLINA_STD` > 入口祖先目录的 `std/` > 当前目录
+/// > 编译器等可执行文件祖先目录的 `std/`。
+fn resolve_std_dir(entry: &Path, config: &LoaderConfig) -> ModResult<Option<PathBuf>> {
+    if let Some(dir) = &config.std_dir {
+        if dir.join("mod.kon").is_file() {
+            return Ok(Some(dir.clone()));
+        }
+        return Err(ModuleError::new(
+            format!(
+                "标准库目录 {} 无效：缺少 mod.kon",
+                dir.display()
+            ),
+            Span::dummy(),
+        ));
+    }
+    if let Ok(env_dir) = std::env::var("KONLINA_STD") {
+        if !env_dir.trim().is_empty() {
+            let dir = PathBuf::from(env_dir);
+            if dir.join("mod.kon").is_file() {
+                return Ok(Some(dir));
+            }
+            return Err(ModuleError::new(
+                format!(
+                    "KONLINA_STD={} 无效：缺少 mod.kon",
+                    dir.display()
+                ),
+                Span::dummy(),
+            ));
+        }
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = entry.parent() {
+        let parent = if parent.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            parent.to_path_buf()
+        };
+        let abs = fs::canonicalize(&parent)
+            .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&parent));
+        for anc in abs.ancestors() {
+            candidates.push(anc.join("std"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("std"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for anc in dir.ancestors().take(6) {
+                candidates.push(anc.join("std"));
             }
         }
     }
-    Ok(())
+    for cand in candidates {
+        if cand.join("mod.kon").is_file() {
+            return Ok(Some(cand));
+        }
+    }
+    Ok(None)
+}
+
+struct Loader {
+    visiting: HashSet<PathBuf>,
+    std_root: Option<PathBuf>,
+    /// 是否在某个源码文件中看到了 `std::` 路径引用。
+    wants_std: bool,
+}
+
+impl Loader {
+    fn load_file(&mut self, path: &Path) -> ModResult<Program> {
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !self.visiting.insert(canon.clone()) {
+            return Err(ModuleError::new(
+                format!("模块循环引用：{}", path.display()),
+                Span::dummy(),
+            ));
+        }
+        let src = fs::read_to_string(path).map_err(|e| {
+            ModuleError::new(format!("无法读取模块文件 {}：{}", path.display(), e), Span::dummy())
+        })?;
+        let tokens = Lexer::new(&src).tokenize().map_err(|e| {
+            ModuleError::new(format!("词法错误（{}）：{}", path.display(), e.message), e.span)
+        })?;
+        if tokens.windows(2).any(|w| {
+            w[0].kind == TokenKind::Ident
+                && w[0].lexeme == "std"
+                && w[1].kind == TokenKind::ColonColon
+        }) {
+            self.wants_std = true;
+        }
+        let mut program = Parser::new(tokens).parse_program().map_err(|e| {
+            ModuleError::new(format!("语法错误（{}）：{}", path.display(), e.message), e.span)
+        })?;
+        let base_dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+        self.expand_modules(&mut program.items, &base_dir)?;
+        self.visiting.remove(&canon);
+        Ok(program)
+    }
+
+    fn expand_modules(&mut self, items: &mut [Item], base_dir: &Path) -> ModResult<()> {
+        for item in items.iter_mut() {
+            if let Item::Mod(m) = item {
+                if m.external {
+                    let file = resolve_mod_file(base_dir, &m.name).or_else(|| {
+                        if m.name == "std" {
+                            self.std_root
+                                .as_ref()
+                                .map(|d| d.join("mod.kon"))
+                                .filter(|p| p.is_file())
+                        } else {
+                            None
+                        }
+                    });
+                    let Some(file) = file else {
+                        let hint = if m.name == "std" {
+                            "（标准库 std 可通过 --std <dir> 或 KONLINA_STD 指定）"
+                        } else {
+                            ""
+                        };
+                        return Err(ModuleError::new(
+                            format!(
+                                "找不到模块 `{}`：已查找 {}/{}.kon 与 {}/{}/mod.kon{}",
+                                m.name,
+                                base_dir.display(),
+                                m.name,
+                                base_dir.display(),
+                                m.name,
+                                hint
+                            ),
+                            m.span,
+                        ));
+                    };
+                    let sub = self.load_file(&file)?;
+                    m.items = sub.items;
+                    m.external = false;
+                } else if !m.items.is_empty() {
+                    self.expand_modules(&mut m.items, base_dir)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn resolve_mod_file(base_dir: &Path, name: &str) -> Option<PathBuf> {

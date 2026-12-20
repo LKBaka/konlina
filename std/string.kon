@@ -1,0 +1,16 @@
+// 标准库：字符串辅助。
+pub fn length(s: String) -> i32 {
+    s.len()
+}
+
+pub fn is_empty(s: String) -> bool {
+    s.len() == 0
+}
+
+pub fn concat(a: String, b: String) -> String {
+    a + b
+}
+
+pub fn concat3(a: String, b: String, c: String) -> String {
+    a + b + c
+}

@@ -1,0 +1,51 @@
+// Konlina 标准库示例：自动定位仓库 std/ 并加载标准库模块树。
+//
+// 编译运行（项目根目录）：
+//   target\release\konlinac.exe examples\std_demo.kon -o std_demo.exe
+//   .\std_demo.exe
+// 或显式指定标准库目录：
+//   target\release\konlinac.exe --std .\std examples\std_demo.kon -o std_demo.exe
+//
+// 预期输出：
+//   42
+//   10
+//   konlina
+//   4
+//
+//   {"x":1}
+//   localhost
+
+use std::math::abs_i32 as abs;
+use std::math::clamp_i32;
+use std::string::{concat3, length};
+use std::fs::read;
+use std::json::Json;
+use std::config::load as load_config;
+
+fn main() -> i32 {
+    print(abs(-42)); print("\n");
+    print(clamp_i32(15, 0, 10)); print("\n");
+    print(concat3("kon", "li", "na")); print("\n");
+    print(length("abcd")); print("\n");
+
+    match read("x.txt") {
+        Ok(text) => { print(text); print("\n"); },
+        Err(_) => { print("read-err\n"); },
+    }
+
+    match Json::parse("{\"x\":1}") {
+        Ok(j) => { print(j.raw); print("\n"); },
+        Err(_) => { print("json-err\n"); },
+    }
+
+    match load_config() {
+        Ok(c) => {
+            match c.server {
+                Some(s) => { print(s.host); print("\n"); },
+                None => { print("no-server\n"); },
+            }
+        },
+        Err(_) => { print("cfg-err\n"); },
+    }
+    0
+}

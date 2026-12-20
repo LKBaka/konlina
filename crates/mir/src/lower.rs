@@ -2032,6 +2032,9 @@ impl<'a> FnLower<'a> {
                     ));
                 }
                 for (i, sub) in ps.iter().enumerate() {
+                    if matches!(sub.kind, HirPatKind::Wildcard) {
+                        continue;
+                    }
                     let ety = &elems[i];
                     let fm = self.ctx.mir_ty(ety, sub.span)?;
                     let val = self.field_get(&scrut, fm, (16 + i * 8) as u32);
@@ -2058,6 +2061,9 @@ impl<'a> FnLower<'a> {
                 }
                 self.emit_enum_tag_test(&scrut, vref.tag as i64, fail_bb);
                 for (i, sub) in args.iter().enumerate() {
+                    if matches!(sub.kind, HirPatKind::Wildcard) {
+                        continue;
+                    }
                     let fty = &tuple_fields[i];
                     let fm = self.ctx.mir_ty(fty, sub.span)?;
                     let val = self.field_get(&scrut, fm, (24 + i * 8) as u32);
@@ -2078,6 +2084,9 @@ impl<'a> FnLower<'a> {
                     }
                     self.emit_enum_tag_test(&scrut, vref.tag as i64, fail_bb);
                     for (fname, sub) in fields {
+                        if matches!(sub.kind, HirPatKind::Wildcard) {
+                            continue;
+                        }
                         let idx = named
                             .iter()
                             .position(|(n, _)| n == fname)
@@ -2107,6 +2116,9 @@ impl<'a> FnLower<'a> {
                 };
                 let vars = generics_map(&decl.generics, &args, pat.span)?;
                 for (fname, sub) in fields {
+                    if matches!(sub.kind, HirPatKind::Wildcard) {
+                        continue;
+                    }
                     let idx = decl
                         .fields
                         .iter()

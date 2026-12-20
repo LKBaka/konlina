@@ -254,3 +254,58 @@ mod b { use crate::a::nope; }
     let err = ModuleTable::build(&parse(dup_src).unwrap()).unwrap_err();
     assert!(err.message.contains("重复定义"), "{}", err.message);
 }
+
+#[test]
+fn std_tree_loads_from_search_root_and_only_when_referenced() {
+    let dir = temp_dir("stdload");
+    let std_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../std");
+    let cfg = konlina_syntax::LoaderConfig { std_dir: Some(std_dir) };
+
+    let main_path = dir.join("main.kon");
+    fs::write(
+        &main_path,
+        "use std::math::abs_i32 as abs;\nfn main() -> i32 { abs(-3) }\n",
+    )
+    .unwrap();
+    let program = konlina_syntax::load_program_with_config(&main_path, &cfg).unwrap();
+    let std_mod = program
+        .items
+        .iter()
+        .find_map(|i| match i {
+            Item::Mod(m) if m.name == "std" => Some(m),
+            _ => None,
+        })
+        .expect("引用 std:: 后应自动注入 std 根模块");
+    assert!(std_mod.is_pub);
+    assert!(!std_mod.external);
+    assert!(std_mod
+        .items
+        .iter()
+        .any(|i| matches!(i, Item::Mod(m) if m.name == "math" && !m.external)));
+
+    // 未引用 std 的程序不注入标准库
+    let plain = dir.join("plain.kon");
+    fs::write(&plain, "fn main() -> i32 { 0 }\n").unwrap();
+    let p2 = konlina_syntax::load_program_with_config(&plain, &cfg).unwrap();
+    assert_eq!(p2.items.len(), 1);
+    assert!(!p2.items.iter().any(|i| matches!(i, Item::Mod(m) if m.name == "std")));
+
+    // 显式 `mod std;` 也能从标准库搜索根定位
+    let explicit = dir.join("explicit.kon");
+    fs::write(
+        &explicit,
+        "mod std;\nuse std::math::max_i32 as max_i32;\nfn main() -> i32 { max_i32(1, 2) }\n",
+    )
+    .unwrap();
+    let p3 = konlina_syntax::load_program_with_config(&explicit, &cfg).unwrap();
+    assert!(p3.items.iter().any(|i| matches!(
+        i,
+        Item::Mod(m) if m.name == "std" && !m.external && !m.items.is_empty()
+    )));
+
+    // 显式指定无效 std 目录应报错
+    let bad = konlina_syntax::LoaderConfig { std_dir: Some(dir.join("missing_std")) };
+    let err = konlina_syntax::load_program_with_config(&explicit, &bad).unwrap_err();
+    assert!(err.message.contains("mod.kon"), "{}", err.message);
+    let _ = fs::remove_dir_all(&dir);
+}

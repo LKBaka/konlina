@@ -3,19 +3,23 @@
 //! 默认把 `.kon` 源码编译并链接为原生可执行文件；
 //! `--emit-obj` 只产出目标文件，`--check` 只做类型检查，`--tokens` 只输出词法单元。
 
-use konlinac::{build_executable_file, compile_file_object};
+use konlinac::{
+    build_executable_file_with_config, check_file_with_config, compile_file_object_with_config,
+};
 use konlina_syntax::lexer::Lexer;
+use konlina_syntax::LoaderConfig;
 use std::process;
 use std::{env, fs, path::PathBuf};
 
 fn usage() {
     eprintln!(
-        "用法: konlinac <file.kon> [-o <输出>] [--emit-obj] [--check] [--tokens]\n\
+        "用法: konlinac <file.kon> [-o <输出>] [--emit-obj] [--check] [--tokens] [--std <目录>]\n\
          \n\
          \x20 -o <path>     指定输出路径（默认：当前目录下 <文件名>.exe）\n\
          \x20 --emit-obj    只生成目标文件（不链接）\n\
          \x20 --tokens      仅输出词法单元，不做语法分析\n\
          \x20 --check       降级为 HIR 并运行 HM 类型推导\n\
+         \x20 --std <dir>   指定 Konlina 标准库目录（含 mod.kon）\n\
          \x20 --help        显示帮助"
     );
 }
@@ -34,6 +38,7 @@ fn main() {
 
     let mut out_path: Option<PathBuf> = None;
     let mut source: Option<String> = None;
+    let mut std_dir: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -43,6 +48,15 @@ fn main() {
                 Some(v) => out_path = Some(PathBuf::from(v)),
                 None => {
                     eprintln!("-o 需要一个输出路径");
+                    process::exit(1);
+                }
+            }
+        } else if a == "--std" {
+            i += 1;
+            match args.get(i) {
+                Some(v) => std_dir = Some(PathBuf::from(v)),
+                None => {
+                    eprintln!("--std 需要一个标准库目录");
                     process::exit(1);
                 }
             }
@@ -62,6 +76,7 @@ fn main() {
         usage();
         process::exit(1);
     };
+    let loader_cfg = LoaderConfig { std_dir };
 
     let src = match fs::read_to_string(&path) {
         Ok(s) => s,
@@ -87,7 +102,7 @@ fn main() {
     }
 
     if do_check {
-        match konlinac::check_file(std::path::Path::new(&path)) {
+        match check_file_with_config(std::path::Path::new(&path), &loader_cfg) {
             Ok(checked) => {
                 for w in &checked.warnings {
                     eprintln!("{}", w);
@@ -112,7 +127,7 @@ fn main() {
 
     if emit_obj {
         let out = out_path.unwrap_or_else(|| PathBuf::from(format!("{}.o", stem)));
-        match compile_file_object(std::path::Path::new(&path)) {
+        match compile_file_object_with_config(std::path::Path::new(&path), &loader_cfg) {
             Ok(obj) => {
                 if let Err(e) = fs::write(&out, obj) {
                     eprintln!("无法写入 {}: {}", out.display(), e);
@@ -137,7 +152,7 @@ fn main() {
         }
     });
 
-    match build_executable_file(std::path::Path::new(&path), &out) {
+    match build_executable_file_with_config(std::path::Path::new(&path), &out, &loader_cfg) {
         Ok(()) => println!("已生成可执行文件 {}", out.display()),
         Err(e) => {
             eprintln!("{}", e);

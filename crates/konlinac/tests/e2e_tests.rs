@@ -511,3 +511,82 @@ fn main() -> i32 {
     assert_eq!(out, "13\n3\n1024\n", "默认系统 C 库调用输出不符");
     assert_eq!(code, 0);
 }
+
+fn workspace_std_dir() -> std::path::PathBuf {
+    // crates/konlinac → 仓库根 std/
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../std")
+}
+
+#[test]
+fn stdlib_modules_compile_and_run() {
+    let dir = unique_dir("stdlib");
+    let main_path = dir.join("main.kon");
+    fs::write(
+        &main_path,
+        r#"
+use std::math::abs_i32 as abs;
+use std::math::clamp_i32;
+use std::string::concat3;
+use std::fs::read;
+use std::json::Json;
+
+fn main() -> i32 {
+    print(abs(-42)); print("\n");
+    print(clamp_i32(15, 0, 10)); print("\n");
+    print(concat3("kon", "li", "na")); print("\n");
+    match read("x.txt") {
+        Ok(s) => { print(s); print("|\n"); },
+        Err(_) => { print("read-err\n"); },
+    }
+    match Json::parse("raw") {
+        Ok(j) => { print(j.raw); print("\n"); },
+        Err(_) => { print("json-err\n"); },
+    }
+    0
+}
+"#,
+    )
+    .unwrap();
+    let exe = dir.join("prog.exe");
+    let cfg = konlina_syntax::LoaderConfig { std_dir: Some(workspace_std_dir()) };
+    konlinac::build_executable_file_with_config(&main_path, &exe, &cfg)
+        .unwrap_or_else(|e| panic!("build failed: {}", e));
+    let out = run_exe(&exe);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout, "42\n10\nkonlina\n|\nraw\n", "std 模块输出不符");
+    assert_eq!(out.status.code(), Some(0));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_std_flag_checks_program_using_stdlib() {
+    let dir = unique_dir("stdcli");
+    let main_path = dir.join("main.kon");
+    fs::write(
+        &main_path,
+        "use std::math::abs_i32 as abs;\nfn main() -> i32 { abs(-5) }\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_konlinac"))
+        .arg("--check")
+        .arg("--std")
+        .arg(workspace_std_dir())
+        .arg(&main_path)
+        .output()
+        .expect("无法启动 konlinac");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("类型检查通过"), "{}", stdout);
+    assert!(stdout.contains("std::math::abs_i32"), "{}", stdout);
+
+    let bad = Command::new(env!("CARGO_BIN_EXE_konlinac"))
+        .arg("--check")
+        .arg("--std")
+        .arg(dir.join("no_std"))
+        .arg(&main_path)
+        .output()
+        .expect("无法启动 konlinac");
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("mod.kon"));
+    let _ = fs::remove_dir_all(&dir);
+}

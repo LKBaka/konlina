@@ -6,7 +6,7 @@ pub mod link;
 
 use konlina_mir::lower_module;
 use konlina_syntax::ast::Program;
-use konlina_syntax::{load_program, parse_with_recovery};
+use konlina_syntax::{load_program_with_config, parse_with_recovery, LoaderConfig};
 use konlina_typeck::{check_annotated, lower_program, CheckedProgram};
 use std::path::{Path, PathBuf};
 
@@ -65,9 +65,18 @@ pub fn compile_object(src: &str) -> Result<Vec<u8>, String> {
 
 /// 从入口文件编译成目标文件字节（支持 `mod foo;` 外部模块文件定位）。
 pub fn compile_file_object(path: &Path) -> Result<Vec<u8>, String> {
+    compile_file_object_with_config(path, &LoaderConfig::default())
+}
+
+/// 带显式标准库配置（`--std` / `LoaderConfig`）编译入口文件。
+pub fn compile_file_object_with_config(
+    path: &Path,
+    config: &LoaderConfig,
+) -> Result<Vec<u8>, String> {
     let p: PathBuf = path.to_path_buf();
+    let cfg = config.clone();
     run_on_big_stack(move || {
-        let program = load_program(&p).map_err(|e| e.to_string())?;
+        let program = load_program_with_config(&p, &cfg).map_err(|e| e.to_string())?;
         compile_program_object(&program)
     })
 }
@@ -83,9 +92,18 @@ pub fn check_source(src: &str) -> Result<CheckedProgram, String> {
 
 /// 对入口文件（含模块）做完整类型检查。
 pub fn check_file(path: &Path) -> Result<CheckedProgram, String> {
+    check_file_with_config(path, &LoaderConfig::default())
+}
+
+/// 带显式标准库配置的类型检查。
+pub fn check_file_with_config(
+    path: &Path,
+    config: &LoaderConfig,
+) -> Result<CheckedProgram, String> {
     let p: PathBuf = path.to_path_buf();
+    let cfg = config.clone();
     run_on_big_stack(move || {
-        let program = load_program(&p).map_err(|e| e.to_string())?;
+        let program = load_program_with_config(&p, &cfg).map_err(|e| e.to_string())?;
         check_program(&program)
     })
 }
@@ -98,6 +116,15 @@ pub fn build_executable(src: &str, out: &Path) -> Result<(), String> {
 
 /// 从入口文件编译并链接出可执行文件（支持外部模块文件）。
 pub fn build_executable_file(path: &Path, out: &Path) -> Result<(), String> {
-    let obj = compile_file_object(path)?;
+    build_executable_file_with_config(path, out, &LoaderConfig::default())
+}
+
+/// 带显式标准库配置编译并链接可执行文件。
+pub fn build_executable_file_with_config(
+    path: &Path,
+    out: &Path,
+    config: &LoaderConfig,
+) -> Result<(), String> {
+    let obj = compile_file_object_with_config(path, config)?;
     link::link_executable(&obj, out)
 }

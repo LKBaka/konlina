@@ -1,0 +1,10 @@
+// 标准库：JSON 接口占位（待实现真实解析）。
+pub struct Json {
+    raw: String,
+}
+
+impl Json {
+    pub fn parse(text: String) -> Result<Json, Error> {
+        Ok(Json { raw: text })
+    }
+}

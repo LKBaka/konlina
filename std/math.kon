@@ -1,0 +1,16 @@
+// 标准库：整数数学辅助。
+pub fn abs_i32(x: i32) -> i32 {
+    if x < 0 { -x } else { x }
+}
+
+pub fn min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+pub fn max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+pub fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo { lo } else { if x > hi { hi } else { x } }
+}
