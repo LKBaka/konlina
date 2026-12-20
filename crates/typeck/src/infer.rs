@@ -256,39 +256,8 @@ impl Inferencer {
             "print".into(),
             Scheme { vars: vec![0], ty: Ty::Fun(vec![t], Box::new(Ty::unit())) },
         );
-        // 内建枚举 Option / Result
-        self.register_enum(
-            "Option",
-            &["T".to_string()],
-            vec![
-                VariantDecl {
-                    name: "Some".into(),
-                    tuple_fields: vec![HType::Var("T".into())],
-                    named_fields: vec![],
-                },
-                VariantDecl {
-                    name: "None".into(),
-                    tuple_fields: vec![],
-                    named_fields: vec![],
-                },
-            ],
-        );
-        self.register_enum(
-            "Result",
-            &["T".to_string(), "E".to_string()],
-            vec![
-                VariantDecl {
-                    name: "Ok".into(),
-                    tuple_fields: vec![HType::Var("T".into())],
-                    named_fields: vec![],
-                },
-                VariantDecl {
-                    name: "Err".into(),
-                    tuple_fields: vec![HType::Var("E".into())],
-                    named_fields: vec![],
-                },
-            ],
-        );
+        // `Option` / `Result` 已迁到 std::option / std::result，作为普通泛型枚举
+        // 随标准库 HIR 注册；裸构造器名 `Some/None/Ok/Err` 由前端路径规范化映射。
     }
 
     fn register_enum(&mut self, name: &str, generics: &[String], variants: Vec<VariantDecl>) {
@@ -1440,7 +1409,7 @@ impl Inferencer {
             }
             Ty::Ref(inner) | Ty::Nullable(inner) => self.satisfies(inner, tr),
             Ty::App(name, args) => {
-                if name == "List" || name == "Option" || name == "Result" {
+                if name == "List" || self.enum_defs.contains_key(name) {
                     return args.iter().all(|a| self.satisfies(a, tr));
                 }
                 if self
@@ -1763,7 +1732,7 @@ impl Inferencer {
             BinOp::Coalesce => {
                 let t = self.fresh_ty();
                 let su1 = unify(&a, &Ty::Nullable(Box::new(t.clone())))
-                    .or_else(|_| unify(&a, &Ty::App("Option".into(), vec![t.clone()])))
+                    .or_else(|_| unify(&a, &Ty::App("std::option::Option".into(), vec![t.clone()])))
                     .map_err(|e| InferError::Unify(e, span))?;
                 let su2 = unify(&b.apply(&su1), &t.apply(&su1))
                     .map_err(|e| InferError::Unify(e, span))?;
@@ -1782,8 +1751,8 @@ impl Inferencer {
     fn infer_try(&mut self, sub: Subst, t: Ty, span: Span) -> IResult<(Subst, Ty)> {
         let a = self.fresh_ty();
         let e = self.fresh_ty();
-        let result = Ty::App("Result".into(), vec![a.clone(), e]);
-        let option = Ty::App("Option".into(), vec![a.clone()]);
+        let result = Ty::App("std::result::Result".into(), vec![a.clone(), e]);
+        let option = Ty::App("std::option::Option".into(), vec![a.clone()]);
         let su = unify(&t, &result)
             .or_else(|_| unify(&t, &option))
             .map_err(|err| InferError::Unify(err, span))?;

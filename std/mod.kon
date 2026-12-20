@@ -1,6 +1,8 @@
 // Konlina 标准库根模块。
 // 通过 `use std::...` 自动加载，或显式 `mod std;`；搜索路径由 --std / KONLINA_STD / 仓库 std/ 提供。
 pub mod math;
+pub mod option;
+pub mod result;
 pub mod string;
 pub mod fs;
 pub mod json;

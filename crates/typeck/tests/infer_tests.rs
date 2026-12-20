@@ -2,7 +2,7 @@ use konlina_syntax::parse;
 use konlina_typeck::{check, lower_program, unify, Scheme, Ty, TyVar};
 
 fn infer(src: &str) -> Vec<konlina_typeck::CheckedFunction> {
-    let program = parse(src).unwrap_or_else(|e| panic!("parse failed: {}", e));
+    let program = with_std(parse(src).unwrap_or_else(|e| panic!("parse failed: {}", e)));
     let hir = lower_program(&program).unwrap_or_else(|e| panic!("lower failed: {}", e.message));
     check(&hir).unwrap_or_else(|e| panic!("infer failed: {:?}", e))
 }
@@ -190,7 +190,7 @@ fn never_arm_joins_with_value_arm() {
 #[test]
 fn checks_tour_program_end_to_end() {
     let src = include_str!("../../../examples/tour.kon");
-    let program = parse(src).unwrap_or_else(|e| panic!("parse failed: {}", e));
+    let program = with_std(parse(src).unwrap_or_else(|e| panic!("parse failed: {}", e)));
     let hir = lower_program(&program).unwrap_or_else(|e| panic!("lower failed: {}", e.message));
     let checked = check(&hir).unwrap_or_else(|e| panic!("infer failed: {:?}", e));
     assert!(!checked.is_empty());
@@ -241,4 +241,14 @@ fn infers_raw_pointer_types_deref_and_methods() {
         Ty::Ptr(Box::new(Ty::Con("u8".into())), true),
         "整数可 as 转指针"
     );
+}
+
+/// 注入标准库模块（`Option`/`Result` 等现在由 std 提供）。
+fn with_std(mut program: konlina_syntax::ast::Program) -> konlina_syntax::ast::Program {
+    if let Ok(Some(std_item)) =
+        konlina_syntax::load_std_module(&konlina_syntax::LoaderConfig::default())
+    {
+        program.items.push(std_item);
+    }
+    program
 }

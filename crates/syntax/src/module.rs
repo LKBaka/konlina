@@ -94,7 +94,12 @@ pub fn tokens_need_std(tokens: &[crate::token::Token]) -> bool {
             && w[0].lexeme == "std"
             && w[1].kind == TokenKind::ColonColon
     }) || tokens.iter().any(|t| {
-        t.kind == TokenKind::Str || (t.kind == TokenKind::Ident && t.lexeme == "String")
+        t.kind == TokenKind::Str
+            || (t.kind == TokenKind::Ident
+                && matches!(
+                    t.lexeme.as_str(),
+                    "String" | "Option" | "Some" | "None" | "Result" | "Ok" | "Err"
+                ))
     })
 }
 

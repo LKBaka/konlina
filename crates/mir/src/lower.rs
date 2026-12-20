@@ -277,43 +277,8 @@ impl<'a> ModuleCtx<'a> {
             variants: HashMap::new(),
         };
 
-        // 内建枚举 Option / Result（与类型检查器的变体顺序一致）
-        ctx.add_enum_decl(
-            "Option",
-            EnumDeclM {
-                generics: vec!["T".into()],
-                variants: vec![
-                    VariantDeclM {
-                        name: "Some".into(),
-                        tuple_fields: vec![HType::Var("T".into())],
-                        named_fields: Vec::new(),
-                    },
-                    VariantDeclM {
-                        name: "None".into(),
-                        tuple_fields: Vec::new(),
-                        named_fields: Vec::new(),
-                    },
-                ],
-            },
-        );
-        ctx.add_enum_decl(
-            "Result",
-            EnumDeclM {
-                generics: vec!["T".into(), "E".into()],
-                variants: vec![
-                    VariantDeclM {
-                        name: "Ok".into(),
-                        tuple_fields: vec![HType::Var("T".into())],
-                        named_fields: Vec::new(),
-                    },
-                    VariantDeclM {
-                        name: "Err".into(),
-                        tuple_fields: vec![HType::Var("E".into())],
-                        named_fields: Vec::new(),
-                    },
-                ],
-            },
-        );
+        // `Option` / `Result` 已迁到 std::option / std::result，
+        // 作为普通泛型枚举随标准库 HIR 项在此注册。
 
         for item in &hir.items {
             match item {
@@ -513,7 +478,6 @@ impl<'a> ModuleCtx<'a> {
             Ty::Con(name) => self.con_mir_ty(name, span),
             Ty::App(name, _args) => match name.as_str() {
                 "List" => Ok(MirTy::List),
-                "Option" | "Result" => Ok(MirTy::Enum),
                 n if self.structs.contains_key(n) => Ok(MirTy::Struct),
                 n if self.enums.contains_key(n) => Ok(MirTy::Enum),
                 other => Err(err(

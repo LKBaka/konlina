@@ -9,7 +9,7 @@ fn parse_ok(src: &str) -> konlina_syntax::ast::Program {
 }
 
 fn lower_ok(src: &str) -> HirProgram {
-    let program = parse_ok(src);
+    let program = with_std(parse_ok(src));
     lower_program(&program).unwrap_or_else(|e| panic!("lower failed: {}\nsource:\n{}", e, src))
 }
 
@@ -20,7 +20,7 @@ fn checked_ok(src: &str) -> CheckedProgram {
 
 /// 期望在降级或类型检查阶段失败，返回错误文本。
 fn check_err(src: &str) -> String {
-    let program = parse_ok(src);
+    let program = with_std(parse_ok(src));
     let hir = match lower_program(&program) {
         Ok(h) => h,
         Err(e) => return format!("lower: {}", e.message),
@@ -83,7 +83,11 @@ fn load(text: String) -> Result<Json, Error> {
 }
 "#;
     let checked = checked_ok(src);
-    assert_eq!(checked.functions.len(), 1);
+    // std 模块已注入；顶层用户函数（规范名不含 `::`）应只有 1 个
+    assert_eq!(
+        checked.functions.iter().filter(|f| !f.name.contains("::")).count(),
+        1
+    );
 }
 
 #[test]
@@ -205,7 +209,11 @@ fn non_exhaustive_option_bool_nested_and_guards() {
     let msg = check_err(
         "fn f(o: Option<Option<i32>>) -> i32 { match o { Some(Some(x)) => x, None => 0 } }",
     );
-    assert!(msg.contains("Option::Some(Option::None)"), "{}", msg);
+    assert!(
+        msg.contains("std::option::Option::Some(std::option::Option::None)"),
+        "{}",
+        msg
+    );
 
     // 带守卫的分支不构成覆盖
     let msg = check_err("fn f(b: bool) -> i32 { match b { true if true => 1, false => 0 } }");
@@ -440,4 +448,14 @@ fn check_annotated_backfills_hir_types() {
     assert_eq!(checked.expr_types.get(&f.body.id), Some(&Ty::int()));
     // 普通 check() 不修改 HIR 节点
     assert_eq!(check(&lower_program(&program).unwrap()).unwrap().len(), 1);
+}
+
+/// 注入标准库模块（`Option`/`Result` 等现在由 std 提供）。
+fn with_std(mut program: konlina_syntax::ast::Program) -> konlina_syntax::ast::Program {
+    if let Ok(Some(std_item)) =
+        konlina_syntax::load_std_module(&konlina_syntax::LoaderConfig::default())
+    {
+        program.items.push(std_item);
+    }
+    program
 }

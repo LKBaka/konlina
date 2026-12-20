@@ -79,37 +79,40 @@ fn is_builtin_type(name: &str) -> bool {
             | "Unit"
             | "Never"
             | "List"
-            | "Option"
-            | "Result"
             | "Map"
             | "Future"
             | "Self"
     )
 }
 
-/// 把内建枚举的构造器名规范化为 `Option::Some` 等完整形式。
+/// 把 `Option` / `Result` 的裸构造器名或短类型路径规范化为标准库中的完整规范路径。
+/// `Option` 与 `Result` 现为 `std::option` / `std::result` 中的普通泛型枚举；
+/// 裸名（`Some`、`Ok`、`Option<T>` 等）无需 `use` 即可使用（类似 prelude）。
 fn normalize_builtin_variant_path(path: &[String]) -> Option<Vec<String>> {
-    let (root, variant) = match path {
+    fn std_path(root: &[&str], tail: &str) -> Vec<String> {
+        let mut v: Vec<String> = root.iter().map(|s| s.to_string()).collect();
+        v.extend(tail.split("::").map(|s| s.to_string()));
+        v
+    }
+    const OPTION: [&str; 2] = ["std", "option"];
+    const RESULT: [&str; 2] = ["std", "result"];
+    match path {
         [one] => match one.as_str() {
-            "Some" => ("Option", "Some"),
-            "None" => ("Option", "None"),
-            "Ok" => ("Result", "Ok"),
-            "Err" => ("Result", "Err"),
-            _ => return None,
+            "Some" => Some(std_path(&OPTION, "Option::Some")),
+            "None" => Some(std_path(&OPTION, "Option::None")),
+            "Ok" => Some(std_path(&RESULT, "Result::Ok")),
+            "Err" => Some(std_path(&RESULT, "Result::Err")),
+            "Option" => Some(std_path(&OPTION, "Option")),
+            "Result" => Some(std_path(&RESULT, "Result")),
+            _ => None,
         },
-        [r, v] if r == "Option" || r == "Result" => {
-            let valid = matches!(
-                (r.as_str(), v.as_str()),
-                ("Option", "Some" | "None") | ("Result", "Ok" | "Err")
-            );
-            if !valid {
-                return None;
-            }
-            (r.as_str(), v.as_str())
-        }
-        _ => return None,
-    };
-    Some(vec![root.to_string(), variant.to_string()])
+        [r, v] => match (r.as_str(), v.as_str()) {
+            ("Option", "Some" | "None") => Some(std_path(&OPTION, &format!("Option::{}", v))),
+            ("Result", "Ok" | "Err") => Some(std_path(&RESULT, &format!("Result::{}", v))),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn join_path(module: &[String], name: &str) -> String {
@@ -246,7 +249,9 @@ impl<'a> LowerCtx<'a> {
             ResolveOutcome::NotFound { prefix_resolved: true } => {
                 self.err(format!("类型路径 `{}` 的成员不存在", path.join("::")), span)
             }
-            ResolveOutcome::NotFound { prefix_resolved: false } => Ok(path.to_vec()),
+            ResolveOutcome::NotFound { prefix_resolved: false } => {
+                Ok(normalize_builtin_variant_path(path).unwrap_or_else(|| path.to_vec()))
+            }
         }
     }
 

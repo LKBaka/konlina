@@ -5,7 +5,7 @@ use konlina_syntax::parse;
 use konlina_typeck::{check_detailed, lower_program};
 
 fn mir(src: &str) -> Result<MirModule, konlina_mir::MirError> {
-    let program = parse(src).unwrap_or_else(|e| panic!("parse failed: {}", e));
+    let program = with_std(parse(src).unwrap_or_else(|e| panic!("parse failed: {}", e)));
     let hir = lower_program(&program).unwrap_or_else(|e| panic!("lower failed: {}", e.message));
     let checked = check_detailed(&hir).unwrap_or_else(|e| panic!("typeck failed: {}", e));
     lower_module(&hir, &checked)
@@ -14,8 +14,8 @@ fn mir(src: &str) -> Result<MirModule, konlina_mir::MirError> {
 #[test]
 fn lowers_function_signature_and_arithmetic() {
     let m = mir("fn add(a: i32, b: i32) -> i32 { a + b }").unwrap();
-    assert_eq!(m.functions.len(), 1);
-    let f = &m.functions[0];
+    // 标准库模块已注入，函数按名定位
+    let f = m.functions.iter().find(|f| f.name == "add").unwrap();
     assert_eq!(f.name, "add");
     assert_eq!(f.params.len(), 2);
     assert_eq!(f.ret, MirTy::I32);
@@ -398,4 +398,14 @@ fn main() -> i32 {
         )),
         "is_null 应降级为 PtrIsNull"
     );
+}
+
+/// 注入标准库模块（`Option`/`Result` 等现在由 std 提供）。
+fn with_std(mut program: konlina_syntax::ast::Program) -> konlina_syntax::ast::Program {
+    if let Ok(Some(std_item)) =
+        konlina_syntax::load_std_module(&konlina_syntax::LoaderConfig::default())
+    {
+        program.items.push(std_item);
+    }
+    program
 }
