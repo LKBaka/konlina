@@ -325,3 +325,27 @@ fn reports_parse_error_with_span() {
     assert!(err.span.line >= 1);
     assert!(!err.message.is_empty());
 }
+
+#[test]
+fn parses_tuple_patterns_in_match() {
+    let f = first_fn(
+        "fn f(t: (i32, bool)) -> i32 { match t { (a, true) => a, (b, _) => -b } }",
+    );
+    let Stmt::Expr { expr, .. } = &f.body.stmts[0] else {
+        panic!("expected expression statement");
+    };
+    let ExprKind::Match { arms, .. } = &expr.kind else {
+        panic!("expected match expression");
+    };
+    assert_eq!(arms.len(), 2);
+    let PatternKind::Tuple(elems) = &arms[0].pattern.kind else {
+        panic!("expected tuple pattern, got {:?}", arms[0].pattern.kind);
+    };
+    assert_eq!(elems.len(), 2);
+    assert!(matches!(elems[0].kind, PatternKind::Binding(ref n) if n == "a"));
+    assert!(matches!(elems[1].kind, PatternKind::Literal(Literal::Bool(true))));
+    let PatternKind::Tuple(elems2) = &arms[1].pattern.kind else {
+        panic!("expected tuple pattern");
+    };
+    assert!(matches!(elems2[1].kind, PatternKind::Wildcard));
+}

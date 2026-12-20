@@ -102,9 +102,9 @@ fn print_lowers_to_runtime_call() {
 }
 
 #[test]
-fn rejects_unsupported_types_with_span() {
-    let err = mir("fn main() -> i32 { let t = (1, 2); 0 }").unwrap_err();
-    assert!(err.message.contains("不支持类型"), "{}", err.message);
+fn rejects_scalar_reference_with_span() {
+    let err = mir("fn main() -> i32 { let x = 1; let r = &x; 0 }").unwrap_err();
+    assert!(err.message.contains("标量引用"), "{}", err.message);
     assert!(err.span.line >= 1);
 }
 
@@ -130,9 +130,99 @@ fn string_ops_and_gc_builtins_lower_to_runtime_calls() {
 }
 
 #[test]
-fn rejects_struct_literal() {
-    let err = mir("struct P { x: i32 }\nfn main() -> i32 { let p = P { x: 1 }; 0 }").unwrap_err();
-    assert!(err.message.contains("代码生成尚不支持"), "{}", err.message);
+fn lowers_struct_literal_field_access_and_cow_write() {
+    let src = "struct P { x: i32, y: i32 }\nfn main() -> i32 { let p = P { y: 2, x: 1 }; let v = p.y; p.x = 5; v }";
+    let m = mir(src).unwrap();
+    let f = &m.functions[0];
+    let stmts: Vec<&MirStmt> = f.blocks.iter().flat_map(|b| b.stmts.iter()).collect();
+    assert!(
+        stmts.iter().any(|s| matches!(
+            s,
+            MirStmt::Assign { value: MirRvalue::Alloc { kind: 2, fields, .. }, .. } if fields.len() == 2
+        )),
+        "结构体字面量应降级为 Alloc(kind=2, 2 字段)"
+    );
+    assert!(
+        stmts.iter().any(|s| matches!(
+            s,
+            MirStmt::Assign { value: MirRvalue::FieldGet { offset: 24, ty: MirTy::I32, .. }, .. }
+        )),
+        "p.y 应读取字段偏移 24"
+    );
+    assert!(
+        stmts.iter().any(|s| matches!(
+            s,
+            MirStmt::CowFieldSet { offset: 16, ty: MirTy::I32, .. }
+        )),
+        "值语义字段赋值应走 CoW 克隆"
+    );
+}
+
+#[test]
+fn lowers_enum_variants_list_tuple_and_patterns() {
+    let src = r#"
+enum Shape { Circle(f64), Rect { w: f64, h: f64 }, Empty }
+fn main() -> i32 {
+    let c = Shape::Circle(2.0);
+    let r = Shape::Rect { w: 3.0, h: 4.0 };
+    let e = Shape::Empty;
+    let l = [1, 2, 3];
+    let first = l[0];
+    l[1] = 9;
+    let t = (1, true);
+    match c { Shape::Circle(rad) => print(rad), Shape::Rect { w, h } => print(w + h), Shape::Empty => print(0.0) }
+    match r { Shape::Circle(rad) => print(rad), Shape::Rect { w, h } => print(w + h), Shape::Empty => print(0.0) }
+    match e { Shape::Circle(rad) => print(rad), Shape::Rect { w, h } => print(w + h), Shape::Empty => print(0.0) }
+    match t { (a, b) => print(a) }
+    match l { _ => print(len(l)) }
+    first
+}
+"#;
+    let m = mir(src).unwrap();
+    let f = &m.functions[0];
+    let stmts: Vec<&MirStmt> = f.blocks.iter().flat_map(|b| b.stmts.iter()).collect();
+    let alloc_kinds: Vec<i64> = stmts
+        .iter()
+        .filter_map(|s| match s {
+            MirStmt::Assign { value: MirRvalue::Alloc { kind, .. }, .. } => Some(*kind),
+            _ => None,
+        })
+        .collect();
+    assert!(alloc_kinds.contains(&3), "{:?}", alloc_kinds);
+    assert!(alloc_kinds.contains(&4), "{:?}", alloc_kinds);
+    assert!(alloc_kinds.contains(&5), "{:?}", alloc_kinds);
+    assert!(stmts.iter().any(|s| matches!(
+        s,
+        MirStmt::Assign { value: MirRvalue::ListGet { elem_ty: MirTy::I32, .. }, .. }
+    )));
+    assert!(stmts.iter().any(|s| matches!(
+        s,
+        MirStmt::ListSet { cow: true, elem_ty: MirTy::I32, .. }
+    )));
+    assert!(stmts.iter().any(|s| matches!(
+        s,
+        MirStmt::Assign { value: MirRvalue::EnumTag { .. }, .. }
+    )));
+}
+
+#[test]
+fn reference_param_writes_through_without_cow() {
+    let src = r#"
+struct P { x: i32 }
+fn bump(p: &P) { p.x = p.x + 1; }
+fn main() -> i32 { let p = P { x: 1 }; bump(&p); p.x }
+"#;
+    let m = mir(src).unwrap();
+    let bump = m.functions.iter().find(|f| f.name == "bump").unwrap();
+    let stmts: Vec<&MirStmt> = bump.blocks.iter().flat_map(|b| b.stmts.iter()).collect();
+    assert!(
+        stmts.iter().any(|s| matches!(s, MirStmt::FieldSet { offset: 16, ty: MirTy::I32, .. })),
+        "通过 &T 的字段写入应直接 FieldSet"
+    );
+    assert!(
+        !stmts.iter().any(|s| matches!(s, MirStmt::CowFieldSet { .. })),
+        "引用参数不应触发 CoW 克隆"
+    );
 }
 
 #[test]

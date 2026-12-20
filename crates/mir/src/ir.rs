@@ -28,6 +28,8 @@ pub enum MirTy {
     Struct,
     /// 枚举堆对象指针（偏移 16 为 tag，偏移 24 起为字段槽）。
     Enum,
+    /// 元组堆对象指针（载荷为 8 字节元素槽，偏移 16 起）。
+    Tuple,
 }
 
 /// 常量操作数。
@@ -122,6 +124,23 @@ pub enum MirStmt {
         offset: u32,
         ty: MirTy,
         value: MirOperand,
+    },
+    /// 直接字段赋值（不克隆）：用于通过 `&T` 共享引用写入。
+    FieldSet {
+        slot: LocalId,
+        offset: u32,
+        ty: MirTy,
+        value: MirOperand,
+    },
+    /// 列表元素赋值：`slot[index] = value`。
+    /// `cow = true` 时先克隆 `slot` 指向的对象并写回槽位（值语义写时复制），
+    /// 否则直接写入共享对象（通过 `&T` 引用写入）。
+    ListSet {
+        slot: LocalId,
+        index: MirOperand,
+        elem_ty: MirTy,
+        value: MirOperand,
+        cow: bool,
     },
 }
 

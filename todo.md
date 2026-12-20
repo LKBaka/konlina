@@ -17,10 +17,10 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 | `crates/runtime` | `konlina-runtime` | 静态内嵌运行时（首版：标量打印、sqrt） |
 | `crates/konlinac` | `konlinac` | 编译器驱动 + 流水线库：默认编译链接为 exe |
 
-当前可编译的语言子集（标量核心）：`i32/i64/f64/bool/char/Unit`、函数（含递归）、`let`/赋值、算术/比较/逻辑（含短路）、`if/else`、`while`/`loop`/`break`/`continue`、字面量/`|`/守卫/绑定 `match`、`print(...)`、`sqrt(...)`、`return`。
+当前可编译的语言子集：`i32/i64/f64/bool/char/Unit`、String、struct、enum（含 Option/Result）、List、元组、`&T`（堆对象引用）；函数/方法（含递归）、`let`/赋值、算术/比较/逻辑（含短路）、`if/else`、`while`/`loop`/`break`/`continue`、结构体/枚举/元组/List/字符串字面量模式 `match`（含嵌套模式、守卫、or-pattern）、`print(...)`（标量与 String）、`sqrt`、`len(List/String)`、`gc_collect`/`gc_live`、`return`。
 `konlinac examples/demo.kon -o demo.exe` 产出可运行原生 exe（约 170KB，链接 Rust 运行时后单文件）。
 
-测试基线：`cargo test --workspace` 92 项全过（9 lexer + 13 parser + 7 module + 19 infer + 19 semantic + 11 mir + 10 e2e + 3 runtime GC + 1 doc），`cargo check --workspace --all-targets` 无警告。
+测试基线：`cargo test --workspace` 97 项全过（9 lexer + 13 parser + 7 module + 19 infer + 19 semantic + 14 mir + 12 e2e + 3 runtime GC + 1 doc），`cargo check --workspace --all-targets` 无警告。
 
 ---
 
@@ -60,7 +60,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - [x] 从 `konlinac` 产出可执行文件（rustc 入口 shim + `konlina-runtime` rlib 链接，单文件 exe）
 - [x] String 堆对象代码生成：字面量经运行时分配、`+` 拼接、`==`/`!=` 内容比较、打印（对象由 GC 托管）
 - [x] 复合类型后端布局与指令：`MirTy::{Str,List,Struct,Enum}` 统一指针；Alloc（16 字节头 + 8 字节槽）/ FieldGet / ListGet / EnumTag / CowFieldSet 的 Cranelift 代码生成
-- [ ] struct/enum/List/元组与 `&T` 引用语义的 MIR 降级（构造字面量、字段读写、索引、模式解构）
+- [x] struct/enum/List/元组与 `&T` 引用语义的 MIR 降级：结构体/具名变体/元组/List 字面量构造、字段读、字段写（值语义 CoW / 引用直写、含嵌套字段逐级 CoW）、List 下标读写、枚举 tag 与嵌套模式解构、泛型结构体/枚举字段按表达式具体类型解析、元组模式解析
 - [ ] 泛型函数单态化（当前泛型函数跳过生成，调用处给诊断）
 - [ ] 闭包与函数值（当前不支持）
 - [ ] `?` / `??` / `?.` 与 `Result`/`Option` 的代码生成
@@ -76,7 +76,8 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - [x] 写时复制运行时与指令原语：`konlina_rt_cow_clone`（对象字节克隆）、MIR `CowFieldSet`、codegen 写前克隆并写回变量槽
 - [ ] 引用计数 + 共享判定：当前写点保守地一律克隆（语义正确，未省拷贝）；需精确引用计数/栈映射后只对共享对象复制，并在 MIR 暴露字段/集合写点
 - [x] 堆对象运行时（首版）：`konlina_rt_alloc`、String（字面量/拼接/相等/长度/打印）、`gc_collect` / `gc_live` 内建
-- [ ] struct/enum/List 运行时操作与语言层构造/字段/索引/模式解构
+- [x] struct/enum/List 语言层构造/字段/索引/模式解构（复用通用堆分配；String 拼接/相等/长度/打印已有）
+- [ ] 复合类型运行时增强：复合值打印、`List.map/sum`、列表边界检查与更多运行时辅助
 - [ ] 体积目标：总 exe ≤5MB，核心运行时 1–3MB（当前 demo exe ≈170KB，Release 构建可进一步压缩）
 - [ ] FFI：外部函数声明与调用，配合非移动 GC 保证指针稳定
 - [ ] 独立分发：`konlinac` 不再依赖宿主 `rustc` 做最终链接（直接调 `rust-lld`/`link.exe` + 系统 CRT）
@@ -99,10 +100,10 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 
 ## 近期优先级建议
 
-1. **堆对象续作**：把 MIR 降级接到 struct/enum/List 的 Alloc/FieldGet/ListGet/EnumTag/CowFieldSet，开放字段赋值与枚举 `match` 解构；随后把保守 GC 换成精确栈映射 + 分代 + 引用计数型 CoW
-2. **泛型单态化**：按调用点具体类型生成 `fn name$T` 实例，打通 `max/identity` 等
-3. **闭包与函数值**：闭包转换 + 统一调用约定（与堆对象/GC 根报告一起设计）
-4. **错误处理糖**：`?` / `??` / `?.` 在 MIR 层展开为分支与提前返回
+1. **泛型单态化**：按调用点具体类型生成 `fn name$T` 实例，打通 `max/identity` 等（复合类型 MIR 已打通）
+2. **错误处理糖**：`?` / `??` / `?.` 在 MIR 层展开为分支与提前返回（Option/Result 布局已就绪）
+3. **闭包与函数值**：闭包转换 + 统一调用约定（与 GC 根报告一起设计）
+4. **精确 GC**：把保守栈扫描换成精确栈映射 + 分代 + 引用计数型 CoW（当前写点一律克隆）
 5. **独立链接**：`konlinac` 直接调用平台链接器（`rust-lld` / `link.exe`），不依赖宿主 rustc
 6. 工具链：`konfmt`、LSP、CI
 
@@ -147,4 +148,18 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - 对象操作：`konlina_rt_alloc`、`str_from_lit`、`str_print`、`str_concat`、`str_eq`、`str_len`、`cow_clone`。
 - 语言/后端：`String + String` 拼接、`==`/`!=` 内容比较（类型层放宽 `Num` 约束仅对 String）、字符串字面量走 `MirRvalue::StrLit` → 运行时分配；`gc_collect()` / `gc_live()` 内建；`MirTy::{Str,List,Struct,Enum}` 均为 I64 指针；codegen 已实现 Alloc/FieldGet/ListGet/EnumTag/CowFieldSet/StrLit 及新运行时调用表。
 - 验证：runtime 3 项 GC/字符串/CoW 单测（不可达回收、栈引用保活、concat/eq/clone）；mir 11 项（新增 String/GC 降级测试）；e2e 新增原生 exe 测试：`hello world` 拼接、内容比较、循环分配 300 次后 `gc_collect` 对象存活完好、输出 `live<1000=true`。
-- 尚未接线：struct/enum/List 的 MIR 降级（后端指令已就绪）；CoW 写点（CowFieldSet）需字段赋值降级；精确栈映射/分代/引用计数优化留待后续。
+- 尚未接线（首轮时）：struct/enum/List 的 MIR 降级与字段赋值 CoW 写点——已由下方「复合类型 MIR / 值语义」补齐；精确栈映射/分代/引用计数优化仍留待后续。
+
+
+---
+
+## 复合类型 MIR / 值语义（2026-12-20 晚续）
+
+- **对象布局**：struct = 头 16 字节 + 字段槽（16 + i*8）；enum = tag（偏移 16，第一个槽）+ 字段槽（24 + i*8）；List = 头 16 字节 + 元素槽（16 + i*8，aux 存长度）；元组 = 头 16 + 元素槽（16 + i*8，Alloc kind=5）。
+- **MIR/后端新增**：`MirTy::Tuple`；`MirStmt::FieldSet`（无克隆写，用于 `&T`）；`MirStmt::ListSet { cow }`（List 元素写，`cow=true` 先克隆对象并回写槽）；codegen 均已实现。
+- **HIR→MIR**：ModuleCtx 从 HIR 建立 struct/enum/变体布局（含内建 Option/Result，变体 tag 顺序与 typeck 一致）与 `HType→Ty` 具体化（支持泛型字段按表达式类型实参替换）；结构体/元组/List/枚举变体字面量降级为 `Alloc`；字段读 `FieldGet`、List 下标读 `ListGet`、枚举 `EnumTag`。
+- **模式匹配**：`lower_pattern_test` 统一处理 wildcard/bind/字面量（含 String 内容比较经 `str_eq`）/元组/枚举变体（tag 测试 + 字段递归）/具名变体/结构体/Ref/or-pattern（无绑定的字面量、单元变体等可组合），守卫在绑定后的成功块判断；`pat_is_irrefutable` 会区分结构体与具名枚举变体（避免具名变体被误判不可反驳而吞掉后续分支）。为此在 `syntax::parser` 补了 `(a, b)` 元组模式解析（typeck 早先已有 Tuple 模式检查与穷尽性支持）。
+- **赋值**：`Var = expr`、单层字段（值语义 `CowFieldSet`，被引用/别名局部 `FieldSet`）、嵌套字段 `a.b.c = v` 沿路径逐级 `cow_clone` 并回写指针（引用根本身不克隆、直接写共享对象）、List 下标赋值 `ListSet`。通过 `&T` 的字段写为共享原地修改；`&x` 预扫描标记别名局部，别名局部按值复制时（let/传参/写字段）会主动 `cow_clone` 以避免别名原地写入影响值副本。
+- **方法**：`p.method(args)` 解析为 `Target::method` 函数调用（接收者作为首参）；内建 `String.len()`、`List.len()`、`f64.sqrt()` 与自由函数 `len(List/String)` 已接线（List.len 读头 aux 偏移 8）。
+- **边界**：泛型函数仍跳过生成；闭包/`?`/`??`/`?.`/cast/await 仍给带 span 诊断；复合值 `print` 暂报不支持；含绑定的 or-pattern 暂不支持；标量引用 `&i32` 不支持（仅堆对象引用）。
+- **验证**：全 workspace 97 项测试通过、无警告；e2e 原生 exe 综合测试覆盖 struct CoW 隔离、嵌套字段写、`&Point` 原地修改、enum 匹配/嵌套模式、Option、List 读写与 CoW、元组匹配、String 字段、200 次循环分配后 GC 存活正常。

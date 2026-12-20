@@ -76,7 +76,7 @@ fn cl_ty(t: MirTy) -> Option<Type> {
         MirTy::Char => Some(types::I32),
         MirTy::Unit => None,
         // 堆对象统一为指针
-        MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum => Some(types::I64),
+        MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum | MirTy::Tuple => Some(types::I64),
     }
 }
 
@@ -290,7 +290,13 @@ fn collect_strings_stmt(stmt: &MirStmt, out: &mut Vec<String>) {
                 collect_strings_operand(a, out);
             }
         }
-        MirStmt::CowFieldSet { value, .. } => collect_strings_operand(value, out),
+        MirStmt::CowFieldSet { value, .. } | MirStmt::FieldSet { value, .. } => {
+            collect_strings_operand(value, out)
+        }
+        MirStmt::ListSet { index, value, .. } => {
+            collect_strings_operand(index, out);
+            collect_strings_operand(value, out);
+        }
     }
 }
 
@@ -367,6 +373,45 @@ impl<'a> BodyGen<'a> {
                 let val = self.value(value, *ty);
                 if cl_ty(*ty).is_some() {
                     self.b.ins().store(MemFlags::new(), val, newp, Offset32::new(*offset as i32));
+                }
+                Ok(())
+            }
+            MirStmt::FieldSet { slot, offset, ty, value } => {
+                let base = self.b.use_var(self.vars[*slot as usize]);
+                let val = self.value(value, *ty);
+                if cl_ty(*ty).is_some() {
+                    self.b.ins().store(
+                        MemFlags::new(),
+                        val,
+                        base,
+                        Offset32::new(*offset as i32),
+                    );
+                }
+                Ok(())
+            }
+            MirStmt::ListSet { slot, index, elem_ty, value, cow } => {
+                let cur = self.b.use_var(self.vars[*slot as usize]);
+                let base = if *cow {
+                    let newp = self
+                        .invoke("konlina_rt_cow_clone", &[cur])?
+                        .ok_or_else(|| CodegenError::new("cow_clone 未返回对象"))?;
+                    self.b.def_var(self.vars[*slot as usize], newp);
+                    newp
+                } else {
+                    cur
+                };
+                if cl_ty(*elem_ty).is_some() {
+                    let idx = self.value(index, MirTy::I32);
+                    let idx64 = self.b.ins().uextend(types::I64, idx);
+                    let off = self.b.ins().ishl_imm(idx64, 3);
+                    let addr = self.b.ins().iadd(base, off);
+                    let val = self.value(value, *elem_ty);
+                    self.b.ins().store(
+                        MemFlags::new(),
+                        val,
+                        addr,
+                        Offset32::new(16),
+                    );
                 }
                 Ok(())
             }
@@ -543,7 +588,7 @@ impl<'a> BodyGen<'a> {
                 }
             },
             MirTy::Unit => Err(CodegenError::new("Unit 不支持二元运算")),
-            MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum => {
+            MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum | MirTy::Tuple => {
                 Err(CodegenError::new("复合类型应通过运行时调用完成二元运算"))
             }
         }

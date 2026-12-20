@@ -1382,6 +1382,22 @@ impl Parser {
                 self.advance();
                 Pattern { kind: PatternKind::Wildcard, span: start }
             }
+            TokenKind::LParen => {
+                // 元组模式：`(a, b)` / `(1, x)` / `()`。
+                self.advance();
+                let mut elems = Vec::new();
+                while !self.check(TokenKind::RParen) && !self.check(TokenKind::Eof) {
+                    elems.push(self.parse_pattern()?);
+                    if !self.eat(TokenKind::Comma) {
+                        break;
+                    }
+                }
+                let end = self.expect(TokenKind::RParen)?.span;
+                Pattern {
+                    kind: PatternKind::Tuple(elems),
+                    span: Span::join(start, end),
+                }
+            }
             TokenKind::Int | TokenKind::Float | TokenKind::Str | TokenKind::Char => {
                 self.advance();
                 let lit = match tok.kind {

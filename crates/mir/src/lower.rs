@@ -1,7 +1,11 @@
 //! HIR → MIR 降级。
 //!
 //! 输入是 HIR（名字已解析）与类型检查产物（`CheckedProgram`，含每个表达式/绑定的最终类型）。
-//! 输出是标量 MIR：复合类型（struct/enum/String 值/集合/闭包）当前会给出带 span 的诊断。
+//! 输出是显式控制流 MIR：
+//! - 标量走 SSA 局部变量；
+//! - struct / enum / List / 元组 / String 统一是 GC 堆对象指针（`MirTy` 中的复合变体）；
+//! - 值语义的字段/下标写入经 `CowFieldSet` / `ListSet { cow: true }` 写时复制；
+//! - 通过 `&T` 引用写入走 `FieldSet` / `ListSet { cow: false }` 直接共享修改。
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -9,8 +13,8 @@ use std::fmt;
 use konlina_syntax::ast::{BinOp, Literal, UnOp};
 use konlina_syntax::token::Span;
 use konlina_typeck::{
-    Bind, CheckedFunction, CheckedProgram, HirExpr, HirExprKind, HirFunction, HirItem, HirPat,
-    HirPatKind, HirProgram, Resolved, Ty,
+    CheckedFunction, CheckedProgram, HType, HirArm, HirExpr, HirExprKind, HirFunction,
+    HirItem, HirPat, HirPatKind, HirProgram, Resolved, Ty,
 };
 
 use crate::ir::*;
@@ -35,16 +39,227 @@ fn err(message: impl Into<String>, span: Span) -> MirError {
     MirError { message: message.into(), span }
 }
 
+// ======================================================================
+// 声明表与类型映射
+// ======================================================================
+
 #[derive(Debug, Clone)]
 struct FnSig {
     params: Vec<MirTy>,
     ret: MirTy,
+    param_tys: Vec<Ty>,
 }
 
-/// 把 `Ty` 映射到后端支持的标量机器类型。
-fn mir_ty(ty: &Ty, span: Span) -> MResult<MirTy> {
+#[derive(Debug, Clone)]
+struct StructDecl {
+    generics: Vec<String>,
+    fields: Vec<(String, HType)>,
+}
+
+#[derive(Debug, Clone)]
+struct VariantDeclM {
+    name: String,
+    tuple_fields: Vec<HType>,
+    named_fields: Vec<(String, HType)>,
+}
+
+#[derive(Debug, Clone)]
+struct EnumDeclM {
+    generics: Vec<String>,
+    variants: Vec<VariantDeclM>,
+}
+
+/// 变体规范键 `Enum::Variant` 对应的布局信息。
+#[derive(Debug, Clone)]
+struct VariantRef {
+    enum_name: String,
+    tag: usize,
+    tuple_fields: Vec<HType>,
+    named_fields: Vec<(String, HType)>,
+}
+
+struct ModuleCtx<'a> {
+    checked: &'a CheckedProgram,
+    sigs: HashMap<String, FnSig>,
+    generic_fns: HashSet<String>,
+    structs: HashMap<String, StructDecl>,
+    enums: HashMap<String, EnumDeclM>,
+    variants: HashMap<String, VariantRef>,
+}
+
+/// 去掉 `&` / `T?` / 约束外壳。
+fn strip_refs_ty(ty: &Ty) -> &Ty {
     match ty {
-        Ty::Con(name) => match name.as_str() {
+        Ty::Ref(inner) | Ty::Nullable(inner) | Ty::Constrained(inner, _) => strip_refs_ty(inner),
+        other => other,
+    }
+}
+
+/// 复合类型的机器表示（均为 GC 堆对象指针）。
+fn is_composite_mir(m: MirTy) -> bool {
+    matches!(
+        m,
+        MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum | MirTy::Tuple
+    )
+}
+
+fn is_unit_ty(ty: &Ty) -> bool {
+    match ty {
+        Ty::Never => true,
+        Ty::Con(n) => n == "Unit" || n == "Never",
+        Ty::Tuple(v) => v.is_empty(),
+        Ty::Constrained(inner, _) => is_unit_ty(inner),
+        _ => false,
+    }
+}
+
+fn generics_map(generics: &[String], args: &[Ty], span: Span) -> MResult<HashMap<String, Ty>> {
+    if args.len() != generics.len() {
+        return Err(err(
+            format!(
+                "泛型实参个数不匹配：期待 {}，实际 {}",
+                generics.len(),
+                args.len()
+            ),
+            span,
+        ));
+    }
+    Ok(generics
+        .iter()
+        .cloned()
+        .zip(args.iter().cloned())
+        .collect())
+}
+
+impl<'a> ModuleCtx<'a> {
+    fn new(hir: &HirProgram, checked: &'a CheckedProgram) -> MResult<Self> {
+        let mut ctx = Self {
+            checked,
+            sigs: HashMap::new(),
+            generic_fns: HashSet::new(),
+            structs: HashMap::new(),
+            enums: HashMap::new(),
+            variants: HashMap::new(),
+        };
+
+        // 内建枚举 Option / Result（与类型检查器的变体顺序一致）
+        ctx.add_enum_decl(
+            "Option",
+            EnumDeclM {
+                generics: vec!["T".into()],
+                variants: vec![
+                    VariantDeclM {
+                        name: "Some".into(),
+                        tuple_fields: vec![HType::Var("T".into())],
+                        named_fields: Vec::new(),
+                    },
+                    VariantDeclM {
+                        name: "None".into(),
+                        tuple_fields: Vec::new(),
+                        named_fields: Vec::new(),
+                    },
+                ],
+            },
+        );
+        ctx.add_enum_decl(
+            "Result",
+            EnumDeclM {
+                generics: vec!["T".into(), "E".into()],
+                variants: vec![
+                    VariantDeclM {
+                        name: "Ok".into(),
+                        tuple_fields: vec![HType::Var("T".into())],
+                        named_fields: Vec::new(),
+                    },
+                    VariantDeclM {
+                        name: "Err".into(),
+                        tuple_fields: vec![HType::Var("E".into())],
+                        named_fields: Vec::new(),
+                    },
+                ],
+            },
+        );
+
+        for item in &hir.items {
+            match item {
+                HirItem::Struct(s) => {
+                    ctx.structs.insert(
+                        s.name.clone(),
+                        StructDecl {
+                            generics: s.generics.clone(),
+                            fields: s.fields.clone(),
+                        },
+                    );
+                }
+                HirItem::Enum(e) => {
+                    let variants = e
+                        .variants
+                        .iter()
+                        .map(|v| VariantDeclM {
+                            name: v.name.clone(),
+                            tuple_fields: v.fields.clone(),
+                            named_fields: v.named_fields.clone(),
+                        })
+                        .collect();
+                    ctx.add_enum_decl(
+                        &e.name,
+                        EnumDeclM { generics: e.generics.clone(), variants },
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        // 函数签名（泛型函数暂不生成代码，调用处会诊断）
+        let mut checked_by_name: HashMap<&str, &CheckedFunction> = HashMap::new();
+        for cf in &checked.functions {
+            checked_by_name.insert(cf.name.as_str(), cf);
+        }
+        for item in &hir.items {
+            if let HirItem::Function(f) = item {
+                if !f.generics.is_empty() {
+                    ctx.generic_fns.insert(f.name.clone());
+                    continue;
+                }
+                let cf = checked_by_name.get(f.name.as_str()).ok_or_else(|| {
+                    err(format!("内部错误：函数 `{}` 缺少类型检查结果", f.name), f.span)
+                })?;
+                let mut params = Vec::with_capacity(cf.params.len());
+                for t in &cf.params {
+                    params.push(ctx.mir_ty(t, f.span)?);
+                }
+                let ret = ctx.mir_ty(&cf.ret, f.span)?;
+                ctx.sigs.insert(
+                    f.name.clone(),
+                    FnSig {
+                        params,
+                        ret,
+                        param_tys: cf.params.clone(),
+                    },
+                );
+            }
+        }
+        Ok(ctx)
+    }
+
+    fn add_enum_decl(&mut self, name: &str, decl: EnumDeclM) {
+        for (tag, v) in decl.variants.iter().enumerate() {
+            let key = format!("{}::{}", name, v.name);
+            self.variants.insert(
+                key,
+                VariantRef {
+                    enum_name: name.to_string(),
+                    tag,
+                    tuple_fields: v.tuple_fields.clone(),
+                    named_fields: v.named_fields.clone(),
+                },
+            );
+        }
+        self.enums.insert(name.to_string(), decl);
+    }
+
+    fn con_mir_ty(&self, name: &str, span: Span) -> MResult<MirTy> {
+        match name {
             "i8" | "i16" | "i32" | "u8" | "u16" | "u32" => Ok(MirTy::I32),
             "i64" | "u64" => Ok(MirTy::I64),
             "f32" | "f64" => Ok(MirTy::F64),
@@ -52,57 +267,193 @@ fn mir_ty(ty: &Ty, span: Span) -> MResult<MirTy> {
             "char" => Ok(MirTy::Char),
             "Unit" | "Never" => Ok(MirTy::Unit),
             "String" => Ok(MirTy::Str),
+            n if self.structs.contains_key(n) => Ok(MirTy::Struct),
+            n if self.enums.contains_key(n) => Ok(MirTy::Enum),
             other => Err(err(
-                format!("代码生成尚不支持类型 `{}`（当前只支持标量类型）", other),
+                format!("代码生成尚不支持类型 `{}`", other),
                 span,
             )),
-        },
-        Ty::Tuple(elems) if elems.is_empty() => Ok(MirTy::Unit),
-        Ty::Never => Ok(MirTy::Unit),
-        Ty::Constrained(inner, _) => mir_ty(inner, span),
-        Ty::Var(v) => Err(err(
-            format!("无法确定表达式类型（未求解的类型变量 ?{}）", v),
-            span,
-        )),
-        other => Err(err(
-            format!("代码生成尚不支持类型 {:?}（当前只支持标量类型）", other),
-            span,
-        )),
+        }
+    }
+
+    /// 语义类型 → 后端机器类型。
+    fn mir_ty(&self, ty: &Ty, span: Span) -> MResult<MirTy> {
+        match ty {
+            Ty::Constrained(inner, _) => self.mir_ty(inner, span),
+            Ty::Ref(inner) => {
+                let m = self.mir_ty(inner, span)?;
+                if is_composite_mir(m) {
+                    Ok(m)
+                } else {
+                    Err(err(
+                        "代码生成暂不支持标量引用 `&T`（当前仅支持引用堆对象）",
+                        span,
+                    ))
+                }
+            }
+            Ty::Nullable(_) => Err(err("代码生成暂不支持可空类型 `T?`", span)),
+            Ty::Con(name) => self.con_mir_ty(name, span),
+            Ty::App(name, _args) => match name.as_str() {
+                "List" => Ok(MirTy::List),
+                "Option" | "Result" => Ok(MirTy::Enum),
+                n if self.structs.contains_key(n) => Ok(MirTy::Struct),
+                n if self.enums.contains_key(n) => Ok(MirTy::Enum),
+                other => Err(err(
+                    format!("代码生成尚不支持类型 `{}`", other),
+                    span,
+                )),
+            },
+            Ty::Tuple(elems) => {
+                if elems.is_empty() {
+                    Ok(MirTy::Unit)
+                } else {
+                    Ok(MirTy::Tuple)
+                }
+            }
+            Ty::Never => Ok(MirTy::Unit),
+            Ty::Var(v) => Err(err(
+                format!("无法确定表达式类型（未求解的类型变量 ?{}）", v),
+                span,
+            )),
+            Ty::Rigid(v) => Err(err(
+                format!("代码生成不支持未单态化的泛型参数（?{}）", v),
+                span,
+            )),
+            Ty::Fun(..) => Err(err("代码生成尚不支持函数值", span)),
+            Ty::Error => Err(err("内部错误：类型检查失败的表达式进入代码生成", span)),
+        }
+    }
+
+    /// 把源码位置上的 `HType` 解析为语义 `Ty`（用具体泛型实参替换类型参数）。
+    fn resolve_htype(&self, h: &HType, vars: &HashMap<String, Ty>) -> Ty {
+        match h {
+            HType::Named { path, args } => {
+                let name = path.join("::");
+                if args.is_empty() {
+                    if let Some(t) = vars.get(&name) {
+                        return t.clone();
+                    }
+                }
+                let args: Vec<Ty> = args
+                    .iter()
+                    .map(|a| self.resolve_htype(a, vars))
+                    .collect();
+                match name.as_str() {
+                    "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32"
+                    | "f64" | "bool" | "char" | "String" | "Unit" | "Error" => Ty::Con(name),
+                    _ => Ty::App(name, args),
+                }
+            }
+            HType::Ref(inner) => Ty::Ref(Box::new(self.resolve_htype(inner, vars))),
+            HType::Nullable(inner) => Ty::Nullable(Box::new(self.resolve_htype(inner, vars))),
+            HType::Tuple(elems) => {
+                Ty::Tuple(elems.iter().map(|e| self.resolve_htype(e, vars)).collect())
+            }
+            HType::Slice(inner) | HType::Array(inner) => {
+                Ty::App("List".into(), vec![self.resolve_htype(inner, vars)])
+            }
+            HType::Fn { params, ret } => Ty::Fun(
+                params.iter().map(|p| self.resolve_htype(p, vars)).collect(),
+                Box::new(self.resolve_htype(ret, vars)),
+            ),
+            HType::Never => Ty::Never,
+            HType::Infer => Ty::Error,
+            HType::Var(name) => vars
+                .get(name)
+                .cloned()
+                .unwrap_or(Ty::Var(0)),
+        }
+    }
+
+    fn enum_concrete_args(
+        &self,
+        enum_name: &str,
+        generics: &[String],
+        ty: &Ty,
+        span: Span,
+    ) -> MResult<Vec<Ty>> {
+        match strip_refs_ty(ty) {
+            Ty::App(n, args) if n == enum_name => {
+                if args.len() != generics.len() {
+                    return Err(err(
+                        format!(
+                            "枚举 `{}` 泛型实参个数不匹配：期待 {}，实际 {}",
+                            enum_name,
+                            generics.len(),
+                            args.len()
+                        ),
+                        span,
+                    ));
+                }
+                Ok(args.clone())
+            }
+            Ty::Con(n) if n == enum_name && generics.is_empty() => Ok(Vec::new()),
+            _ => Err(err(
+                format!("期望枚举类型 `{}`", enum_name),
+                span,
+            )),
+        }
+    }
+
+    /// 解析变体的具体字段类型（tuple_fields, named_fields）。
+    fn variant_concrete(
+        &self,
+        vref: &VariantRef,
+        scrut_ty: &Ty,
+        span: Span,
+    ) -> MResult<(Vec<Ty>, Vec<(String, Ty)>)> {
+        let decl = self
+            .enums
+            .get(&vref.enum_name)
+            .ok_or_else(|| err(format!("未知枚举 `{}`", vref.enum_name), span))?;
+        let args = self.enum_concrete_args(&vref.enum_name, &decl.generics, scrut_ty, span)?;
+        let vars = generics_map(&decl.generics, &args, span)?;
+        let tuple_fields = vref
+            .tuple_fields
+            .iter()
+            .map(|h| self.resolve_htype(h, &vars))
+            .collect();
+        let named_fields = vref
+            .named_fields
+            .iter()
+            .map(|(n, h)| (n.clone(), self.resolve_htype(h, &vars)))
+            .collect();
+        Ok((tuple_fields, named_fields))
+    }
+
+    fn struct_field(
+        &self,
+        struct_name: &str,
+        field: &str,
+        args: &[Ty],
+        span: Span,
+    ) -> MResult<(usize, Ty)> {
+        let decl = self
+            .structs
+            .get(struct_name)
+            .ok_or_else(|| err(format!("未知结构体 `{}`", struct_name), span))?;
+        let idx = decl
+            .fields
+            .iter()
+            .position(|(n, _)| n == field)
+            .ok_or_else(|| {
+                err(
+                    format!("结构体 `{}` 没有字段 `{}`", struct_name, field),
+                    span,
+                )
+            })?;
+        let vars = generics_map(&decl.generics, args, span)?;
+        let fty = self.resolve_htype(&decl.fields[idx].1, &vars);
+        Ok((idx, fty))
     }
 }
 
 /// 把整个程序降级为 MIR；泛型函数暂不生成代码（调用处会报错）。
 pub fn lower_module(hir: &HirProgram, checked: &CheckedProgram) -> MResult<MirModule> {
+    let ctx = ModuleCtx::new(hir, checked)?;
     let mut checked_by_name: HashMap<&str, &CheckedFunction> = HashMap::new();
     for cf in &checked.functions {
         checked_by_name.insert(cf.name.as_str(), cf);
-    }
-
-    let mut ctx = ModuleCtx {
-        checked,
-        sigs: HashMap::new(),
-        generic_fns: HashSet::new(),
-        fn_spans: HashMap::new(),
-    };
-
-    for item in &hir.items {
-        if let HirItem::Function(f) = item {
-            ctx.fn_spans.insert(f.name.clone(), f.span);
-            if !f.generics.is_empty() {
-                ctx.generic_fns.insert(f.name.clone());
-                continue;
-            }
-            let cf = checked_by_name.get(f.name.as_str()).ok_or_else(|| {
-                err(format!("内部错误：函数 `{}` 缺少类型检查结果", f.name), f.span)
-            })?;
-            let params = cf
-                .params
-                .iter()
-                .map(|t| mir_ty(t, f.span))
-                .collect::<MResult<Vec<_>>>()?;
-            let ret = mir_ty(&cf.ret, f.span)?;
-            ctx.sigs.insert(f.name.clone(), FnSig { params, ret });
-        }
     }
 
     let mut functions = Vec::new();
@@ -117,15 +468,7 @@ pub fn lower_module(hir: &HirProgram, checked: &CheckedProgram) -> MResult<MirMo
             functions.push(lower_function(f, cf, &ctx)?);
         }
     }
-
     Ok(MirModule { functions })
-}
-
-struct ModuleCtx<'a> {
-    checked: &'a CheckedProgram,
-    sigs: HashMap<String, FnSig>,
-    generic_fns: HashSet<String>,
-    fn_spans: HashMap<String, Span>,
 }
 
 struct LoopCtx {
@@ -140,6 +483,10 @@ struct FnLower<'a> {
     blocks: Vec<MirBlock>,
     cur: Option<BlockId>,
     bind_map: HashMap<u32, LocalId>,
+    /// 通过 `&T` 共享引用访问（或曾被取引用）的局部变量：写入时不克隆。
+    alias_locals: HashSet<LocalId>,
+    /// 函数体内被 `&x` 取过引用的绑定 id（预先扫描）。
+    borrowed_binds: HashSet<u32>,
     loops: Vec<LoopCtx>,
 }
 
@@ -177,9 +524,12 @@ impl<'a> FnLower<'a> {
     }
 
     fn expr_ty(&self, e: &HirExpr) -> MResult<Ty> {
-        self.ctx.checked.expr_types.get(&e.id).cloned().ok_or_else(|| {
-            err("内部错误：表达式缺少类型标注", e.span)
-        })
+        self.ctx
+            .checked
+            .expr_types
+            .get(&e.id)
+            .cloned()
+            .ok_or_else(|| err("内部错误：表达式缺少类型标注", e.span))
     }
 
     fn bind_ty(&self, id: u32, span: Span) -> MResult<Ty> {
@@ -198,6 +548,104 @@ impl<'a> FnLower<'a> {
             .ok_or_else(|| err("内部错误：局部变量未分配 MIR 槽位", span))
     }
 
+    fn field_get(&mut self, base: &MirOperand, ty: MirTy, offset: u32) -> MirOperand {
+        if ty == MirTy::Unit {
+            return MirOperand::Const(MirConst::Unit);
+        }
+        let d = self.temp(ty);
+        self.emit_stmt(MirStmt::Assign {
+            dest: d,
+            value: MirRvalue::FieldGet {
+                base: base.clone(),
+                ty,
+                offset,
+            },
+        });
+        MirOperand::Copy(d)
+    }
+
+    fn emit_alloc(
+        &mut self,
+        kind: i64,
+        aux: i64,
+        fields: Vec<(MirTy, MirOperand)>,
+        result_ty: MirTy,
+    ) -> LocalId {
+        let d = self.temp(result_ty);
+        self.emit_stmt(MirStmt::Assign {
+            dest: d,
+            value: MirRvalue::Alloc { kind, aux, fields },
+        });
+        d
+    }
+
+    fn raw_call(&mut self, func: &str, args: Vec<MirOperand>, ret: Option<MirTy>) -> MirOperand {
+        match ret {
+            Some(rt) => {
+                let d = self.temp(rt);
+                self.emit_stmt(MirStmt::Assign {
+                    dest: d,
+                    value: MirRvalue::Call { func: func.to_string(), args },
+                });
+                MirOperand::Copy(d)
+            }
+            None => {
+                self.emit_stmt(MirStmt::Call { func: func.to_string(), args });
+                MirOperand::Const(MirConst::Unit)
+            }
+        }
+    }
+
+    fn finish_call(&mut self, func: &str, sig: &FnSig, args: Vec<MirOperand>) -> MirOperand {
+        if sig.ret == MirTy::Unit {
+            self.emit_stmt(MirStmt::Call { func: func.to_string(), args });
+            MirOperand::Const(MirConst::Unit)
+        } else {
+            let d = self.temp(sig.ret);
+            self.emit_stmt(MirStmt::Assign {
+                dest: d,
+                value: MirRvalue::Call { func: func.to_string(), args },
+            });
+            MirOperand::Copy(d)
+        }
+    }
+
+    /// 值语义拷贝：从「被借用的别名局部」按值复制复合对象时立即克隆，避免别名原地写入波及副本。
+    fn maybe_clone_copy(
+        &mut self,
+        op: MirOperand,
+        mir: MirTy,
+        src_expr: &HirExpr,
+        dest_ty: &Ty,
+    ) -> MResult<MirOperand> {
+        if matches!(dest_ty, Ty::Ref(_)) || !is_composite_mir(mir) {
+            return Ok(op);
+        }
+        if let HirExprKind::Var(Resolved::Local(id)) = &src_expr.kind {
+            if let Some(lid) = self.bind_map.get(id).copied() {
+                if self.alias_locals.contains(&lid) {
+                    return Ok(self.raw_call("konlina_rt_cow_clone", vec![op], Some(mir)));
+                }
+            }
+        }
+        Ok(op)
+    }
+
+    fn lower_one_arg(
+        &mut self,
+        arg: &HirExpr,
+        pty: &Ty,
+        pm: MirTy,
+    ) -> MResult<Option<MirOperand>> {
+        let op = self.lower_expr(arg)?;
+        let op = self.maybe_clone_copy(op, pm, arg, pty)?;
+        if pm == MirTy::Unit {
+            Ok(None)
+        } else {
+            Ok(Some(op))
+        }
+    }
+
     // ------------------------------------------------------------------
     // 表达式降级
     // ------------------------------------------------------------------
@@ -213,13 +661,13 @@ impl<'a> FnLower<'a> {
 
             HirExprKind::Lit(lit) => {
                 if let Literal::Str(s) = lit {
-                    // 字符串字面量在运行时分配为堆对象（GC 管理）
-                    let dest = self.temp(MirTy::Str);
+                    // 字符串字面量在运行时分配为 String 堆对象（GC 管理）
+                    let d = self.temp(MirTy::Str);
                     self.emit_stmt(MirStmt::Assign {
-                        dest,
+                        dest: d,
                         value: MirRvalue::StrLit { value: s.clone() },
                     });
-                    return Ok(MirOperand::Copy(dest));
+                    return Ok(MirOperand::Copy(d));
                 }
                 Ok(MirOperand::Const(match lit {
                     Literal::Int(v) => MirConst::Int(*v),
@@ -234,13 +682,32 @@ impl<'a> FnLower<'a> {
                 Ok(MirOperand::Copy(self.lookup_local(*id, span)?))
             }
 
-            HirExprKind::Var(Resolved::Global(path)) => Err(err(
-                format!(
-                    "代码生成暂不支持把全局符号 `{}` 当作值使用",
-                    path.join("::")
-                ),
-                span,
-            )),
+            HirExprKind::Var(Resolved::Global(path)) => {
+                let key = path.join("::");
+                // 单元枚举变体构造（如 `Shape::Empty`、`None`）
+                if let Some(vref) = self.ctx.variants.get(&key).cloned() {
+                    if !vref.tuple_fields.is_empty() || !vref.named_fields.is_empty() {
+                        return Err(err(
+                            format!("枚举变体 `{}` 需要构造参数", key),
+                            span,
+                        ));
+                    }
+                    let d = self.emit_alloc(
+                        3,
+                        vref.tag as i64,
+                        vec![(
+                            MirTy::I64,
+                            MirOperand::Const(MirConst::Int(vref.tag as i64)),
+                        )],
+                        MirTy::Enum,
+                    );
+                    return Ok(MirOperand::Copy(d));
+                }
+                Err(err(
+                    format!("代码生成暂不支持把全局符号 `{}` 当作值使用", key),
+                    span,
+                ))
+            }
 
             HirExprKind::Var(Resolved::External(path)) => Err(err(
                 format!("代码生成暂不支持外部库符号 `{}`", path.join("::")),
@@ -257,19 +724,24 @@ impl<'a> FnLower<'a> {
 
             HirExprKind::Let { bind, value, body, .. } => {
                 let bty = self.bind_ty(bind.id, span)?;
-                let local_ty = mir_ty(&bty, bind.span)?;
+                let local_ty = self.ctx.mir_ty(&bty, bind.span)?;
                 let op = self.lower_expr(value)?;
-                if local_ty == MirTy::Unit {
-                    // 无值绑定（如被丢弃的语句）：只保留求值副作用。
-                    return self.lower_expr(body);
-                }
+                let op = self.maybe_clone_copy(op, local_ty, value, &bty)?;
                 let lid = self.new_local(&bind.name, local_ty);
-                self.emit_stmt(MirStmt::Assign { dest: lid, value: MirRvalue::Use(op) });
+                self.emit_stmt(MirStmt::Assign {
+                    dest: lid,
+                    value: MirRvalue::Use(op),
+                });
                 self.bind_map.insert(bind.id, lid);
+                if matches!(bty, Ty::Ref(_)) || self.borrowed_binds.contains(&bind.id) {
+                    self.alias_locals.insert(lid);
+                }
                 self.lower_expr(body)
             }
 
-            HirExprKind::If { cond, then, els } => self.lower_if(e, cond, then, els.as_deref()),
+            HirExprKind::If { cond, then, els } => {
+                self.lower_if(e, cond, then, els.as_deref())
+            }
 
             HirExprKind::Match { scrutinee, arms } => self.lower_match(e, scrutinee, arms),
 
@@ -278,6 +750,63 @@ impl<'a> FnLower<'a> {
             HirExprKind::Unary { op, expr: inner } => self.lower_unary(e, op, inner),
 
             HirExprKind::Call { callee, args } => self.lower_call(e, callee, args),
+
+            HirExprKind::Field { base, name, safe } => {
+                if *safe {
+                    return Err(err("代码生成暂不支持 `?.` 安全调用", span));
+                }
+                let bty = self.expr_ty(base)?;
+                let bare = strip_refs_ty(&bty).clone();
+                let (idx, fty) = match &bare {
+                    Ty::App(struct_name, args) if self.ctx.structs.contains_key(struct_name) => {
+                        self.ctx.struct_field(struct_name, name, args, span)?
+                    }
+                    _ => {
+                        return Err(err(
+                            format!(
+                                "代码生成暂不支持在类型 {:?} 上访问字段 `{}`",
+                                bare, name
+                            ),
+                            span,
+                        ))
+                    }
+                };
+                let fm = self.ctx.mir_ty(&fty, span)?;
+                let bop = self.lower_expr(base)?;
+                Ok(self.field_get(&bop, fm, (16 + idx * 8) as u32))
+            }
+
+            HirExprKind::Index { base, index } => {
+                let bty = self.expr_ty(base)?;
+                let bare = strip_refs_ty(&bty).clone();
+                let elem_ty = match &bare {
+                    Ty::App(n, a) if n == "List" => {
+                        a.first().cloned().unwrap_or(Ty::Error)
+                    }
+                    _ => {
+                        return Err(err(
+                            "代码生成只支持对 `List` 使用下标访问",
+                            span,
+                        ))
+                    }
+                };
+                let em = self.ctx.mir_ty(&elem_ty, span)?;
+                let bop = self.lower_expr(base)?;
+                let iop = self.lower_expr(index)?;
+                if em == MirTy::Unit {
+                    return Ok(MirOperand::Const(MirConst::Unit));
+                }
+                let d = self.temp(em);
+                self.emit_stmt(MirStmt::Assign {
+                    dest: d,
+                    value: MirRvalue::ListGet {
+                        base: bop,
+                        index: iop,
+                        elem_ty: em,
+                    },
+                });
+                Ok(MirOperand::Copy(d))
+            }
 
             HirExprKind::Return(value) => {
                 match value {
@@ -295,24 +824,137 @@ impl<'a> FnLower<'a> {
 
             HirExprKind::Loop(body) => self.lower_loop(body),
 
-            HirExprKind::Tuple(items) if items.is_empty() => Ok(MirOperand::Const(MirConst::Unit)),
+            HirExprKind::Tuple(items) => {
+                if items.is_empty() {
+                    return Ok(MirOperand::Const(MirConst::Unit));
+                }
+                let ty = self.expr_ty(e)?;
+                let elems = match strip_refs_ty(&ty) {
+                    Ty::Tuple(es) => es.clone(),
+                    _ => Vec::new(),
+                };
+                let mut fs = Vec::with_capacity(items.len());
+                for (i, it) in items.iter().enumerate() {
+                    let ety = elems.get(i).cloned().unwrap_or(Ty::Error);
+                    let op = self.lower_expr(it)?;
+                    let fm = self.ctx.mir_ty(&ety, it.span)?;
+                    fs.push((fm, op));
+                }
+                let d = self.emit_alloc(5, 0, fs, MirTy::Tuple);
+                Ok(MirOperand::Copy(d))
+            }
+
+            HirExprKind::Array(items) => {
+                let ty = self.expr_ty(e)?;
+                let bare = strip_refs_ty(&ty).clone();
+                let elem_ty = match &bare {
+                    Ty::App(n, a) if n == "List" => {
+                        a.first().cloned().unwrap_or(Ty::Error)
+                    }
+                    _ => Ty::Error,
+                };
+                let em = if items.is_empty() {
+                    MirTy::I64
+                } else {
+                    self.ctx.mir_ty(&elem_ty, span)?
+                };
+                let mut fs = Vec::with_capacity(items.len());
+                for it in items {
+                    let op = self.lower_expr(it)?;
+                    fs.push((em, op));
+                }
+                let d = self.emit_alloc(4, items.len() as i64, fs, MirTy::List);
+                Ok(MirOperand::Copy(d))
+            }
+
+            HirExprKind::StructLit { path, fields } => self.lower_struct_lit(e, path, fields),
 
             HirExprKind::Closure { .. } => Err(err("代码生成暂不支持闭包", span)),
-            HirExprKind::Tuple(_) => Err(err("代码生成暂不支持元组值（Unit 除外）", span)),
-            HirExprKind::Array(_) => Err(err("代码生成暂不支持数组/List", span)),
-            HirExprKind::StructLit { path, .. } => Err(err(
-                format!("代码生成暂不支持结构体字面量 `{}`", path.join("::")),
-                span,
-            )),
-            HirExprKind::Field { name, .. } => Err(err(
-                format!("代码生成暂不支持字段/方法访问 `.{}`", name),
-                span,
-            )),
-            HirExprKind::Index { .. } => Err(err("代码生成暂不支持下标访问", span)),
             HirExprKind::Try(_) => Err(err("代码生成暂不支持 `?` 错误传播", span)),
             HirExprKind::Cast { .. } => Err(err("代码生成暂不支持 `as` 类型转换", span)),
             HirExprKind::Await(_) => Err(err("代码生成暂不支持 `await`", span)),
         }
+    }
+
+    fn lower_struct_lit(
+        &mut self,
+        e: &HirExpr,
+        path: &[String],
+        fields: &[(String, HirExpr)],
+    ) -> MResult<MirOperand> {
+        let span = e.span;
+        let key = path.join("::");
+        let ty = self.expr_ty(e)?;
+
+        // 具名字段枚举变体：`Shape::Rect { w: 1.0, h: 2.0 }`
+        if let Some(vref) = self.ctx.variants.get(&key).cloned() {
+            let (_, named) = self.ctx.variant_concrete(&vref, &ty, span)?;
+            if named.is_empty() {
+                return Err(err(format!("变体 `{}` 没有具名字段", key), span));
+            }
+            let mut evaluated: HashMap<String, (Ty, MirOperand)> = HashMap::new();
+            for (fname, fexpr) in fields {
+                let fty = named
+                    .iter()
+                    .find(|(n, _)| n == fname)
+                    .map(|(_, t)| t.clone())
+                    .ok_or_else(|| {
+                        err(format!("变体 `{}` 没有字段 `{}`", key, fname), span)
+                    })?;
+                let op = self.lower_expr(fexpr)?;
+                evaluated.insert(fname.clone(), (fty, op));
+            }
+            let mut alloc_fields = vec![(
+                MirTy::I64,
+                MirOperand::Const(MirConst::Int(vref.tag as i64)),
+            )];
+            for (fname, fty) in &named {
+                let (_, op) = evaluated
+                    .remove(fname)
+                    .ok_or_else(|| err(format!("变体 `{}` 缺少字段 `{}`", key, fname), span))?;
+                let fm = self.ctx.mir_ty(fty, span)?;
+                alloc_fields.push((fm, op));
+            }
+            let d = self.emit_alloc(3, vref.tag as i64, alloc_fields, MirTy::Enum);
+            return Ok(MirOperand::Copy(d));
+        }
+
+        // 结构体字面量
+        let decl = self
+            .ctx
+            .structs
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| err(format!("未声明的结构体 `{}`", key), span))?;
+        let args = match strip_refs_ty(&ty) {
+            Ty::App(_, a) => a.clone(),
+            Ty::Con(_) => Vec::new(),
+            _ => Vec::new(),
+        };
+        let vars = generics_map(&decl.generics, &args, span)?;
+        let mut slots: Vec<Option<(Ty, MirOperand)>> = vec![None; decl.fields.len()];
+        for (fname, fexpr) in fields {
+            let idx = decl
+                .fields
+                .iter()
+                .position(|(n, _)| n == fname)
+                .ok_or_else(|| {
+                    err(format!("结构体 `{}` 没有字段 `{}`", key, fname), span)
+                })?;
+            let op = self.lower_expr(fexpr)?;
+            let fty = self.ctx.resolve_htype(&decl.fields[idx].1, &vars);
+            slots[idx] = Some((fty, op));
+        }
+        let mut alloc_fields = Vec::with_capacity(decl.fields.len());
+        for (i, (fname, _)) in decl.fields.iter().enumerate() {
+            let (fty, op) = slots[i].take().ok_or_else(|| {
+                err(format!("结构体 `{}` 缺少字段 `{}`", key, fname), span)
+            })?;
+            let fm = self.ctx.mir_ty(&fty, span)?;
+            alloc_fields.push((fm, op));
+        }
+        let d = self.emit_alloc(2, 0, alloc_fields, MirTy::Struct);
+        Ok(MirOperand::Copy(d))
     }
 
     fn lower_if(
@@ -336,7 +978,8 @@ impl<'a> FnLower<'a> {
         let result = if is_unit_ty(&ty) {
             None
         } else {
-            Some((self.temp(mir_ty(&ty, e.span)?), ty))
+            let rmir = self.ctx.mir_ty(&ty, e.span)?;
+            Some((self.temp(rmir), ty))
         };
 
         // then 分支
@@ -401,6 +1044,7 @@ impl<'a> FnLower<'a> {
         if frame.used_break {
             self.cur = Some(after);
         } else {
+            self.blocks[after as usize].term = MirTerminator::Unreachable;
             self.cur = None;
         }
         Ok(MirOperand::Const(MirConst::Unit))
@@ -432,13 +1076,7 @@ impl<'a> FnLower<'a> {
     ) -> MResult<MirOperand> {
         let span = e.span;
         if matches!(op, BinOp::Assign) {
-            let dest = match &lhs.kind {
-                HirExprKind::Var(Resolved::Local(id)) => self.lookup_local(*id, lhs.span)?,
-                _ => return Err(err("赋值目标暂只支持局部变量", span)),
-            };
-            let rv = self.lower_expr(rhs)?;
-            self.emit_stmt(MirStmt::Assign { dest, value: MirRvalue::Use(rv) });
-            return Ok(MirOperand::Const(MirConst::Unit));
+            return self.lower_assign(lhs, rhs, span);
         }
 
         let l = self.lower_expr(lhs)?;
@@ -451,7 +1089,11 @@ impl<'a> FnLower<'a> {
             let short_bb = self.new_block();
             let join_bb = self.new_block();
             let (then_bb, else_bb) = if is_and { (rhs_bb, short_bb) } else { (short_bb, rhs_bb) };
-            self.emit_term(MirTerminator::Branch { cond: l, then_block: then_bb, else_block: else_bb });
+            self.emit_term(MirTerminator::Branch {
+                cond: l,
+                then_block: then_bb,
+                else_block: else_bb,
+            });
             self.cur = Some(short_bb);
             self.emit_stmt(MirStmt::Assign {
                 dest: res,
@@ -460,7 +1102,10 @@ impl<'a> FnLower<'a> {
             self.emit_term(MirTerminator::Goto(join_bb));
             self.cur = Some(rhs_bb);
             let r = self.lower_expr(rhs)?;
-            self.emit_stmt(MirStmt::Assign { dest: res, value: MirRvalue::Use(r) });
+            self.emit_stmt(MirStmt::Assign {
+                dest: res,
+                value: MirRvalue::Use(r),
+            });
             if self.cur.is_some() {
                 self.emit_term(MirTerminator::Goto(join_bb));
             }
@@ -469,31 +1114,19 @@ impl<'a> FnLower<'a> {
         }
 
         let r = self.lower_expr(rhs)?;
-        let operand_ty = mir_ty(&self.expr_ty(lhs)?, lhs.span)?;
+        let lty = self.expr_ty(lhs)?;
+        let operand_ty = self.ctx.mir_ty(&lty, lhs.span)?;
 
         // String 运算走运行时内容操作
         if operand_ty == MirTy::Str {
             return match op {
-                BinOp::Add => {
-                    let res = self.temp(MirTy::Str);
-                    self.emit_stmt(MirStmt::Assign {
-                        dest: res,
-                        value: MirRvalue::Call {
-                            func: "konlina_rt_str_concat".into(),
-                            args: vec![l, r],
-                        },
-                    });
-                    Ok(MirOperand::Copy(res))
-                }
+                BinOp::Add => Ok(self.raw_call(
+                    "konlina_rt_str_concat",
+                    vec![l, r],
+                    Some(MirTy::Str),
+                )),
                 BinOp::Eq | BinOp::Ne => {
-                    let eq = self.temp(MirTy::Bool);
-                    self.emit_stmt(MirStmt::Assign {
-                        dest: eq,
-                        value: MirRvalue::Call {
-                            func: "konlina_rt_str_eq".into(),
-                            args: vec![l, r],
-                        },
-                    });
+                    let eq = self.raw_call("konlina_rt_str_eq", vec![l, r], Some(MirTy::Bool));
                     if matches!(op, BinOp::Ne) {
                         let ne = self.temp(MirTy::Bool);
                         self.emit_stmt(MirStmt::Assign {
@@ -501,12 +1134,12 @@ impl<'a> FnLower<'a> {
                             value: MirRvalue::Unary {
                                 op: MirUnOp::Not,
                                 ty: MirTy::Bool,
-                                operand: MirOperand::Copy(eq),
+                                operand: eq,
                             },
                         });
                         Ok(MirOperand::Copy(ne))
                     } else {
-                        Ok(MirOperand::Copy(eq))
+                        Ok(eq)
                     }
                 }
                 _ => Err(err("String 只支持 `+` 拼接与 `==`/`!=` 比较", span)),
@@ -538,9 +1171,186 @@ impl<'a> FnLower<'a> {
         let res = self.temp(res_ty);
         self.emit_stmt(MirStmt::Assign {
             dest: res,
-            value: MirRvalue::Binary { op: mop, ty: operand_ty, lhs: l, rhs: r },
+            value: MirRvalue::Binary {
+                op: mop,
+                ty: operand_ty,
+                lhs: l,
+                rhs: r,
+            },
         });
         Ok(MirOperand::Copy(res))
+    }
+
+    /// 把 `a.b.c` 形式的左值拆成根局部绑定与逐级字段段（偏移、字段类型、机器类型）。
+    fn field_chain(&self, e: &HirExpr, span: Span) -> MResult<(u32, Vec<(u32, Ty, MirTy)>)> {
+        match &e.kind {
+            HirExprKind::Var(Resolved::Local(id)) => Ok((*id, Vec::new())),
+            HirExprKind::Field { base, name, safe } => {
+                if *safe {
+                    return Err(err("代码生成暂不支持 `?.` 安全调用", span));
+                }
+                let (root, mut segs) = self.field_chain(base, span)?;
+                let bty = self.expr_ty(base)?;
+                let bare = strip_refs_ty(&bty).clone();
+                let (idx, fty) = match &bare {
+                    Ty::App(struct_name, args) if self.ctx.structs.contains_key(struct_name) => {
+                        self.ctx.struct_field(struct_name, name, args, span)?
+                    }
+                    _ => {
+                        return Err(err(
+                            format!(
+                                "代码生成暂不支持在类型 {:?} 上写字段 `{}`",
+                                bare, name
+                            ),
+                            span,
+                        ))
+                    }
+                };
+                let fm = self.ctx.mir_ty(&fty, span)?;
+                segs.push(((16 + idx * 8) as u32, fty, fm));
+                Ok((root, segs))
+            }
+            _ => Err(err(
+                "字段赋值暂只支持以局部变量为基对象",
+                span,
+            )),
+        }
+    }
+
+    fn lower_assign(&mut self, lhs: &HirExpr, rhs: &HirExpr, span: Span) -> MResult<MirOperand> {
+        match &lhs.kind {
+            HirExprKind::Var(Resolved::Local(id)) => {
+                let dest = self.lookup_local(*id, lhs.span)?;
+                let lty = self.expr_ty(lhs)?;
+                let lm = self.ctx.mir_ty(&lty, lhs.span)?;
+                let rv = self.lower_expr(rhs)?;
+                let rv = self.maybe_clone_copy(rv, lm, rhs, &lty)?;
+                self.emit_stmt(MirStmt::Assign {
+                    dest,
+                    value: MirRvalue::Use(rv),
+                });
+                Ok(MirOperand::Const(MirConst::Unit))
+            }
+            HirExprKind::Field { .. } => {
+                let (root_id, segs) = self.field_chain(lhs, span)?;
+                if segs.is_empty() {
+                    return Err(err("字段赋值缺少目标字段", span));
+                }
+                let root_local = self.lookup_local(root_id, lhs.span)?;
+                let last = segs.last().cloned().expect("non-empty checked above");
+                let rhs_op = self.lower_expr(rhs)?;
+                let rhs_op = self.maybe_clone_copy(rhs_op, last.2, rhs, &last.1)?;
+                if segs.len() == 1 {
+                    if self.alias_locals.contains(&root_local) {
+                        self.emit_stmt(MirStmt::FieldSet {
+                            slot: root_local,
+                            offset: last.0,
+                            ty: last.2,
+                            value: rhs_op,
+                        });
+                    } else {
+                        self.emit_stmt(MirStmt::CowFieldSet {
+                            slot: root_local,
+                            offset: last.0,
+                            ty: last.2,
+                            value: rhs_op,
+                        });
+                    }
+                    return Ok(MirOperand::Const(MirConst::Unit));
+                }
+
+                // 嵌套字段写：沿路径逐级克隆对象并回写指针（值语义 CoW）。
+                let mut cur_local = if self.alias_locals.contains(&root_local) {
+                    root_local
+                } else {
+                    let old = MirOperand::Copy(root_local);
+                    let cloned = self.raw_call(
+                        "konlina_rt_cow_clone",
+                        vec![old],
+                        Some(MirTy::Struct),
+                    );
+                    let new_root = match cloned {
+                        MirOperand::Copy(d) => d,
+                        _ => return Err(err("内部错误：cow_clone 未返回对象", span)),
+                    };
+                    self.emit_stmt(MirStmt::Assign {
+                        dest: root_local,
+                        value: MirRvalue::Use(MirOperand::Copy(new_root)),
+                    });
+                    new_root
+                };
+                for seg in &segs[..segs.len() - 1] {
+                    let (offset, _, fm) = *seg;
+                    let child = self.field_get(&MirOperand::Copy(cur_local), fm, offset);
+                    let cloned = self.raw_call(
+                        "konlina_rt_cow_clone",
+                        vec![child],
+                        Some(fm),
+                    );
+                    let new_child = match &cloned {
+                        MirOperand::Copy(d) => *d,
+                        _ => return Err(err("内部错误：cow_clone 未返回对象", span)),
+                    };
+                    self.emit_stmt(MirStmt::FieldSet {
+                        slot: cur_local,
+                        offset,
+                        ty: fm,
+                        value: cloned,
+                    });
+                    cur_local = new_child;
+                }
+                self.emit_stmt(MirStmt::FieldSet {
+                    slot: cur_local,
+                    offset: last.0,
+                    ty: last.2,
+                    value: rhs_op,
+                });
+                Ok(MirOperand::Const(MirConst::Unit))
+            }
+            HirExprKind::Index { base, index } => {
+                let base_local = match &base.kind {
+                    HirExprKind::Var(Resolved::Local(id)) => {
+                        self.lookup_local(*id, base.span)?
+                    }
+                    _ => {
+                        return Err(err(
+                            "下标赋值暂只支持以局部变量为基对象",
+                            span,
+                        ))
+                    }
+                };
+                let bty = self.expr_ty(base)?;
+                let bare = strip_refs_ty(&bty).clone();
+                let elem_ty = match &bare {
+                    Ty::App(n, a) if n == "List" => {
+                        a.first().cloned().unwrap_or(Ty::Error)
+                    }
+                    _ => {
+                        return Err(err(
+                            "代码生成只支持 `List` 的下标赋值",
+                            span,
+                        ))
+                    }
+                };
+                let em = self.ctx.mir_ty(&elem_ty, span)?;
+                let iop = self.lower_expr(index)?;
+                let rhs_op = self.lower_expr(rhs)?;
+                let rhs_op = self.maybe_clone_copy(rhs_op, em, rhs, &elem_ty)?;
+                let cow = !self.alias_locals.contains(&base_local);
+                self.emit_stmt(MirStmt::ListSet {
+                    slot: base_local,
+                    index: iop,
+                    elem_ty: em,
+                    value: rhs_op,
+                    cow,
+                });
+                Ok(MirOperand::Const(MirConst::Unit))
+            }
+            _ => Err(err(
+                "赋值目标暂只支持局部变量、结构体字段或 List 下标",
+                span,
+            )),
+        }
     }
 
     fn lower_unary(&mut self, e: &HirExpr, op: &UnOp, inner: &HirExpr) -> MResult<MirOperand> {
@@ -548,17 +1358,49 @@ impl<'a> FnLower<'a> {
         match op {
             UnOp::Neg | UnOp::Not => {
                 let v = self.lower_expr(inner)?;
-                let operand_ty = mir_ty(&self.expr_ty(inner)?, inner.span)?;
+                let ity = self.expr_ty(inner)?;
+                let operand_ty = self.ctx.mir_ty(&ity, inner.span)?;
                 let mop = if matches!(op, UnOp::Neg) { MirUnOp::Neg } else { MirUnOp::Not };
                 let res = self.temp(operand_ty);
                 self.emit_stmt(MirStmt::Assign {
                     dest: res,
-                    value: MirRvalue::Unary { op: mop, ty: operand_ty, operand: v },
+                    value: MirRvalue::Unary {
+                        op: mop,
+                        ty: operand_ty,
+                        operand: v,
+                    },
                 });
                 Ok(MirOperand::Copy(res))
             }
-            UnOp::Ref => Err(err("代码生成暂不支持借用 `&`", span)),
-            UnOp::Deref => Err(err("代码生成暂不支持解引用 `*`", span)),
+            UnOp::Ref => {
+                // `&T` 与堆对象使用同一指针表示；取引用会把局部标记为别名（写入改为原地修改）。
+                let ity = self.expr_ty(inner)?;
+                let m = self.ctx.mir_ty(&ity, span)?;
+                if !is_composite_mir(m) {
+                    return Err(err(
+                        "代码生成暂不支持标量引用 `&T`（当前仅支持引用堆对象）",
+                        span,
+                    ));
+                }
+                if let HirExprKind::Var(Resolved::Local(id)) = &inner.kind {
+                    if let Some(lid) = self.bind_map.get(id).copied() {
+                        self.alias_locals.insert(lid);
+                    }
+                }
+                self.lower_expr(inner)
+            }
+            UnOp::Deref => {
+                // 解引用得到值语义的共享指针（复合类型）；标量引用暂不支持。
+                let ity = self.expr_ty(inner)?;
+                let m = self.ctx.mir_ty(&ity, span)?;
+                if !is_composite_mir(m) {
+                    return Err(err(
+                        "代码生成暂不支持标量引用解引用",
+                        span,
+                    ));
+                }
+                self.lower_expr(inner)
+            }
             UnOp::Try => Err(err("代码生成暂不支持 `?` 错误传播", span)),
         }
     }
@@ -570,6 +1412,15 @@ impl<'a> FnLower<'a> {
         args: &[HirExpr],
     ) -> MResult<MirOperand> {
         let span = e.span;
+
+        // 方法调用 / 内建方法：`base.name(args...)`
+        if let HirExprKind::Field { base, name, safe } = &callee.kind {
+            if *safe {
+                return Err(err("代码生成暂不支持 `?.` 安全调用", span));
+            }
+            return self.lower_method_call(e, base, name, args, span);
+        }
+
         let path = match &callee.kind {
             HirExprKind::Var(Resolved::Global(path)) => path.clone(),
             HirExprKind::Var(Resolved::External(path)) => {
@@ -578,7 +1429,7 @@ impl<'a> FnLower<'a> {
                     span,
                 ))
             }
-            _ => return Err(err("代码生成暂只支持直接函数调用", span)),
+            _ => return Err(err("代码生成暂只支持直接函数调用与方法调用", span)),
         };
         let name = path.join("::");
 
@@ -593,34 +1444,78 @@ impl<'a> FnLower<'a> {
                 return Err(err("`sqrt` 期待 1 个参数", span));
             }
             let v = self.lower_expr(&args[0])?;
-            let res = self.temp(MirTy::F64);
-            self.emit_stmt(MirStmt::Assign {
-                dest: res,
-                value: MirRvalue::Call { func: "konlina_rt_sqrt".into(), args: vec![v] },
-            });
-            return Ok(MirOperand::Copy(res));
+            return Ok(self.raw_call("konlina_rt_sqrt", vec![v], Some(MirTy::F64)));
+        }
+        if path.len() == 1 && name == "len" {
+            if args.len() != 1 {
+                return Err(err("`len` 期待 1 个参数", span));
+            }
+            let aty = self.expr_ty(&args[0])?;
+            let v = self.lower_expr(&args[0])?;
+            match strip_refs_ty(&aty) {
+                Ty::Con(s) if s == "String" => {
+                    return Ok(self.raw_call("konlina_rt_str_len", vec![v], Some(MirTy::I32)));
+                }
+                Ty::App(n, _) if n == "List" => {
+                    return Ok(self.field_get(&v, MirTy::I32, 8));
+                }
+                _ => return Err(err("`len` 当前只支持 List / String", span)),
+            }
         }
         if path.len() == 1 && name == "gc_collect" {
-            self.emit_stmt(MirStmt::Call { func: "konlina_rt_gc_collect".into(), args: vec![] });
+            self.emit_stmt(MirStmt::Call {
+                func: "konlina_rt_gc_collect".into(),
+                args: vec![],
+            });
             return Ok(MirOperand::Const(MirConst::Unit));
         }
         if path.len() == 1 && name == "gc_live" {
-            let res = self.temp(MirTy::I32);
-            self.emit_stmt(MirStmt::Assign {
-                dest: res,
-                value: MirRvalue::Call { func: "konlina_rt_gc_live".into(), args: vec![] },
-            });
-            return Ok(MirOperand::Copy(res));
+            return Ok(self.raw_call("konlina_rt_gc_live", vec![], Some(MirTy::I32)));
         }
+
+        // 枚举元组变体构造：`Shape::Circle(2.0)`、`Some(x)`、`Ok(v)`
+        if let Some(vref) = self.ctx.variants.get(&name).cloned() {
+            if vref.tuple_fields.is_empty() {
+                return Err(err(
+                    format!("枚举变体 `{}` 不是元组变体或不需要构造参数", name),
+                    span,
+                ));
+            }
+            let ty = self.expr_ty(e)?;
+            let (tuple_fields, _) = self.ctx.variant_concrete(&vref, &ty, span)?;
+            if args.len() != tuple_fields.len() {
+                return Err(err(
+                    format!(
+                        "变体 `{}` 参数个数不匹配：期待 {}，实际 {}",
+                        name,
+                        tuple_fields.len(),
+                        args.len()
+                    ),
+                    span,
+                ));
+            }
+            let mut alloc_fields = vec![(
+                MirTy::I64,
+                MirOperand::Const(MirConst::Int(vref.tag as i64)),
+            )];
+            for (a, fty) in args.iter().zip(tuple_fields.iter()) {
+                let op = self.lower_expr(a)?;
+                let fm = self.ctx.mir_ty(fty, a.span)?;
+                alloc_fields.push((fm, op));
+            }
+            let d = self.emit_alloc(3, vref.tag as i64, alloc_fields, MirTy::Enum);
+            return Ok(MirOperand::Copy(d));
+        }
+
         if self.ctx.generic_fns.contains(&name) {
             return Err(err(
                 format!("代码生成暂不支持泛型函数 `{}`（单态化尚未实现）", name),
                 span,
             ));
         }
-        let Some(sig) = self.ctx.sigs.get(&name).cloned() else {
-            return Err(err(format!("未定义的函数 `{}`", name), span));
-        };
+        let sig = self.ctx.sigs.get(&name).cloned().ok_or_else(|| {
+            err(format!("未定义的函数 `{}`", name), span)
+        })?;
         if args.len() != sig.params.len() {
             return Err(err(
                 format!(
@@ -632,34 +1527,103 @@ impl<'a> FnLower<'a> {
                 span,
             ));
         }
-
-        // 按签名求值实参；Unit 形参不进入机器调用。
-        let mut arg_ops = Vec::new();
-        for (i, a) in args.iter().enumerate() {
-            let op = self.lower_expr(a)?;
-            if sig.params[i] != MirTy::Unit {
-                arg_ops.push(op);
+        let mut ops = Vec::new();
+        for ((a, pty), pm) in args
+            .iter()
+            .zip(sig.param_tys.iter())
+            .zip(sig.params.iter())
+        {
+            if let Some(op) = self.lower_one_arg(a, pty, *pm)? {
+                ops.push(op);
             }
         }
+        Ok(self.finish_call(&name, &sig, ops))
+    }
 
-        if sig.ret == MirTy::Unit {
-            self.emit_stmt(MirStmt::Call { func: name, args: arg_ops });
-            Ok(MirOperand::Const(MirConst::Unit))
-        } else {
-            let res = self.temp(sig.ret);
-            self.emit_stmt(MirStmt::Assign {
-                dest: res,
-                value: MirRvalue::Call { func: name, args: arg_ops },
-            });
-            Ok(MirOperand::Copy(res))
+    fn lower_method_call(
+        &mut self,
+        e: &HirExpr,
+        base: &HirExpr,
+        name: &str,
+        args: &[HirExpr],
+        span: Span,
+    ) -> MResult<MirOperand> {
+        let bty = self.expr_ty(base)?;
+        let bare = strip_refs_ty(&bty).clone();
+
+        // 内建方法
+        match &bare {
+            Ty::Con(s) if s == "String" && name == "len" && args.is_empty() => {
+                let b = self.lower_expr(base)?;
+                return Ok(self.raw_call("konlina_rt_str_len", vec![b], Some(MirTy::I32)));
+            }
+            Ty::Con(s) if (s == "f64" || s == "f32") && name == "sqrt" && args.is_empty() => {
+                let b = self.lower_expr(base)?;
+                return Ok(self.raw_call("konlina_rt_sqrt", vec![b], Some(MirTy::F64)));
+            }
+            Ty::App(t, _) if t == "List" && name == "len" && args.is_empty() => {
+                let b = self.lower_expr(base)?;
+                return Ok(self.field_get(&b, MirTy::I32, 8));
+            }
+            _ => {}
         }
+
+        let target_name = match &bare {
+            Ty::App(n, _) | Ty::Con(n) => n.clone(),
+            _ => {
+                return Err(err(
+                    format!("代码生成暂不支持在类型 {:?} 上调用方法 `{}`", bare, name),
+                    span,
+                ))
+            }
+        };
+        let method_fn = format!("{}::{}", target_name, name);
+        if self.ctx.generic_fns.contains(&method_fn) {
+            return Err(err(
+                format!("代码生成暂不支持泛型方法 `{}`（单态化尚未实现）", method_fn),
+                span,
+            ));
+        }
+        let sig = self.ctx.sigs.get(&method_fn).cloned().ok_or_else(|| {
+            err(
+                format!("代码生成暂不支持方法 `{}.{}()`", target_name, name),
+                span,
+            )
+        })?;
+        if 1 + args.len() != sig.params.len() {
+            return Err(err(
+                format!(
+                    "方法 `{}` 参数个数不匹配：期待 {}，实际 {}",
+                    method_fn,
+                    sig.params.len(),
+                    1 + args.len()
+                ),
+                span,
+            ));
+        }
+        let mut ops = Vec::new();
+        // 接收者
+        if let Some(op) = self.lower_one_arg(base, &sig.param_tys[0], sig.params[0])? {
+            ops.push(op);
+        }
+        for ((a, pty), pm) in args
+            .iter()
+            .zip(sig.param_tys.iter().skip(1))
+            .zip(sig.params.iter().skip(1))
+        {
+            if let Some(op) = self.lower_one_arg(a, pty, *pm)? {
+                ops.push(op);
+            }
+        }
+        let _ = e;
+        Ok(self.finish_call(&method_fn, &sig, ops))
     }
 
     fn lower_print(&mut self, arg: &HirExpr) -> MResult<MirOperand> {
         let span = arg.span;
         let aty = self.expr_ty(arg)?;
         let op = self.lower_expr(arg)?;
-        let mty = mir_ty(&aty, span)?;
+        let mty = self.ctx.mir_ty(&aty, span)?;
         let func = match mty {
             MirTy::I32 => "konlina_rt_print_i32",
             MirTy::I64 => "konlina_rt_print_i64",
@@ -671,7 +1635,10 @@ impl<'a> FnLower<'a> {
             _ => return Err(err("代码生成暂不支持打印该复合类型", span)),
         };
         let args = if mty == MirTy::Unit { Vec::new() } else { vec![op] };
-        self.emit_stmt(MirStmt::Call { func: func.into(), args });
+        self.emit_stmt(MirStmt::Call {
+            func: func.into(),
+            args,
+        });
         Ok(MirOperand::Const(MirConst::Unit))
     }
 
@@ -679,105 +1646,299 @@ impl<'a> FnLower<'a> {
     // 模式匹配
     // ------------------------------------------------------------------
 
-    /// 分类模式：是否不可反驳、可选的顶层绑定、以及需要测试的字面量集合。
-    fn classify_pattern(&self, pat: &HirPat) -> MResult<(bool, Option<Bind>, Vec<MirConst>)> {
+    fn branch_continue_or_fail(&mut self, cond: LocalId, fail_bb: BlockId) {
+        let cont = self.new_block();
+        self.emit_term(MirTerminator::Branch {
+            cond: MirOperand::Copy(cond),
+            then_block: cont,
+            else_block: fail_bb,
+        });
+        self.cur = Some(cont);
+    }
+
+    fn emit_enum_tag_test(&mut self, scrut: &MirOperand, tag: i64, fail_bb: BlockId) {
+        let tv = self.temp(MirTy::I64);
+        self.emit_stmt(MirStmt::Assign {
+            dest: tv,
+            value: MirRvalue::EnumTag { base: scrut.clone() },
+        });
+        let cmp = self.temp(MirTy::Bool);
+        self.emit_stmt(MirStmt::Assign {
+            dest: cmp,
+            value: MirRvalue::Binary {
+                op: MirBinOp::Eq,
+                ty: MirTy::I64,
+                lhs: MirOperand::Copy(tv),
+                rhs: MirOperand::Const(MirConst::Int(tag)),
+            },
+        });
+        self.branch_continue_or_fail(cmp, fail_bb);
+    }
+
+    fn emit_literal_test(
+        &mut self,
+        scrut: &MirOperand,
+        sty: MirTy,
+        lit: &Literal,
+    ) -> LocalId {
+        if sty == MirTy::Str {
+            if let Literal::Str(s) = lit {
+                let sd = self.temp(MirTy::Str);
+                self.emit_stmt(MirStmt::Assign {
+                    dest: sd,
+                    value: MirRvalue::StrLit { value: s.clone() },
+                });
+                let eq = self.temp(MirTy::Bool);
+                self.emit_stmt(MirStmt::Assign {
+                    dest: eq,
+                    value: MirRvalue::Call {
+                        func: "konlina_rt_str_eq".into(),
+                        args: vec![scrut.clone(), MirOperand::Copy(sd)],
+                    },
+                });
+                return eq;
+            }
+        }
+        let cmp = self.temp(MirTy::Bool);
+        self.emit_stmt(MirStmt::Assign {
+            dest: cmp,
+            value: MirRvalue::Binary {
+                op: MirBinOp::Eq,
+                ty: sty,
+                lhs: scrut.clone(),
+                rhs: MirOperand::Const(lit_to_const(lit)),
+            },
+        });
+        cmp
+    }
+
+    /// 在当前基本块上生成模式测试与绑定：
+    /// 测试失败跳 `fail_bb`，全部成功时 `self.cur` 落在一个新的成功块上。
+    fn lower_pattern_test(
+        &mut self,
+        pat: &HirPat,
+        scrut: MirOperand,
+        scrut_ty: &Ty,
+        fail_bb: BlockId,
+    ) -> MResult<()> {
         match &pat.kind {
-            HirPatKind::Wildcard => Ok((true, None, Vec::new())),
-            HirPatKind::Bind(b) => Ok((true, Some(b.clone()), Vec::new())),
-            HirPatKind::Lit(lit) => Ok((false, None, vec![lit_to_const(lit)])),
+            HirPatKind::Wildcard => Ok(()),
+            HirPatKind::Bind(b) => {
+                let bty = self.bind_ty(b.id, b.span)?;
+                let lty = self.ctx.mir_ty(&bty, b.span)?;
+                let lid = self.new_local(&b.name, lty);
+                self.emit_stmt(MirStmt::Assign {
+                    dest: lid,
+                    value: MirRvalue::Use(scrut),
+                });
+                self.bind_map.insert(b.id, lid);
+                if matches!(bty, Ty::Ref(_)) || self.borrowed_binds.contains(&b.id) {
+                    self.alias_locals.insert(lid);
+                }
+                Ok(())
+            }
+            HirPatKind::Lit(lit) => {
+                let sty = self.ctx.mir_ty(strip_refs_ty(scrut_ty), pat.span)?;
+                let cmp = self.emit_literal_test(&scrut, sty, lit);
+                self.branch_continue_or_fail(cmp, fail_bb);
+                Ok(())
+            }
+            HirPatKind::Tuple(ps) => {
+                let elems = match strip_refs_ty(scrut_ty) {
+                    Ty::Tuple(es) => es.clone(),
+                    _ => {
+                        return Err(err(
+                            "元组模式只能匹配元组类型",
+                            pat.span,
+                        ))
+                    }
+                };
+                if ps.len() != elems.len() {
+                    return Err(err(
+                        format!(
+                            "元组模式元素个数不匹配：期待 {}，实际 {}",
+                            elems.len(),
+                            ps.len()
+                        ),
+                        pat.span,
+                    ));
+                }
+                for (i, sub) in ps.iter().enumerate() {
+                    let ety = &elems[i];
+                    let fm = self.ctx.mir_ty(ety, sub.span)?;
+                    let val = self.field_get(&scrut, fm, (16 + i * 8) as u32);
+                    self.lower_pattern_test(sub, val, ety, fail_bb)?;
+                }
+                Ok(())
+            }
+            HirPatKind::Variant { path, args } => {
+                let key = path.join("::");
+                let vref = self.ctx.variants.get(&key).cloned().ok_or_else(|| {
+                    err(format!("未知枚举变体 `{}`", key), pat.span)
+                })?;
+                let (tuple_fields, _) = self.ctx.variant_concrete(&vref, scrut_ty, pat.span)?;
+                if args.len() != tuple_fields.len() {
+                    return Err(err(
+                        format!(
+                            "变体 `{}` 模式参数个数不匹配：期待 {}，实际 {}",
+                            key,
+                            tuple_fields.len(),
+                            args.len()
+                        ),
+                        pat.span,
+                    ));
+                }
+                self.emit_enum_tag_test(&scrut, vref.tag as i64, fail_bb);
+                for (i, sub) in args.iter().enumerate() {
+                    let fty = &tuple_fields[i];
+                    let fm = self.ctx.mir_ty(fty, sub.span)?;
+                    let val = self.field_get(&scrut, fm, (24 + i * 8) as u32);
+                    self.lower_pattern_test(sub, val, fty, fail_bb)?;
+                }
+                Ok(())
+            }
+            HirPatKind::Struct { path, fields } => {
+                let key = path.join("::");
+                // 具名变体模式
+                if let Some(vref) = self.ctx.variants.get(&key).cloned() {
+                    let (_, named) = self.ctx.variant_concrete(&vref, scrut_ty, pat.span)?;
+                    if named.is_empty() {
+                        return Err(err(
+                            format!("变体 `{}` 没有具名字段", key),
+                            pat.span,
+                        ));
+                    }
+                    self.emit_enum_tag_test(&scrut, vref.tag as i64, fail_bb);
+                    for (fname, sub) in fields {
+                        let idx = named
+                            .iter()
+                            .position(|(n, _)| n == fname)
+                            .ok_or_else(|| {
+                                err(format!("变体 `{}` 没有字段 `{}`", key, fname), pat.span)
+                            })?;
+                        let fty = &named[idx].1;
+                        let fm = self.ctx.mir_ty(fty, sub.span)?;
+                        let val = self.field_get(&scrut, fm, (24 + idx * 8) as u32);
+                        self.lower_pattern_test(sub, val, fty, fail_bb)?;
+                    }
+                    return Ok(());
+                }
+                // 结构体模式
+                let decl = self.ctx.structs.get(&key).cloned().ok_or_else(|| {
+                    err(format!("未知结构体 `{}`", key), pat.span)
+                })?;
+                let args = match strip_refs_ty(scrut_ty) {
+                    Ty::App(n, a) if n == &key => a.clone(),
+                    Ty::Con(n) if n == &key => Vec::new(),
+                    _ => {
+                        return Err(err(
+                            format!("结构体模式 `{}` 与 scrutinee 类型不匹配", key),
+                            pat.span,
+                        ))
+                    }
+                };
+                let vars = generics_map(&decl.generics, &args, pat.span)?;
+                for (fname, sub) in fields {
+                    let idx = decl
+                        .fields
+                        .iter()
+                        .position(|(n, _)| n == fname)
+                        .ok_or_else(|| {
+                            err(format!("结构体 `{}` 没有字段 `{}`", key, fname), pat.span)
+                        })?;
+                    let fty = self.ctx.resolve_htype(&decl.fields[idx].1, &vars);
+                    let fm = self.ctx.mir_ty(&fty, sub.span)?;
+                    let val = self.field_get(&scrut, fm, (16 + idx * 8) as u32);
+                    self.lower_pattern_test(sub, val, &fty, fail_bb)?;
+                }
+                Ok(())
+            }
+            HirPatKind::Ref(inner) => {
+                let inner_ty = match scrut_ty {
+                    Ty::Ref(t) => (**t).clone(),
+                    other => other.clone(),
+                };
+                self.lower_pattern_test(inner, scrut, &inner_ty, fail_bb)
+            }
             HirPatKind::Or(ps) => {
-                let mut lits = Vec::new();
                 for p in ps {
-                    match &p.kind {
-                        HirPatKind::Lit(l) => lits.push(lit_to_const(l)),
-                        HirPatKind::Wildcard => return Ok((true, None, Vec::new())),
-                        _ => return Err(self.unsupported_pattern(p)),
+                    let mut binds = Vec::new();
+                    p.binds(&mut binds);
+                    if !binds.is_empty() {
+                        return Err(err("代码生成暂不支持含绑定的 or 模式", pat.span));
                     }
                 }
-                Ok((false, None, lits))
+                if ps.is_empty() {
+                    self.emit_term(MirTerminator::Goto(fail_bb));
+                    return Ok(());
+                }
+                let matched = self.new_block();
+                let n = ps.len();
+                for (i, alt) in ps.iter().enumerate() {
+                    let alt_fail = if i + 1 < n { self.new_block() } else { fail_bb };
+                    self.lower_pattern_test(alt, scrut.clone(), scrut_ty, alt_fail)?;
+                    self.emit_term(MirTerminator::Goto(matched));
+                    if i + 1 < n {
+                        self.cur = Some(alt_fail);
+                    }
+                }
+                self.cur = Some(matched);
+                Ok(())
             }
-            _ => Err(self.unsupported_pattern(pat)),
         }
     }
 
-    fn unsupported_pattern(&self, pat: &HirPat) -> MirError {
-        let what = match &pat.kind {
-            HirPatKind::Tuple(_) => "元组模式",
-            HirPatKind::Variant { .. } => "枚举变体模式",
-            HirPatKind::Struct { .. } => "结构体模式",
-            HirPatKind::Ref(_) => "引用模式",
-            HirPatKind::Or(_) => "含绑定的 or 模式",
-            _ => "该模式",
-        };
-        err(format!("代码生成暂不支持{}", what), pat.span)
+    /// 模式是否不可反驳（不会失败）：具名枚举变体不是；结构体模式看子模式。
+    fn pat_is_irrefutable(&self, pat: &HirPat) -> bool {
+        match &pat.kind {
+            HirPatKind::Wildcard | HirPatKind::Bind(_) => true,
+            HirPatKind::Lit(_) | HirPatKind::Variant { .. } => false,
+            HirPatKind::Tuple(ps) => ps.iter().all(|p| self.pat_is_irrefutable(p)),
+            HirPatKind::Struct { path, fields } => {
+                if self.ctx.variants.contains_key(&path.join("::")) {
+                    false
+                } else {
+                    fields.iter().all(|(_, p)| self.pat_is_irrefutable(p))
+                }
+            }
+            HirPatKind::Ref(inner) => self.pat_is_irrefutable(inner),
+            HirPatKind::Or(ps) => ps.iter().any(|p| self.pat_is_irrefutable(p)),
+        }
     }
 
     fn lower_match(
         &mut self,
         e: &HirExpr,
         scrutinee: &HirExpr,
-        arms: &[konlina_typeck::HirArm],
+        arms: &[HirArm],
     ) -> MResult<MirOperand> {
         let scrut = self.lower_expr(scrutinee)?;
-        let sty = mir_ty(&self.expr_ty(scrutinee)?, scrutinee.span)?;
+        let scrut_ty = self.expr_ty(scrutinee)?;
+        let _sty = self.ctx.mir_ty(&scrut_ty, scrutinee.span)?;
         let ty = self.expr_ty(e)?;
         let result = if is_unit_ty(&ty) {
             None
         } else {
-            Some((self.temp(mir_ty(&ty, e.span)?), ty))
+            let rmir = self.ctx.mir_ty(&ty, e.span)?;
+            Some((self.temp(rmir), ty))
         };
 
         let end_bb = self.new_block();
         let mut end_reached = false;
-        let mut still_searching = true;
+        let mut last_fail: Option<BlockId> = None;
 
         for arm in arms {
-            if !still_searching || self.cur.is_none() {
+            if self.cur.is_none() {
                 break;
             }
             let body_bb = self.new_block();
             let next_bb = self.new_block();
-            let (irrefutable, bind, lits) = self.classify_pattern(&arm.pat)?;
 
-            if irrefutable {
-                self.emit_term(MirTerminator::Goto(body_bb));
-            } else {
-                for (i, lit) in lits.iter().enumerate() {
-                    let cmp = self.temp(MirTy::Bool);
-                    self.emit_stmt(MirStmt::Assign {
-                        dest: cmp,
-                        value: MirRvalue::Binary {
-                            op: MirBinOp::Eq,
-                            ty: sty,
-                            lhs: scrut.clone(),
-                            rhs: MirOperand::Const(lit.clone()),
-                        },
-                    });
-                    let is_last = i + 1 == lits.len();
-                    let else_target = if is_last { next_bb } else { self.new_block() };
-                    self.emit_term(MirTerminator::Branch {
-                        cond: MirOperand::Copy(cmp),
-                        then_block: body_bb,
-                        else_block: else_target,
-                    });
-                    if !is_last {
-                        self.cur = Some(else_target);
-                    }
-                }
-            }
+            self.lower_pattern_test(&arm.pat, scrut.clone(), &scrut_ty, next_bb)?;
+            self.emit_term(MirTerminator::Goto(body_bb));
 
             // 命中分支
             self.cur = Some(body_bb);
-            if let Some(b) = bind {
-                let bty = self.bind_ty(b.id, b.span)?;
-                let local_ty = mir_ty(&bty, b.span)?;
-                let lid = self.new_local(&b.name, local_ty);
-                self.emit_stmt(MirStmt::Assign {
-                    dest: lid,
-                    value: MirRvalue::Use(scrut.clone()),
-                });
-                self.bind_map.insert(b.id, lid);
-            }
             if let Some(g) = &arm.guard {
                 let gv = self.lower_expr(g)?;
                 let pass_bb = self.new_block();
@@ -788,7 +1949,6 @@ impl<'a> FnLower<'a> {
                 });
                 self.cur = Some(pass_bb);
             }
-
             let body_val = self.lower_expr(&arm.body)?;
             if let Some((res, _)) = &result {
                 self.emit_stmt(MirStmt::Assign {
@@ -801,18 +1961,20 @@ impl<'a> FnLower<'a> {
                 end_reached = true;
             }
 
-            if irrefutable && arm.guard.is_none() {
+            if self.pat_is_irrefutable(&arm.pat) && arm.guard.is_none() {
                 // 后续分支不可达
-                still_searching = false;
+                self.blocks[next_bb as usize].term = MirTerminator::Unreachable;
                 self.cur = None;
+                last_fail = None;
+                break;
             } else {
                 self.cur = Some(next_bb);
+                last_fail = Some(next_bb);
             }
         }
 
-        if still_searching {
-            if let Some(b) = self.cur {
-                // 所有分支都未命中：明确写不可达终止符
+        if let Some(b) = last_fail {
+            if self.cur == Some(b) {
                 self.blocks[b as usize].term = MirTerminator::Unreachable;
                 self.cur = None;
             }
@@ -831,15 +1993,6 @@ impl<'a> FnLower<'a> {
     }
 }
 
-fn is_unit_ty(ty: &Ty) -> bool {
-    match ty {
-        Ty::Never => true,
-        Ty::Con(n) => n == "Unit" || n == "Never",
-        Ty::Tuple(v) => v.is_empty(),
-        Ty::Constrained(inner, _) => is_unit_ty(inner),
-        _ => false,
-    }
-}
 
 fn lit_to_const(lit: &Literal) -> MirConst {
     match lit {
@@ -851,25 +2004,107 @@ fn lit_to_const(lit: &Literal) -> MirConst {
     }
 }
 
+/// 预先扫描函数体里被 `&x` 取过引用的局部绑定。
+fn collect_borrowed(e: &HirExpr, out: &mut HashSet<u32>) {
+    match &e.kind {
+        HirExprKind::Lit(_)
+        | HirExprKind::Var(_)
+        | HirExprKind::Break
+        | HirExprKind::Continue
+        | HirExprKind::Error => {}
+        HirExprKind::Call { callee, args } => {
+            collect_borrowed(callee, out);
+            for a in args {
+                collect_borrowed(a, out);
+            }
+        }
+        HirExprKind::Closure { body, .. } => collect_borrowed(body, out),
+        HirExprKind::Let { value, body, .. } => {
+            collect_borrowed(value, out);
+            collect_borrowed(body, out);
+        }
+        HirExprKind::If { cond, then, els } => {
+            collect_borrowed(cond, out);
+            collect_borrowed(then, out);
+            if let Some(el) = els {
+                collect_borrowed(el, out);
+            }
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            collect_borrowed(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_borrowed(g, out);
+                }
+                collect_borrowed(&arm.body, out);
+            }
+        }
+        HirExprKind::Binary { lhs, rhs, .. } => {
+            collect_borrowed(lhs, out);
+            collect_borrowed(rhs, out);
+        }
+        HirExprKind::Unary { op, expr } => {
+            if matches!(op, UnOp::Ref) {
+                if let HirExprKind::Var(Resolved::Local(id)) = &expr.kind {
+                    out.insert(*id);
+                }
+            }
+            collect_borrowed(expr, out);
+        }
+        HirExprKind::Field { base, .. } => collect_borrowed(base, out),
+        HirExprKind::Index { base, index } => {
+            collect_borrowed(base, out);
+            collect_borrowed(index, out);
+        }
+        HirExprKind::Try(inner) | HirExprKind::Await(inner) | HirExprKind::Loop(inner) => {
+            collect_borrowed(inner, out)
+        }
+        HirExprKind::Tuple(items) | HirExprKind::Array(items) | HirExprKind::Block(items) => {
+            for it in items {
+                collect_borrowed(it, out);
+            }
+        }
+        HirExprKind::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_borrowed(v, out);
+            }
+        }
+        HirExprKind::Return(v) => {
+            if let Some(v) = v {
+                collect_borrowed(v, out);
+            }
+        }
+        HirExprKind::Cast { expr, .. } => collect_borrowed(expr, out),
+    }
+}
+
 fn lower_function(f: &HirFunction, cf: &CheckedFunction, ctx: &ModuleCtx) -> MResult<MirFunction> {
+    let mut borrowed_binds = HashSet::new();
+    collect_borrowed(&f.body, &mut borrowed_binds);
+
     let mut lw = FnLower {
         ctx,
         locals: Vec::new(),
         blocks: Vec::new(),
         cur: None,
         bind_map: HashMap::new(),
+        alias_locals: HashSet::new(),
+        borrowed_binds,
         loops: Vec::new(),
     };
 
     let mut params = Vec::new();
     for (i, bind) in f.params.iter().enumerate() {
         let ty = cf.params.get(i).cloned().unwrap_or_else(Ty::unit);
-        let mt = mir_ty(&ty, bind.span)?;
+        let mt = lw.ctx.mir_ty(&ty, bind.span)?;
         let lid = lw.new_local(&bind.name, mt);
         lw.bind_map.insert(bind.id, lid);
+        if matches!(ty, Ty::Ref(_)) || lw.borrowed_binds.contains(&bind.id) {
+            lw.alias_locals.insert(lid);
+        }
         params.push(lid);
     }
-    let ret = mir_ty(&cf.ret, f.span)?;
+    let ret = lw.ctx.mir_ty(&cf.ret, f.span)?;
 
     let entry = lw.new_block();
     lw.cur = Some(entry);

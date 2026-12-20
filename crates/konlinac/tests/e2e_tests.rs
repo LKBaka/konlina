@@ -282,3 +282,114 @@ fn main() -> i32 {
     assert_eq!(out, expected_prefix, "字符串/GC 输出不符");
     assert_eq!(code, 0);
 }
+
+#[test]
+fn compiles_composite_values_cow_patterns_lists_and_refs() {
+    let src = r#"
+struct Point { x: i32, y: i32 }
+struct Boxed { name: String, p: Point }
+enum Shape { Circle(f64), Rect { w: f64, h: f64 }, Empty }
+
+impl Point {
+    fn new(x: i32, y: i32) -> Point { Point { x: x, y: y } }
+    fn sum(self: &Point) -> i32 { self.x + self.y }
+}
+
+fn bump(p: &Point) -> i32 {
+    p.x = p.x + 10;
+    p.sum()
+}
+
+fn area(s: Shape) -> f64 {
+    match s {
+        Shape::Circle(r) => 3.0 * r * r,
+        Shape::Rect { w: ww, h: hh } => ww * hh,
+        Shape::Empty => 0.0,
+    }
+}
+
+fn main() -> i32 {
+    let p = Point::new(1, 2);
+    print(p.sum()); print("\n");
+    let q = p;
+    q.x = 100;
+    print(p.x); print(" "); print(q.x); print("\n");
+    p.x = 7;
+    print(p.sum()); print("\n");
+
+    let a = bump(&p);
+    print(a); print(" "); print(p.x); print("\n");
+
+    let c = Shape::Circle(2.0);
+    let r = Shape::Rect { w: 3.0, h: 4.0 };
+    let e = Shape::Empty;
+    print(area(c)); print(" "); print(area(r)); print(" "); print(area(e)); print("\n");
+
+    let l = [1, 2, 3];
+    print(len(l)); print(" "); print(l[0]); print(" ");
+    let l2 = l;
+    l2[1] = 20;
+    print(l[1]); print(" "); print(l2[1]); print("\n");
+
+    let t = (7, true);
+    match t {
+        (num, flag) => { print(num); print(" "); print(flag); print("\n"); }
+    }
+
+    let o = Some(42);
+    match o { Some(v) => print(v), None => print(0) }
+    print("\n");
+
+    let b = Boxed { name: "hi", p: Point { x: 5, y: 6 } };
+    print(b.name); print(" "); print(b.p.x); print(" "); print(b.p.y); print("\n");
+    b.p.x = 9;
+    print(b.p.x); print(" "); print(b.p.y); print("\n");
+
+    let n = 0;
+    let i = 0;
+    while i < 200 {
+        let x = Point { x: i, y: i + 1 };
+        n = n + x.x;
+        i = i + 1;
+    }
+    gc_collect();
+    print(n); print(" "); print(gc_live() < 2000); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run("composite", src);
+    let expected = "3\n1 100\n9\n19 17\n12 12 0\n3 1 2 20\n7 true\n42\nhi 5 6\n9 6\n19900 true\n";
+    assert_eq!(out, expected, "复合类型/CoW/模式匹配输出不符");
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn match_supports_nested_patterns_and_string_literals() {
+    let src = r#"
+struct P { x: i32, y: i32 }
+enum E { One(i32), Two(P), None }
+fn classify(e: E) -> i32 {
+    match e {
+        E::One(0) => 10,
+        E::One(n) => n,
+        E::Two(P { x: px, y: py }) => px * 10 + py,
+        E::None => -1,
+    }
+}
+fn main() -> i32 {
+    let v = "abc";
+    match v {
+        "abc" => print("str-hit\n"),
+        _ => print("str-miss\n"),
+    }
+    print(classify(E::One(0))); print(" ");
+    print(classify(E::One(7))); print(" ");
+    print(classify(E::Two(P { x: 3, y: 4 }))); print(" ");
+    print(classify(E::None)); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run("nestpat", src);
+    assert_eq!(out, "str-hit\n10 7 34 -1\n");
+    assert_eq!(code, 0);
+}
