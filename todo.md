@@ -20,7 +20,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 当前可编译的语言子集：`i32/i64/f64/bool/char/Unit`、String、struct、enum（含 Option/Result）、List、元组、`&T`（堆对象引用）；函数/方法（含递归、泛型函数按调用点单态化）、`let`/赋值、算术/比较/逻辑（含短路）、`if/else`、`while`/`loop`/`break`/`continue`、结构体/枚举/元组/List/字符串字面量模式 `match`（含嵌套模式、守卫、or-pattern）、`print(...)`（标量与 String）、`sqrt`、`len(List/String)`、`gc_collect`/`gc_live`、`extern "C"` 外部函数声明与调用、`return`。  
 `konlinac examples/demo.kon -o demo.exe` 产出可运行原生 exe（约 170KB，链接 Rust 运行时后单文件）。
 
-测试基线：`cargo test --workspace` 112 项全过（9 lexer + 15 parser + 8 module + 19 infer + 19 semantic + 14 mir + 22 e2e + 5 runtime GC + 1 doc），`cargo check --workspace --all-targets` 无警告。
+测试基线：`cargo test --workspace` 114 项全过（9 lexer + 15 parser + 8 module + 19 infer + 20 semantic + 14 mir + 23 e2e + 5 runtime GC + 1 doc），`cargo check --workspace --all-targets` 无警告。
 
 标准库目录 `std/` 已建立骨架（`std/mod.kon` + math/string/fs/json/config），通过 `use std::...` 自动加载；`--std <dir>` 或 `KONLINA_STD` 可显式指定标准库根。
 
@@ -244,4 +244,17 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - **std/io.kon**：模块内 `extern "C" { fn konlina_rt_input_line() -> String; fn konlina_rt_read_all() -> String; }` 绑定运行时符号，导出 `read_line()`、`read_rest()`、`prompt(question)`；`std/mod.kon` 导出 `io`。调用走已有的 extern 声明/导入链路，无需任何编译器特判。
 - **运行时**：`crates/runtime/src/lib.rs` 新增 `konlina_rt_input_line()` / `konlina_rt_read_all()`（`stdin().read_line/read_to_string` + `konlina_rt_str_from_buf` 构造 GC String），纳入 `force_link`（22 项）。`read_line` 去掉行尾 `\n` / `\r\n`，EOF 或读取失败返回空串；`read_rest` 保留原始换行读到 EOF。
 - **验证**：全 workspace 113 项测试通过、无警告。e2e `reads_console_input_lines_and_rest` 改用 `use std::io::{read_line, read_rest}`；新增 `console_input_is_std_not_builtin` 断言未引入 std 时 `input`/`read_all` 报未绑定；`std_io_read_line_and_prompt` 与 `examples/input_demo.kon` 实测输出正确。
-- **遗留分层债（待迁移出 builtins）**：`len`/`sqrt`/`gc_collect`/`gc_live`/`error` 仍硬编码在 typeck/MIR；`read`/`map`/`sum` 是废弃占位；`print` 因需按实参类型分派，暂留语言内建。
+- **分层清理已完成**：`sqrt`→`std::math::sqrt`、`gc_collect/gc_live`→`std::gc::{collect, live}`、`error/Error`→`std::error`、`len` 改用 `.len()` 方法、`read/map/sum` 占位已删除；builtin 全局只剩需要按实参类型分派的 `print`。
+
+
+---
+
+## builtins 清理：把 std 内容搬回 std（2026-12-20 晚续 9）
+
+- **原则**：编译器 builtin 只留 `print`（按实参类型分派到 print_i32/i64/f64/bool/char/unit/str）；其余全部由 `std/` 模块通过普通函数、方法或模块内 `extern "C"` 绑定运行时符号实现。
+- **`std/error.kon`**：`pub struct Error { message: String }` + `Error::new/message` + 自由函数 `new`；移除内建 `Error` 类型（typeck `is_builtin_type`/`resolve_hty` 与 MIR `con_mir_ty`/`resolve_htype` 的 `Error` 特判）和内建 `error()` 调用；`std/fs`、`std/json`、`std/config`、`examples/tour.kon` 改为 `use std::error::{new as error, Error};` 等显式导入。`Error` 现在就是普通 GC struct，布局与之前兼容（偏移 16 为 message String）。
+- **`std/math.kon`**：新增 `pub fn sqrt(x: f64) -> f64 { x.sqrt() }`（`.sqrt()` 作为 f64 原始方法保留）；移除全局 `sqrt` 内建与 MIR 特判。
+- **`std/gc.kon`**：`collect()` / `live()` 通过 `extern "C"` 绑定 `konlina_rt_gc_collect` / `konlina_rt_gc_live`；移除 typeck/MIR/codegen 的 `gc_collect`/`gc_live` 内建特判与 `RUNTIME_FNS` 条目。**GC 本身一直是自动的**：运行时按分配阈值自动触发（当前阈值为 64KB 起，回收后按 `存活字节*2 + 64KB` 调整），`std::gc` 仅作为测试/诊断钩子，正常程序不需要手动 GC。
+- **`len`**：移除全局多态 `len()` 内建；统一改用已有原始方法 `List.len()` / `String.len()`（std/string 原来就用 `.len()`），更新 `examples/showcase.kon`、MIR 测试与端到端测试。
+- **占位清理**：删除 `read`（旧文件读占位，真实读取用 `std::fs::read`）、`map` / `sum` 自由全局与 `List::map` / `List::sum` 的假类型占位；`examples/tour.kon` 的 `.map().sum()` 链改为 `.len()` 示例；`infers_method_chain_with_closure` 改为 `infers_len_method_on_list_and_string`。
+- **验证**：workspace 114 项测试全过、无警告；新增 semantic 测试 `std_capabilities_are_not_builtin_globals`（未引入 std 时 `sqrt/len/gc_collect/gc_live/error/read/map/sum` 全部报未绑定标识符）；`examples/demo.kon`（改用 `(2.0).sqrt()`）、`examples/showcase.kon`（改用 `use std::gc::{collect, live}` 与 `l.len()`）、`examples/tour.kon --check`、`std/fs/json/config/io` 全部实测通过；`stdlib_modules_compile_and_run` 增加 `std::math::sqrt(81.0) = 9` 校验。
