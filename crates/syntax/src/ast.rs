@@ -26,6 +26,27 @@ pub enum Item {
     /// `mod foo { ... }`（内联）或 `mod foo;`（由模块加载器定位到文件后填入 `items`）。
     Mod(ModDecl),
     Trait(TraitDef),
+    /// `extern "C" { fn ...; }` 或 `extern "C" fn ...;`
+    Extern(ExternBlock),
+}
+
+/// 外部语言函数声明块。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternBlock {
+    /// ABI 字符串（当前只支持 `"C"`）。
+    pub abi: String,
+    pub functions: Vec<ExternFn>,
+    pub is_pub: bool,
+    pub span: Span,
+}
+
+/// 一条外部函数声明（无函数体，由链接器解析符号）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternFn {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret: Option<Type>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]

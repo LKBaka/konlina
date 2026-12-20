@@ -303,6 +303,8 @@ impl Parser {
             Item::Mod(self.parse_mod(is_pub)?)
         } else if self.check(TokenKind::Trait) {
             Item::Trait(self.parse_trait(is_pub)?)
+        } else if self.check(TokenKind::Extern) {
+            Item::Extern(self.parse_extern(is_pub)?)
         } else {
             return self.err(format!("expected item, found {:?}", self.cur().kind));
         };
@@ -345,6 +347,77 @@ impl Parser {
         }
         let end = self.expect(TokenKind::RBrace)?.span;
         Ok(ModDecl { name, items, is_pub, external: false, span: Span::join(start, end) })
+    }
+
+    /// `extern "C" { fn name(args) -> ret; ... }` 或 `extern "C" fn name(...) -> ret;`
+    fn parse_extern(&mut self, is_pub: bool) -> PResult<ExternBlock> {
+        let start = self.expect(TokenKind::Extern)?.span;
+        let abi_tok = self.cur().clone();
+        let abi = if abi_tok.kind == TokenKind::Str {
+            self.advance();
+            decode_str(&abi_tok.lexeme, abi_tok.span)?
+        } else {
+            return self.err("`extern` 后需要 ABI 字符串，例如 `extern \"C\"`");
+        };
+
+        let mut functions = Vec::new();
+        if self.eat(TokenKind::LBrace) {
+            while !self.check(TokenKind::RBrace) && !self.check(TokenKind::Eof) {
+                if self.eat(TokenKind::Semicolon) {
+                    continue;
+                }
+                let fs = self.cur().span;
+                self.eat(TokenKind::Pub);
+                self.expect(TokenKind::Fn)?;
+                let name = self.expect_ident()?;
+                let params = self.parse_param_list()?;
+                let ret = if self.eat(TokenKind::Arrow) {
+                    Some(self.parse_type()?)
+                } else {
+                    None
+                };
+                self.expect(TokenKind::Semicolon)?;
+                functions.push(ExternFn {
+                    name,
+                    params,
+                    ret,
+                    span: Span::join(fs, self.prev_span()),
+                });
+            }
+            let end = self.expect(TokenKind::RBrace)?.span;
+            Ok(ExternBlock {
+                abi,
+                functions,
+                is_pub,
+                span: Span::join(start, end),
+            })
+        } else if self.check(TokenKind::Fn) {
+            let fs = self.cur().span;
+            self.advance();
+            let name = self.expect_ident()?;
+            let params = self.parse_param_list()?;
+            let ret = if self.eat(TokenKind::Arrow) {
+                Some(self.parse_type()?)
+            } else {
+                None
+            };
+            self.expect(TokenKind::Semicolon)?;
+            let end = self.prev_span();
+            functions.push(ExternFn {
+                name,
+                params,
+                ret,
+                span: Span::join(fs, end),
+            });
+            Ok(ExternBlock {
+                abi,
+                functions,
+                is_pub,
+                span: Span::join(start, end),
+            })
+        } else {
+            self.err("`extern \"C\"` 后需要 `{ ... }` 或 `fn ...;`")
+        }
     }
 
     /// `trait Name<...> [: Super + ...] [where ...] { type Item; fn m(...) -> R; ... }`
@@ -986,6 +1059,8 @@ impl Parser {
                 | TokenKind::Const
                 | TokenKind::Static
                 | TokenKind::Mod
+                | TokenKind::Trait
+                | TokenKind::Extern
                 | TokenKind::Pub
         ) {
             return Ok(Stmt::Item(self.parse_item()?));
@@ -1513,6 +1588,7 @@ fn is_item_starter(k: TokenKind) -> bool {
             | TokenKind::Static
             | TokenKind::Mod
             | TokenKind::Trait
+            | TokenKind::Extern
             | TokenKind::Pub
     )
 }

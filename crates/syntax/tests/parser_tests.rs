@@ -349,3 +349,29 @@ fn parses_tuple_patterns_in_match() {
     };
     assert!(matches!(elems2[1].kind, PatternKind::Wildcard));
 }
+
+#[test]
+fn parses_extern_c_block_and_single_declaration() {
+    let p = program(
+        "extern \"C\" {\n    fn abs_i32(x: i32) -> i32;\n    fn log_msg(msg: String);\n}\n\
+         extern \"C\" fn sqrt(x: f64) -> f64;",
+    );
+    let Item::Extern(block) = &p.items[0] else {
+        panic!("expected extern block, got {:?}", p.items[0]);
+    };
+    assert_eq!(block.abi, "C");
+    assert!(!block.is_pub);
+    assert_eq!(block.functions.len(), 2);
+    assert_eq!(block.functions[0].name, "abs_i32");
+    assert_eq!(block.functions[0].params.len(), 1);
+    assert!(block.functions[0].ret.is_some());
+    assert_eq!(block.functions[1].name, "log_msg");
+    assert!(block.functions[1].ret.is_none());
+
+    let Item::Extern(single) = &p.items[1] else {
+        panic!("expected single extern decl");
+    };
+    assert_eq!(single.functions.len(), 1);
+    assert_eq!(single.functions[0].name, "sqrt");
+    assert_eq!(single.functions[0].params.len(), 1);
+}

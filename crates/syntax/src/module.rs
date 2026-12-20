@@ -212,6 +212,11 @@ impl ModuleTable {
                     self.add_item(path, &a.name, ItemKind::TypeAlias, a.is_pub, a.span)?
                 }
                 Item::Trait(t) => self.add_item(path, &t.name, ItemKind::Trait, t.is_pub, t.span)?,
+                Item::Extern(block) => {
+                    for ef in &block.functions {
+                        self.add_item(path, &ef.name, ItemKind::Function, block.is_pub, ef.span)?;
+                    }
+                }
                 Item::Mod(m) => {
                     let mut child = path.to_vec();
                     child.push(m.name.clone());

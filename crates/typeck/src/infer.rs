@@ -459,6 +459,21 @@ impl Inferencer {
                         span: im.span,
                     });
                 }
+                HirItem::Extern(e) => {
+                    let params: Vec<Ty> = e
+                        .params
+                        .iter()
+                        .map(|t| hir_ty_to_ty(t, &[]))
+                        .collect();
+                    let ret = match &e.ret {
+                        Some(t) => hir_ty_to_ty(t, &[]),
+                        None => Ty::unit(),
+                    };
+                    self.globals.insert(
+                        e.name.clone(),
+                        Scheme::mono(Ty::Fun(params, Box::new(ret))),
+                    );
+                }
                 HirItem::Use(_) => {}
             }
         }

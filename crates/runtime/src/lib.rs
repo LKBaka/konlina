@@ -53,6 +53,18 @@ pub extern "C" fn konlina_rt_sqrt(v: f64) -> f64 {
     v.sqrt()
 }
 
+/// FFI 示例：整数绝对值（`extern "C"` 可声明调用）。
+#[no_mangle]
+pub extern "C" fn konlina_rt_abs_i32(v: i32) -> i32 {
+    v.saturating_abs()
+}
+
+/// FFI 示例：浮点线性插值 `a + (b - a) * t`。
+#[no_mangle]
+pub extern "C" fn konlina_rt_lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
 // ----------------------------------------------------------------------
 // 堆对象分配与 GC
 // ----------------------------------------------------------------------
@@ -157,7 +169,7 @@ pub extern "C" fn konlina_rt_str_len(ptr: *const u8) -> i32 {
 /// 强制链接器把全部运行时导出符号拉入最终可执行文件（供入口 shim 调用）。
 #[allow(function_casts_as_integer)]
 pub fn force_link() {
-    let refs: [usize; 16] = [
+    let refs: [usize; 18] = [
         konlina_rt_print_i32 as usize,
         konlina_rt_print_i64 as usize,
         konlina_rt_print_f64 as usize,
@@ -174,6 +186,8 @@ pub fn force_link() {
         konlina_rt_str_concat as usize,
         konlina_rt_str_eq as usize,
         konlina_rt_str_len as usize,
+        konlina_rt_abs_i32 as usize,
+        konlina_rt_lerp as usize,
     ];
     std::hint::black_box(refs);
 }

@@ -17,10 +17,10 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 | `crates/runtime`  | `konlina-runtime` | 静态内嵌运行时（首版：标量打印、sqrt）                                       |
 | `crates/konlinac` | `konlinac`        | 编译器驱动 + 流水线库：默认编译链接为 exe                                    |
 
-当前可编译的语言子集：`i32/i64/f64/bool/char/Unit`、String、struct、enum（含 Option/Result）、List、元组、`&T`（堆对象引用）；函数/方法（含递归、泛型函数按调用点单态化）、`let`/赋值、算术/比较/逻辑（含短路）、`if/else`、`while`/`loop`/`break`/`continue`、结构体/枚举/元组/List/字符串字面量模式 `match`（含嵌套模式、守卫、or-pattern）、`print(...)`（标量与 String）、`sqrt`、`len(List/String)`、`gc_collect`/`gc_live`、`return`。  
+当前可编译的语言子集：`i32/i64/f64/bool/char/Unit`、String、struct、enum（含 Option/Result）、List、元组、`&T`（堆对象引用）；函数/方法（含递归、泛型函数按调用点单态化）、`let`/赋值、算术/比较/逻辑（含短路）、`if/else`、`while`/`loop`/`break`/`continue`、结构体/枚举/元组/List/字符串字面量模式 `match`（含嵌套模式、守卫、or-pattern）、`print(...)`（标量与 String）、`sqrt`、`len(List/String)`、`gc_collect`/`gc_live`、`extern "C"` 外部函数声明与调用、`return`。  
 `konlinac examples/demo.kon -o demo.exe` 产出可运行原生 exe（约 170KB，链接 Rust 运行时后单文件）。
 
-测试基线：`cargo test --workspace` 98 项全过（9 lexer + 14 parser + 7 module + 19 infer + 19 semantic + 13 mir + 13 e2e + 3 runtime GC + 1 doc），`cargo check --workspace --all-targets` 无警告。
+测试基线：`cargo test --workspace` 102 项全过（9 lexer + 15 parser + 7 module + 19 infer + 19 semantic + 14 mir + 15 e2e + 3 runtime GC + 1 doc），`cargo check --workspace --all-targets` 无警告。
 
 ---
 
@@ -80,7 +80,8 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - [x] struct/enum/List 语言层构造/字段/索引/模式解构（复用通用堆分配；String 拼接/相等/长度/打印已有）
 - [ ] 复合类型运行时增强：复合值打印、`List.map/sum`、列表边界检查与更多运行时辅助
 - [ ] 体积目标：总 exe ≤5MB，核心运行时 1–3MB（当前 demo exe ≈170KB，Release 构建可进一步压缩）
-- [ ] FFI：外部函数声明与调用，配合非移动 GC 保证指针稳定
+- [x] `extern "C"` 外部函数声明与调用首版：块声明/单项声明、模块内 `pub extern` 与 `use` 别名、C ABI 签名（标量/堆对象指针映射）、MIR `MirExtern`（只导入实际调用到的符号）、Cranelift 原始符号 Import 与运行时导出符号去重复用；非移动 GC 保证跨 FFI 指针稳定
+- [ ] FFI 进阶：`#[link]`/系统库链接、C 字符串与裸指针类型、结构体按 C 布局传参、回调函数指针
 - [ ] 独立分发：`konlinac` 不再依赖宿主 `rustc` 做最终链接（直接调 `rust-lld`/`link.exe` + 系统 CRT）
 
 ## 五、标准库与包管理
@@ -180,3 +181,15 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - **Mangle 限制**：类型实参 → 安全符号后缀（`i32`、`String`、`List_i32`、`ref_Point` 等，非字母数字替换 `_`）；函数类型/未具体化类型变量作为实参会报诊断。
 - **验证**：全 workspace 98 项测试通过、无警告；新增 MIR 测试检查实例名/签名/内部调用指向，e2e 原生 exe 测试覆盖 `id`（i32/String）、`max`（i32/f64）、`pick`、`twice` 嵌套泛型、`Wrap<T>` + `unwrap_id`、泛型递归 `count_down<T:Num>`、泛型方法 `Box2::same<T>`。
 - **剩余边界**：泛型函数/方法模板不直接生成代码；`impl<T>` 级泛型方法、泛型约束运行期检查（已在 typeck）不影响单态化；函数值/闭包仍不支持。
+
+
+---
+
+## extern "C" FFI 首版（2026-12-20 晚续 3）
+
+- **语法**：新增关键字 `extern`；`extern "C" { fn name(params) -> ret; ... }`（块）与 `extern "C" fn name(...) -> ret;`（单项），支持 `pub extern "C"`、模块内声明、`use alias`。参数需具名（`name: Type`），返回省略为 `Unit`/C void；非 `"C"` ABI 在 HIR 降级报错。
+- **模块/HIR/typeck**：`ModuleTable` 把每个 extern 函数按普通 `Function` 项注册（canonical 为模块限定名，`symbol` 保留源码短名）；`HirItem::Extern(HirExternFn { name, symbol, params, ret, span })`；infer 注册为 `Scheme::mono(Ty::Fun(params, ret))`，因此参数个数/类型检查完整生效，未声明符号仍按外部库路径/严格名字规则处理。
+- **MIR**：`MirModule.externs: Vec<MirExtern>`；`ModuleCtx.extern_fns` 用 `resolve_htype` + `mir_ty` 映射签名（支持标量、String/List/struct/enum/元组指针为 I64），仅记录实际调用到的 extern 符号，按符号名去重排序输出；调用处直接以原符号名生成 `Call`（参数类型触发 `lower_one_arg` 值复制/CoW 规则）。
+- **Codegen**：每个 `MirExtern` 以 `Linkage::Import` 声明并用原始符号名调用；若符号已在内建 `RUNTIME_FNS` 表中则校验签名一致后复用（避免重复导入）；签名冲突报错。运行时新增 `konlina_rt_abs_i32`、`konlina_rt_lerp` 供 FFI 实测，并加入 `force_link`。
+- **验证**：workspace 102 项测试全过、无警告；parser 测试覆盖块/单项声明；MIR 测试检查 externs 表、签名与“未调用 extern 不导入”；e2e 原生 exe 测试覆盖模块内 `pub extern` + `use` 别名、单项 `extern "C" fn`、void 调用、运行时同名符号复用、i32/f64 参数返回，输出 `7 / 12 / 12.5 / 9`；ABI/参数个数错误诊断测试通过；`examples/showcase.kon` 加入 extern 调用并输出 `ffi=42`。
+- **边界**：当前外部符号依赖最终链接可见的符号（运行时 rlib + 系统 CRT）；尚无 `#[link]`/库名指定、C 字符串/裸指针、C 结构体布局、回调函数指针。

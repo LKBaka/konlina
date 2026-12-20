@@ -293,3 +293,55 @@ fn short_circuit_lowers_rhs_only_on_demand() {
         .count();
     assert_eq!(const_bool_assigns, 1, "短路路径应有一个常量结果赋值");
 }
+
+
+#[test]
+fn lowers_extern_c_declarations_and_calls() {
+    let src = r#"
+extern "C" {
+    fn konlina_rt_abs_i32(x: i32) -> i32;
+    fn konlina_rt_gc_collect();
+    fn never_called(x: i32) -> i32;
+}
+fn main() -> i32 {
+    konlina_rt_gc_collect();
+    konlina_rt_abs_i32(-3)
+}
+"#;
+    let m = mir(src).unwrap();
+    let syms: Vec<&str> = m.externs.iter().map(|e| e.symbol.as_str()).collect();
+    assert!(syms.contains(&"konlina_rt_abs_i32"), "{:?}", syms);
+    assert!(syms.contains(&"konlina_rt_gc_collect"), "{:?}", syms);
+    assert!(!syms.contains(&"never_called"), "未调用的 extern 不应导入: {:?}", syms);
+
+    let abs = m
+        .externs
+        .iter()
+        .find(|e| e.symbol == "konlina_rt_abs_i32")
+        .unwrap();
+    assert_eq!(abs.params, vec![MirTy::I32]);
+    assert_eq!(abs.ret, MirTy::I32);
+    let gc = m
+        .externs
+        .iter()
+        .find(|e| e.symbol == "konlina_rt_gc_collect")
+        .unwrap();
+    assert!(gc.params.is_empty());
+    assert_eq!(gc.ret, MirTy::Unit);
+
+    let f = &m.functions[0];
+    let mut called: Vec<String> = Vec::new();
+    for b in &f.blocks {
+        for s in &b.stmts {
+            match s {
+                MirStmt::Call { func, .. } => called.push(func.clone()),
+                MirStmt::Assign { value: MirRvalue::Call { func, .. }, .. } => {
+                    called.push(func.clone())
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(called.contains(&"konlina_rt_gc_collect".to_string()), "{:?}", called);
+    assert!(called.contains(&"konlina_rt_abs_i32".to_string()), "{:?}", called);
+}

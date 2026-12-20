@@ -157,6 +157,25 @@ pub fn emit_object(module: &MirModule) -> CResult<Vec<u8>> {
         rt.insert((*name).to_string(), CallTarget { id, params: params.to_vec(), ret: *ret });
     }
 
+    // 2.5 声明 extern "C" 外部函数导入符号（与运行时表去重：若已由运行时导出则复用）
+    for e in &module.externs {
+        if let Some(existing) = rt.get(&e.symbol) {
+            if existing.params != e.params || existing.ret != e.ret {
+                return Err(CodegenError::new(format!(
+                    "外部符号 `{}` 的签名与内建运行时导出冲突",
+                    e.symbol
+                )));
+            }
+            continue;
+        }
+        let sig = make_signature(call_conv, &e.params, e.ret);
+        let id = obj.declare_function(&e.symbol, Linkage::Import, &sig).map_err(me)?;
+        rt.insert(
+            e.symbol.clone(),
+            CallTarget { id, params: e.params.clone(), ret: e.ret },
+        );
+    }
+
     // 3. 字符串字面量放入只读数据段
     let mut strings: Vec<String> = Vec::new();
     for f in &module.functions {

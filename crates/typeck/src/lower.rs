@@ -400,6 +400,34 @@ impl<'a> LowerCtx<'a> {
                     let ht = self.lower_trait(t, module)?;
                     out.push(HirItem::Trait(ht));
                 }
+                Item::Extern(block) => {
+                    if block.abi != "C" {
+                        return self.err(
+                            format!("暂只支持 `extern \"C\"`，遇到 `extern \"{}\"`", block.abi),
+                            block.span,
+                        );
+                    }
+                    let empty = HashSet::new();
+                    for ef in &block.functions {
+                        let name = join_path(module, &ef.name);
+                        let params = ef
+                            .params
+                            .iter()
+                            .map(|p| self.lower_type(&p.ty, &empty))
+                            .collect::<LResult<Vec<_>>>()?;
+                        let ret = match &ef.ret {
+                            Some(t) => Some(self.lower_type(t, &empty)?),
+                            None => None,
+                        };
+                        out.push(HirItem::Extern(HirExternFn {
+                            name,
+                            symbol: ef.name.clone(),
+                            params,
+                            ret,
+                            span: ef.span,
+                        }));
+                    }
+                }
                 Item::Impl(im) => {
                     let generics: Vec<String> =
                         im.generics.iter().map(|g| g.name.clone()).collect();

@@ -125,6 +125,17 @@ pub enum HirItem {
     Impl(HirImpl),
     /// `use` 在 HIR 中仅记录路径，供诊断/IDE 使用。
     Use(Vec<String>),
+    /// `extern "C"` 外部函数声明：`name` 为语言侧规范名，`symbol` 为链接符号名。
+    Extern(HirExternFn),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirExternFn {
+    pub name: String,
+    pub symbol: String,
+    pub params: Vec<HType>,
+    pub ret: Option<HType>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]

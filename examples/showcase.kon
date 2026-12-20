@@ -22,7 +22,13 @@
 //   42
 //   hi 5 6
 //   str 9
+//   ffi=42
 //   19900 true
+
+// extern "C"：直接调用静态运行时导出的 C ABI 符号
+extern "C" {
+    fn konlina_rt_abs_i32(x: i32) -> i32;
+}
 
 struct Point {
     x: i32,
@@ -128,6 +134,9 @@ fn main() -> i32 {
     // 泛型结构体
     let w = Wrap { value: "str" };
     print(unwrap(w)); print(" "); print(b.p.x); print("\n");
+
+    // extern "C" 外部函数调用
+    print("ffi="); print(konlina_rt_abs_i32(-42)); print("\n");
 
     // 循环分配后显式 GC：存活对象完好
     let n = 0;

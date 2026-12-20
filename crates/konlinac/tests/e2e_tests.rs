@@ -436,3 +436,56 @@ fn main() -> i32 {
     assert_eq!(out, expected, "泛型单态化输出不符");
     assert_eq!(code, 0);
 }
+
+#[test]
+fn extern_c_calls_resolve_runtime_symbols() {
+    let src = r#"
+mod ffi {
+    pub extern "C" {
+        fn konlina_rt_abs_i32(x: i32) -> i32;
+    }
+}
+
+extern "C" {
+    fn konlina_rt_lerp(a: f64, b: f64, t: f64) -> f64;
+    fn konlina_rt_gc_collect();
+}
+
+use ffi::konlina_rt_abs_i32 as abs;
+extern "C" fn konlina_rt_sqrt(x: f64) -> f64;
+
+fn apply(x: i32) -> i32 { abs(x) }
+
+fn main() -> i32 {
+    print(abs(-7)); print("\n");
+    print(apply(-12)); print("\n");
+    print(konlina_rt_lerp(10.0, 20.0, 0.25)); print("\n");
+    konlina_rt_gc_collect();
+    print(konlina_rt_sqrt(81.0)); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run("extern_c", src);
+    assert_eq!(out, "7\n12\n12.5\n9\n", "extern C 输出不符");
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn rejects_unsupported_abi_and_extern_arity() {
+    let abi_err = konlinac::check_source(
+        "extern \"Rust\" { fn f(x: i32) -> i32; }\nfn main() -> i32 { 0 }",
+    )
+    .unwrap_err();
+    assert!(abi_err.contains("extern \"C\""), "{}", abi_err);
+
+    let arity_err = konlinac::compile_object(
+        "extern \"C\" { fn konlina_rt_abs_i32(x: i32) -> i32; }\nfn main() -> i32 { konlina_rt_abs_i32(1, 2) }",
+    )
+    .unwrap_err();
+    // 参数个数错误应在类型检查或 MIR 阶段报出
+    assert!(
+        arity_err.contains("参数") || arity_err.contains("arity") || arity_err.contains("Mismatch"),
+        "{}",
+        arity_err
+    );
+}

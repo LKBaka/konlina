@@ -52,6 +52,14 @@ struct FnSig {
 }
 
 #[derive(Debug, Clone)]
+struct ExternSig {
+    symbol: String,
+    params: Vec<MirTy>,
+    ret: MirTy,
+    param_tys: Vec<Ty>,
+}
+
+#[derive(Debug, Clone)]
 struct StructDecl {
     generics: Vec<String>,
     fields: Vec<(String, HType)>,
@@ -91,6 +99,10 @@ struct ModuleCtx<'a> {
     generic_fns: HashSet<String>,
     /// 按需生成并缓存的单态化函数体。
     bodies: RefCell<Vec<MirFunction>>,
+    /// 外部函数声明：语言规范名 → 链接符号与机器签名。
+    extern_fns: HashMap<String, ExternSig>,
+    /// 实际被调用到的外部函数规范名（只导入用到的符号）。
+    used_externs: RefCell<HashSet<String>>,
     structs: HashMap<String, StructDecl>,
     enums: HashMap<String, EnumDeclM>,
     variants: HashMap<String, VariantRef>,
@@ -159,6 +171,8 @@ impl<'a> ModuleCtx<'a> {
             sigs: RefCell::new(HashMap::new()),
             generic_fns: HashSet::new(),
             bodies: RefCell::new(Vec::new()),
+            extern_fns: HashMap::new(),
+            used_externs: RefCell::new(HashSet::new()),
             structs: HashMap::new(),
             enums: HashMap::new(),
             variants: HashMap::new(),
@@ -229,6 +243,35 @@ impl<'a> ModuleCtx<'a> {
                     );
                 }
                 _ => {}
+            }
+        }
+
+        // extern "C" 外部函数声明
+        for item in &hir.items {
+            if let HirItem::Extern(e) = item {
+                let params = e
+                    .params
+                    .iter()
+                    .map(|h| ctx.resolve_htype(h, &HashMap::new()))
+                    .collect::<Vec<_>>();
+                let mut param_mirs = Vec::with_capacity(params.len());
+                for t in &params {
+                    param_mirs.push(ctx.mir_ty(t, e.span)?);
+                }
+                let ret_ty = match &e.ret {
+                    Some(h) => ctx.resolve_htype(h, &HashMap::new()),
+                    None => Ty::unit(),
+                };
+                let ret = ctx.mir_ty(&ret_ty, e.span)?;
+                ctx.extern_fns.insert(
+                    e.name.clone(),
+                    ExternSig {
+                        symbol: e.symbol.clone(),
+                        params: param_mirs,
+                        ret,
+                        param_tys: params,
+                    },
+                );
             }
         }
 
@@ -546,7 +589,24 @@ pub fn lower_module(hir: &HirProgram, checked: &CheckedProgram) -> MResult<MirMo
     }
     // 降级期间按需生成的泛型单态化实例
     functions.extend(ctx.bodies.borrow_mut().drain(..));
-    Ok(MirModule { functions })
+
+    // 只把实际调用到的外部符号交给后端导入（按符号名去重、排序保证确定性）
+    let mut keys: Vec<String> = ctx.used_externs.borrow().iter().cloned().collect();
+    keys.sort();
+    let mut externs = Vec::new();
+    let mut seen_symbols: HashSet<String> = HashSet::new();
+    for key in keys {
+        if let Some(e) = ctx.extern_fns.get(&key) {
+            if seen_symbols.insert(e.symbol.clone()) {
+                externs.push(MirExtern {
+                    symbol: e.symbol.clone(),
+                    params: e.params.clone(),
+                    ret: e.ret,
+                });
+            }
+        }
+    }
+    Ok(MirModule { functions, externs })
 }
 
 struct LoopCtx {
@@ -1516,6 +1576,38 @@ impl<'a> FnLower<'a> {
             _ => return Err(err("代码生成暂只支持直接函数调用与方法调用", span)),
         };
         let name = path.join("::");
+
+        // extern "C" 外部函数调用：按原符号名透传
+        if let Some(ext) = self.ctx.extern_fns.get(&name).cloned() {
+            self.ctx.used_externs.borrow_mut().insert(name.clone());
+            if args.len() != ext.params.len() {
+                return Err(err(
+                    format!(
+                        "外部函数 `{}` 参数个数不匹配：期待 {}，实际 {}",
+                        name,
+                        ext.params.len(),
+                        args.len()
+                    ),
+                    span,
+                ));
+            }
+            let mut ops = Vec::new();
+            for ((a, pty), pm) in args
+                .iter()
+                .zip(ext.param_tys.iter())
+                .zip(ext.params.iter())
+            {
+                if let Some(op) = self.lower_one_arg(a, pty, *pm)? {
+                    ops.push(op);
+                }
+            }
+            let sig = FnSig {
+                params: ext.params,
+                ret: ext.ret,
+                param_tys: ext.param_tys,
+            };
+            return Ok(self.finish_call(&ext.symbol, &sig, ops));
+        }
 
         if path.len() == 1 && name == "print" {
             if args.len() != 1 {

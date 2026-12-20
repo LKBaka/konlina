@@ -187,7 +187,16 @@ pub struct MirFunction {
     pub entry: BlockId,
 }
 
+/// 外部符号声明（`extern "C"`）：后端按原始符号名导入调用。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MirExtern {
+    pub symbol: String,
+    pub params: Vec<MirTy>,
+    pub ret: MirTy,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MirModule {
     pub functions: Vec<MirFunction>,
+    pub externs: Vec<MirExtern>,
 }
