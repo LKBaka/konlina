@@ -284,7 +284,8 @@ fn collect_strings_stmt(stmt: &MirStmt, out: &mut Vec<String>) {
             MirRvalue::Use(op)
             | MirRvalue::Unary { operand: op, .. }
             | MirRvalue::FieldGet { base: op, .. }
-            | MirRvalue::EnumTag { base: op } => collect_strings_operand(op, out),
+            | MirRvalue::EnumTag { base: op }
+            | MirRvalue::Cast { operand: op, .. } => collect_strings_operand(op, out),
             MirRvalue::Binary { lhs, rhs, .. } | MirRvalue::ListGet { base: lhs, index: rhs, .. } => {
                 collect_strings_operand(lhs, out);
                 collect_strings_operand(rhs, out);
@@ -518,7 +519,59 @@ impl<'a> BodyGen<'a> {
                 let base_v = self.value(base, MirTy::I64);
                 Ok(self.b.ins().load(types::I64, MemFlags::new(), base_v, Offset32::new(16)))
             }
+            MirRvalue::Cast { from, to, operand } => self.cast(*from, *to, operand),
         }
+    }
+
+    /// 标量 `as` 转换：整数/浮点（含 bool/char 的整数表示）。
+    fn cast(&mut self, from: MirTy, to: MirTy, operand: &MirOperand) -> CResult<Value> {
+        let v = self.value(operand, from);
+        if from == to {
+            return Ok(v);
+        }
+        let int_like = |m: MirTy| {
+            matches!(m, MirTy::I32 | MirTy::I64 | MirTy::Bool | MirTy::Char)
+        };
+        let Some(src_ty) = cl_ty(from) else {
+            return Err(CodegenError::new(format!("无法转换 Unit 类型: {:?}", from)));
+        };
+        let Some(dst_ty) = cl_ty(to) else {
+            return Err(CodegenError::new(format!("无法转换为 Unit 类型: {:?}", to)));
+        };
+        if int_like(to) {
+            if from == MirTy::F64 {
+                if dst_ty == types::I8 {
+                    let t = self.b.ins().fcvt_to_sint_sat(types::I32, v);
+                    return Ok(self.b.ins().ireduce(types::I8, t));
+                }
+                return Ok(self.b.ins().fcvt_to_sint_sat(dst_ty, v));
+            }
+            if int_like(from) {
+                if src_ty == dst_ty {
+                    return Ok(v);
+                }
+                if src_ty.bits() < dst_ty.bits() {
+                    return Ok(self.b.ins().sextend(dst_ty, v));
+                }
+                return Ok(self.b.ins().ireduce(dst_ty, v));
+            }
+        } else if to == MirTy::F64 {
+            if from == MirTy::F64 {
+                return Ok(v);
+            }
+            if int_like(from) {
+                let iv = if src_ty.bits() < 32 {
+                    self.b.ins().sextend(types::I32, v)
+                } else {
+                    v
+                };
+                return Ok(self.b.ins().fcvt_from_sint(types::F64, iv));
+            }
+        }
+        Err(CodegenError::new(format!(
+            "不支持的 `as` 类型转换：{:?} -> {:?}",
+            from, to
+        )))
     }
 
     fn target(&self, func: &str) -> CResult<CallTarget> {

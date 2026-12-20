@@ -1,7 +1,54 @@
-// 标准库：文件系统接口占位。
-// 当前尚无 C 字符串/裸指针 FFI，先用占位实现打通 std 加载与类型检查；
-// 待 FFI 进阶后替换为真实的 syscall/libc 实现。
+// 标准库：文件系统（通过 libc/CRT 的 FILE* 接口实现）。
+// 路径与内容使用 String.as_str_ptr() 转成 NUL 结尾 C 字符串；
+// 指针/大小使用 i64（通过 `as i64` 转换），与 C 的 size_t / long 在 64 位平台上一致。
+extern "C" {
+    fn fopen(path: i64, mode: i64) -> i64;
+    fn fseek(stream: i64, offset: i64, whence: i32) -> i32;
+    fn ftell(stream: i64) -> i64;
+    fn fread(ptr: i64, size: i64, count: i64, stream: i64) -> i64;
+    fn fwrite(ptr: i64, size: i64, count: i64, stream: i64) -> i64;
+    fn fclose(stream: i64) -> i32;
+    fn malloc(size: i64) -> i64;
+    fn free(ptr: i64);
+    fn konlina_rt_str_from_buf(ptr: i64, len: i64) -> String;
+}
+
+/// 读取整个文件为 String（失败返回 `Err(error(...))`）。
 pub fn read(path: String) -> Result<String, Error> {
-    let _path = path;
-    Ok("")
+    let file = fopen(path.as_str_ptr(), "rb".as_str_ptr());
+    if file == (0 as i64) {
+        return Err(error("fs::read: cannot open file"));
+    }
+    let _seek_end = fseek(file, 0 as i64, 2);
+    let size = ftell(file);
+    if size < (0 as i64) {
+        let _closed = fclose(file);
+        return Err(error("fs::read: cannot determine file size"));
+    }
+    let _seek_start = fseek(file, 0 as i64, 0);
+    let buf = malloc(size + (1 as i64));
+    if buf == (0 as i64) {
+        let _closed = fclose(file);
+        return Err(error("fs::read: out of memory"));
+    }
+    let got = fread(buf, 1 as i64, size, file);
+    let _closed = fclose(file);
+    let text = konlina_rt_str_from_buf(buf, got);
+    free(buf);
+    Ok(text)
+}
+
+/// 把 String 内容整体写入文件（覆盖写，失败返回 `Err(error(...))`）。
+pub fn write(path: String, content: String) -> Result<Unit, Error> {
+    let file = fopen(path.as_str_ptr(), "wb".as_str_ptr());
+    if file == (0 as i64) {
+        return Err(error("fs::write: cannot open file"));
+    }
+    let len = content.len() as i64;
+    let written = fwrite(content.as_str_ptr(), 1 as i64, len, file);
+    let _closed = fclose(file);
+    if written != len {
+        return Err(error("fs::write: short write"));
+    }
+    Ok(())
 }

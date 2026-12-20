@@ -65,3 +65,22 @@ fn string_cstr_is_nul_terminated_for_literal_and_concat() {
         assert_eq!(*p3, 0, "空 String 应指向空 C 字符串");
     }
 }
+
+
+#[test]
+fn string_from_buf_copies_bytes_and_nul() {
+    let src = b"xyz";
+    let s = konlina_rt_str_from_buf(src.as_ptr(), 3);
+    assert_eq!(konlina_rt_str_len(s), 3);
+    let p = konlina_rt_str_cstr(s);
+    unsafe {
+        assert_eq!(std::slice::from_raw_parts(p, 3), b"xyz");
+        assert_eq!(*p.add(3), 0);
+    }
+    let empty = konlina_rt_str_from_buf(src.as_ptr(), -5);
+    assert_eq!(konlina_rt_str_len(empty), 0);
+    let pe = konlina_rt_str_cstr(empty);
+    unsafe {
+        assert_eq!(*pe, 0);
+    }
+}

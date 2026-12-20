@@ -110,6 +110,12 @@ pub enum MirRvalue {
     ListGet { base: MirOperand, index: MirOperand, elem_ty: MirTy },
     /// 读取枚举 tag（载荷偏移 16 处的 I64）。
     EnumTag { base: MirOperand },
+    /// 标量类型转换（`as`）：整数/浮点之间。
+    Cast {
+        from: MirTy,
+        to: MirTy,
+        operand: MirOperand,
+    },
 }
 
 /// 语句：赋值或不使用返回值的调用（如 `print`）。

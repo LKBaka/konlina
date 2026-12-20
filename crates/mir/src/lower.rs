@@ -385,6 +385,8 @@ impl<'a> ModuleCtx<'a> {
             "char" => Ok(MirTy::Char),
             "Unit" | "Never" => Ok(MirTy::Unit),
             "String" => Ok(MirTy::Str),
+            // 内建 Error 值：用一个单字段（message: String）的堆对象承载
+            "Error" => Ok(MirTy::Struct),
             n if self.structs.contains_key(n) => Ok(MirTy::Struct),
             n if self.enums.contains_key(n) => Ok(MirTy::Enum),
             other => Err(err(
@@ -1013,9 +1015,42 @@ impl<'a> FnLower<'a> {
 
             HirExprKind::StructLit { path, fields } => self.lower_struct_lit(e, path, fields),
 
+            HirExprKind::Cast { expr: inner, ty } => {
+                let from_ty = self.expr_ty(inner)?;
+                let to_raw = self.ctx.resolve_htype(ty, &HashMap::new());
+                let to_ty = subst_opt(&to_raw, &self.generic_args);
+                let from_mir = self.ctx.mir_ty(&from_ty, inner.span)?;
+                let to_mir = self.ctx.mir_ty(&to_ty, span)?;
+                let op = self.lower_expr(inner)?;
+                if from_mir == to_mir {
+                    return Ok(op);
+                }
+                if !matches!(
+                    (from_mir, to_mir),
+                    (
+                        MirTy::I32 | MirTy::I64 | MirTy::F64 | MirTy::Bool | MirTy::Char,
+                        MirTy::I32 | MirTy::I64 | MirTy::F64 | MirTy::Bool | MirTy::Char
+                    )
+                ) {
+                    return Err(err(
+                        format!("`as` 类型转换暂只支持标量之间的转换：{:?} -> {:?}", from_ty, to_ty),
+                        span,
+                    ));
+                }
+                let d = self.temp(to_mir);
+                self.emit_stmt(MirStmt::Assign {
+                    dest: d,
+                    value: MirRvalue::Cast {
+                        from: from_mir,
+                        to: to_mir,
+                        operand: op,
+                    },
+                });
+                Ok(MirOperand::Copy(d))
+            }
+
             HirExprKind::Closure { .. } => Err(err("代码生成暂不支持闭包", span)),
             HirExprKind::Try(_) => Err(err("代码生成暂不支持 `?` 错误传播", span)),
-            HirExprKind::Cast { .. } => Err(err("代码生成暂不支持 `as` 类型转换", span)),
             HirExprKind::Await(_) => Err(err("代码生成暂不支持 `await`", span)),
         }
     }
@@ -1609,6 +1644,14 @@ impl<'a> FnLower<'a> {
             return Ok(self.finish_call(&ext.symbol, &sig, ops));
         }
 
+        if path.len() == 1 && name == "error" {
+            if args.len() != 1 {
+                return Err(err("`error` 期待 1 个参数（消息 String）", span));
+            }
+            let msg = self.lower_expr(&args[0])?;
+            let d = self.emit_alloc(2, 0, vec![(MirTy::Str, msg)], MirTy::Struct);
+            return Ok(MirOperand::Copy(d));
+        }
         if path.len() == 1 && name == "print" {
             if args.len() != 1 {
                 return Err(err("`print` 期待 1 个参数", span));

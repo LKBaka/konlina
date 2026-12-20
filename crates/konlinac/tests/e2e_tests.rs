@@ -521,22 +521,32 @@ fn workspace_std_dir() -> std::path::PathBuf {
 fn stdlib_modules_compile_and_run() {
     let dir = unique_dir("stdlib");
     let main_path = dir.join("main.kon");
-    fs::write(
-        &main_path,
-        r#"
+    let data = dir.join("data.txt");
+    let missing = dir.join("missing.txt");
+    let data_s = data.to_string_lossy().replace('\\', "/");
+    let missing_s = missing.to_string_lossy().replace('\\', "/");
+    let template = r#"
 use std::math::abs_i32 as abs;
 use std::math::clamp_i32;
 use std::string::concat3;
-use std::fs::read;
+use std::fs::{read, write};
 use std::json::Json;
 
 fn main() -> i32 {
     print(abs(-42)); print("\n");
     print(clamp_i32(15, 0, 10)); print("\n");
     print(concat3("kon", "li", "na")); print("\n");
-    match read("x.txt") {
+    match write("__DATA__", "hello std::fs") {
+        Ok(_) => { print("write-ok\n"); },
+        Err(_) => { print("write-err\n"); },
+    }
+    match read("__DATA__") {
         Ok(s) => { print(s); print("|\n"); },
         Err(_) => { print("read-err\n"); },
+    }
+    match read("__MISS__") {
+        Ok(_) => { print("unexpected-ok\n"); },
+        Err(_) => { print("missing-err\n"); },
     }
     match Json::parse("raw") {
         Ok(j) => { print(j.raw); print("\n"); },
@@ -544,18 +554,42 @@ fn main() -> i32 {
     }
     0
 }
-"#,
-    )
-    .unwrap();
+"#;
+    let src = template
+        .replace("__DATA__", &data_s)
+        .replace("__MISS__", &missing_s);
+    fs::write(&main_path, src).unwrap();
     let exe = dir.join("prog.exe");
     let cfg = konlina_syntax::LoaderConfig { std_dir: Some(workspace_std_dir()) };
     konlinac::build_executable_file_with_config(&main_path, &exe, &cfg)
         .unwrap_or_else(|e| panic!("build failed: {}", e));
     let out = run_exe(&exe);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(stdout, "42\n10\nkonlina\n|\nraw\n", "std 模块输出不符");
+    assert_eq!(
+        stdout,
+        "42\n10\nkonlina\nwrite-ok\nhello std::fs|\nmissing-err\nraw\n",
+        "std 模块输出不符"
+    );
     assert_eq!(out.status.code(), Some(0));
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scalar_casts_between_int_and_float() {
+    let src = r#"
+fn main() -> i32 {
+    print(7 as i64); print("\n");
+    print(3.9 as i32); print("\n");
+    print((42 as i64) as i32); print("\n");
+    print((5 as f64) / (2 as f64)); print("\n");
+    let x = 10;
+    print((x as i64) + (5 as i64)); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run("casts", src);
+    assert_eq!(out, "7\n3\n42\n2.5\n15\n", "标量 as 转换输出不符");
+    assert_eq!(code, 0);
 }
 
 #[test]

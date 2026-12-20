@@ -20,7 +20,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 当前可编译的语言子集：`i32/i64/f64/bool/char/Unit`、String、struct、enum（含 Option/Result）、List、元组、`&T`（堆对象引用）；函数/方法（含递归、泛型函数按调用点单态化）、`let`/赋值、算术/比较/逻辑（含短路）、`if/else`、`while`/`loop`/`break`/`continue`、结构体/枚举/元组/List/字符串字面量模式 `match`（含嵌套模式、守卫、or-pattern）、`print(...)`（标量与 String）、`sqrt`、`len(List/String)`、`gc_collect`/`gc_live`、`extern "C"` 外部函数声明与调用、`return`。  
 `konlinac examples/demo.kon -o demo.exe` 产出可运行原生 exe（约 170KB，链接 Rust 运行时后单文件）。
 
-测试基线：`cargo test --workspace` 108 项全过（9 lexer + 15 parser + 8 module + 19 infer + 19 semantic + 14 mir + 19 e2e + 4 runtime GC + 1 doc），`cargo check --workspace --all-targets` 无警告。
+测试基线：`cargo test --workspace` 110 项全过（9 lexer + 15 parser + 8 module + 19 infer + 19 semantic + 14 mir + 20 e2e + 5 runtime GC + 1 doc），`cargo check --workspace --all-targets` 无警告。
 
 标准库目录 `std/` 已建立骨架（`std/mod.kon` + math/string/fs/json/config），通过 `use std::...` 自动加载；`--std <dir>` 或 `KONLINA_STD` 可显式指定标准库根。
 
@@ -82,7 +82,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - [x] struct/enum/List 语言层构造/字段/索引/模式解构（复用通用堆分配；String 拼接/相等/长度/打印已有）
 - [ ] 复合类型运行时增强：复合值打印、`List.map/sum`、列表边界检查与更多运行时辅助
 - [ ] 体积目标：总 exe ≤5MB，核心运行时 1–3MB（当前 demo exe ≈170KB，Release 构建可进一步压缩）
-- [x] `extern "C"` 外部函数声明与调用首版：块声明/单项声明、模块内 `pub extern` 与 `use` 别名、C ABI 签名（标量/堆对象指针映射）、MIR `MirExtern`（只导入实际调用到的符号）、Cranelift 原始符号 Import 与运行时导出符号去重复用；默认链接系统 C 运行时（Linux GNU 显式追加 `-lm -lc -lpthread -ldl -lrt` 走 glibc/libm，Windows 走 rustc 默认 UCRT）；`String.as_str_ptr()` 返回 NUL 结尾 C 字节指针（String 载荷尾部保留 `\0`，供 `extern "C"` 的 i64 指针形参直接使用）；非移动 GC 保证跨 FFI 指针稳定
+- [x] `extern "C"` 外部函数声明与调用首版：块声明/单项声明、模块内 `pub extern` 与 `use` 别名、C ABI 签名（标量/堆对象指针映射）、MIR `MirExtern`（只导入实际调用到的符号）、Cranelift 原始符号 Import 与运行时导出符号去重复用；默认链接系统 C 运行时（Linux GNU 显式追加 `-lm -lc -lpthread -ldl -lrt` 走 glibc/libm，Windows 走 rustc 默认 UCRT）；`String.as_str_ptr()` 返回 NUL 结尾 C 字节指针（String 载荷尾部保留 `\0`，供 `extern "C"` 的 i64 指针形参直接使用）；标量 `as` 转换（i32/i64/f64/bool/char）；内建 `error(String) -> Error`（堆对象承载消息，供 `Result Err`）；`konlina_rt_str_from_buf(ptr,len)->String`；非移动 GC 保证跨 FFI 指针稳定
 - [ ] FFI 进阶：`#[link]`/系统库链接、C 字符串与裸指针类型、结构体按 C 布局传参、回调函数指针
 - [ ] 独立分发：`konlinac` 不再依赖宿主 `rustc` 做最终链接（直接调 `rust-lld`/`link.exe` + 系统 CRT）
 
@@ -90,7 +90,8 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 
 - [x] `std/` 目录骨架与编译器标准库搜索路径：`std/mod.kon` 根与 `math/string/fs/json/config` 模块；搜索顺序 `--std` > `KONLINA_STD` > 入口文件祖先 `std/` > 当前目录 `std/` > 编译器可执行文件祖先 `std/`；源码出现 `std::` 路径时自动注入 `std` 模块树（未引用不注入），显式 `mod std;` 也可从搜索根定位；未找到时给明确诊断
 - [x] `std::math`（abs/min/max/clamp）、`std::string`（length/is_empty/concat/concat3）纯 Konlina 实现并可用于原生 exe
-- [ ] 标准库核心真实实现：文件、网络、JSON、时间、正则（当前 `std::fs`/`std::json`/`std::config` 为占位实现，待裸指针/C 字符串 FFI 与真实 syscall 接入）
+- [x] `std::fs::read/write` 真实实现：通过 `extern "C"` 调 libc/CRT 的 `fopen/fseek/ftell/fread/fwrite/fclose/malloc/free` + `String.as_str_ptr()` + `konlina_rt_str_from_buf`；失败路径返回 `Err(error(msg))`
+- [ ] 标准库核心真实实现：网络、时间、正则；`std::json`/`std::config` 仍为占位实现（`std::fs` 已真实实现）
 - [ ] 包仓库：SQLite、HTTP server 等扩展包
 - [ ] `kongo`：类 cargo 的包管理器（`kongo.toml`、依赖解析、锁文件、中心仓库）
 
@@ -224,3 +225,14 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - typeck 内建方法 `String.as_str_ptr() -> i64`；MIR 方法调用分派走 `konlina_rt_str_cstr`。目前没有裸指针类型，所以返回 `i64` 原始地址，extern 侧用 `fn strlen(p: i64) -> i64;` 这类声明接收。
 - 验证：runtime 新增 `string_cstr_is_nul_terminated_for_literal_and_concat`（字面量/拼接/空串尾部 NUL）；e2e 新增 `string_as_str_ptr_passes_c_strings_to_extern_c`（`strlen` 实测 3/11/0/12）；全 workspace 108 项过、无警告；新增 `examples/ffi.kon` 实测输出 3/7/0/hello from ffi/3.25。
 - 边界：`as_str_ptr` 返回的指针指向 String 载荷，生命周期依赖该 String 对象仍存活（不要保存裸地址跨 GC/超出变量作用域）；外部分配的 C 字符串导入、`*const u8` 具名指针类型后续再加。
+
+
+### as_str_ptr 实战：真实 std::fs + 标量 as + Error（2026-12-20 晚续 7）
+
+- **标量 `as` 转换**：MIR 新增 `MirRvalue::Cast { from, to, operand }`；codegen 实现整数（I32/I64/Bool/Char 之间的 sextend/ireduce）与整数↔F64（fcvt_from_sint/fcvt_to_sint_sat），同表示的种别（如 char/i32）直接返回；MIR 降级 `HirExprKind::Cast`。
+- **Error 值**：typeck 注册内建 `error(String) -> Error`；MIR `Ty::Con("Error")` 映射为单字段堆对象（`MirTy::Struct`，字段 0 为消息 String）；`error(msg)` 产生 Alloc(kind=2) 指针，可放入 `Result::Err` 并由模式绑定/传递。
+- **Unit 类型统一**：typeck `resolve_hty` 把注解 `Unit` 映射为 `Ty::unit()`（Tuple([])），修复 `Ok(())` 无法与 `Result<Unit, E>` 合一的问题。
+- **运行时**：新增 `konlina_rt_str_from_buf(ptr, len) -> String`（复制字节并补 NUL，负长度按 0），已纳入 force_link（20 项）。
+- **真实 `std::fs`**：`std/fs.kon` 用 `extern "C"` 声明 `fopen/fseek/ftell/fread/fwrite/fclose/malloc/free` 与 `konlina_rt_str_from_buf`，用 `path.as_str_ptr()` / `"rb".as_str_ptr()` 传 C 字符串，用 `as i64` 处理指针/长度；`read` 失败返回 `Err(error(...))`，`write` 同理；`Ok(())` 返回 Unit。
+- **验证**：workspace 110 项全过、无警告；e2e `stdlib_modules_compile_and_run` 实测真实 write/read 临时文件（输出 `write-ok / hello std::fs| / missing-err`）；新增 e2e `scalar_casts_between_int_and_float`（输出 7/3/42/2.5/15）；runtime 新增 `string_from_buf` 测试；`examples/std_demo.kon` 更新为先写 `std_demo_tmp.txt` 再读并输出（实测后清理临时文件）。
+- **注意**：`std/fs` 的 `fseek(offset)` / `ftell` 按 64 位 long/size_t 假设（Windows long 为 32 位但成功路径小文件可用；错误路径值可能不准确，待平台抽象）；`std::json`/`config` 仍占位。

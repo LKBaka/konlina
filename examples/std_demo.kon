@@ -6,19 +6,22 @@
 // 或显式指定标准库目录：
 //   target\release\konlinac.exe --std .\std examples\std_demo.kon -o std_demo.exe
 //
+// 注意：会在当前目录写入临时文件 std_demo_tmp.txt 用于演示真实文件读写。
+//
 // 预期输出：
 //   42
 //   10
 //   konlina
 //   4
-//
+//   write-ok
+//   hello std::fs
 //   {"x":1}
 //   localhost
 
 use std::math::abs_i32 as abs;
 use std::math::clamp_i32;
 use std::string::{concat3, length};
-use std::fs::read;
+use std::fs::{read, write};
 use std::json::Json;
 use std::config::load as load_config;
 
@@ -28,7 +31,11 @@ fn main() -> i32 {
     print(concat3("kon", "li", "na")); print("\n");
     print(length("abcd")); print("\n");
 
-    match read("x.txt") {
+    match write("std_demo_tmp.txt", "hello std::fs") {
+        Ok(_) => { print("write-ok\n"); },
+        Err(_) => { print("write-err\n"); },
+    }
+    match read("std_demo_tmp.txt") {
         Ok(text) => { print(text); print("\n"); },
         Err(_) => { print("read-err\n"); },
     }

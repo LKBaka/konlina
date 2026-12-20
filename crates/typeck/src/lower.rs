@@ -57,7 +57,9 @@ impl IdGen {
     }
 }
 
-const BUILTIN_FNS: &[&str] = &["print", "sqrt", "len", "map", "sum", "read", "gc_collect", "gc_live"];
+const BUILTIN_FNS: &[&str] = &[
+    "print", "sqrt", "len", "map", "sum", "read", "gc_collect", "gc_live", "error",
+];
 
 fn is_builtin_type(name: &str) -> bool {
     matches!(

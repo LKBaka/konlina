@@ -130,6 +130,22 @@ pub extern "C" fn konlina_rt_str_print(ptr: *const u8) {
     write_out(&String::from_utf8_lossy(bytes));
 }
 
+/// 从任意字节缓冲区创建 String 对象（复制 `len` 字节，尾部补 NUL；供 std::fs 等 FFI 读取使用）。
+#[no_mangle]
+pub extern "C" fn konlina_rt_str_from_buf(ptr: *const u8, len: i64) -> *mut u8 {
+    let len = if len < 0 { 0 } else { len as usize };
+    let obj = gc::alloc_object(gc::KIND_STRING, len as u64, len + 1);
+    if len > 0 && !ptr.is_null() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr, obj.add(gc::HEADER_SIZE), len);
+        }
+    }
+    unsafe {
+        *obj.add(gc::HEADER_SIZE + len) = 0;
+    }
+    obj
+}
+
 /// 字符串拼接（返回新的 String 对象）。
 #[no_mangle]
 pub extern "C" fn konlina_rt_str_concat(a: *const u8, b: *const u8) -> *mut u8 {
@@ -182,7 +198,7 @@ pub extern "C" fn konlina_rt_str_len(ptr: *const u8) -> i32 {
 /// 强制链接器把全部运行时导出符号拉入最终可执行文件（供入口 shim 调用）。
 #[allow(function_casts_as_integer)]
 pub fn force_link() {
-    let refs: [usize; 19] = [
+    let refs: [usize; 20] = [
         konlina_rt_print_i32 as usize,
         konlina_rt_print_i64 as usize,
         konlina_rt_print_f64 as usize,
@@ -202,6 +218,7 @@ pub fn force_link() {
         konlina_rt_abs_i32 as usize,
         konlina_rt_lerp as usize,
         konlina_rt_str_cstr as usize,
+        konlina_rt_str_from_buf as usize,
     ];
     std::hint::black_box(refs);
 }

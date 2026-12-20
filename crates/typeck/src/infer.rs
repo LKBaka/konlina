@@ -283,6 +283,13 @@ impl Inferencer {
             "gc_live".into(),
             Scheme::mono(Ty::Fun(Vec::new(), Box::new(Ty::int()))),
         );
+        self.globals.insert(
+            "error".into(),
+            Scheme::mono(Ty::Fun(
+                vec![Ty::string()],
+                Box::new(Ty::Con("Error".into())),
+            )),
+        );
         // 较少直接使用的自由函数名：宽松多态占位
         for name in ["map", "sum"] {
             self.globals
@@ -2089,8 +2096,10 @@ fn resolve_hty(t: &HType, vars: &HashMap<String, Ty>) -> Ty {
             let args: Vec<Ty> = args.iter().map(|a| resolve_hty(a, vars)).collect();
             if args.is_empty() {
                 match name.as_str() {
+                    // `()` 与 `Unit` 统一为 Tuple([])，避免 `Ok(())` 与 `Result<Unit, E>` 不一致
+                    "Unit" => Ty::unit(),
                     "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32"
-                    | "f64" | "bool" | "char" | "String" | "Unit" | "Error" => Ty::Con(name),
+                    | "f64" | "bool" | "char" | "String" | "Error" => Ty::Con(name),
                     _ => Ty::App(name, Vec::new()),
                 }
             } else {
