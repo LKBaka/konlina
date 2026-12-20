@@ -20,7 +20,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 当前可编译的语言子集：`i32/i64/f64/bool/char/Unit`、String、struct、enum（含 Option/Result）、List、元组、`&T`（堆对象引用）；函数/方法（含递归、泛型函数按调用点单态化）、`let`/赋值、算术/比较/逻辑（含短路）、`if/else`、`while`/`loop`/`break`/`continue`、结构体/枚举/元组/List/字符串字面量模式 `match`（含嵌套模式、守卫、or-pattern）、`print(...)`（标量与 String）、`sqrt`、`len(List/String)`、`gc_collect`/`gc_live`、`extern "C"` 外部函数声明与调用、`return`。  
 `konlinac examples/demo.kon -o demo.exe` 产出可运行原生 exe（约 170KB，链接 Rust 运行时后单文件）。
 
-测试基线：`cargo test --workspace` 102 项全过（9 lexer + 15 parser + 7 module + 19 infer + 19 semantic + 14 mir + 15 e2e + 3 runtime GC + 1 doc），`cargo check --workspace --all-targets` 无警告。
+测试基线：`cargo test --workspace` 103 项全过（9 lexer + 15 parser + 7 module + 19 infer + 19 semantic + 14 mir + 16 e2e + 3 runtime GC + 1 doc），`cargo check --workspace --all-targets` 无警告。
 
 ---
 
@@ -80,7 +80,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - [x] struct/enum/List 语言层构造/字段/索引/模式解构（复用通用堆分配；String 拼接/相等/长度/打印已有）
 - [ ] 复合类型运行时增强：复合值打印、`List.map/sum`、列表边界检查与更多运行时辅助
 - [ ] 体积目标：总 exe ≤5MB，核心运行时 1–3MB（当前 demo exe ≈170KB，Release 构建可进一步压缩）
-- [x] `extern "C"` 外部函数声明与调用首版：块声明/单项声明、模块内 `pub extern` 与 `use` 别名、C ABI 签名（标量/堆对象指针映射）、MIR `MirExtern`（只导入实际调用到的符号）、Cranelift 原始符号 Import 与运行时导出符号去重复用；非移动 GC 保证跨 FFI 指针稳定
+- [x] `extern "C"` 外部函数声明与调用首版：块声明/单项声明、模块内 `pub extern` 与 `use` 别名、C ABI 签名（标量/堆对象指针映射）、MIR `MirExtern`（只导入实际调用到的符号）、Cranelift 原始符号 Import 与运行时导出符号去重复用；默认链接系统 C 运行时（Linux GNU 显式追加 `-lm -lc -lpthread -ldl -lrt` 走 glibc/libm，Windows 走 rustc 默认 UCRT）；非移动 GC 保证跨 FFI 指针稳定
 - [ ] FFI 进阶：`#[link]`/系统库链接、C 字符串与裸指针类型、结构体按 C 布局传参、回调函数指针
 - [ ] 独立分发：`konlinac` 不再依赖宿主 `rustc` 做最终链接（直接调 `rust-lld`/`link.exe` + 系统 CRT）
 
@@ -193,3 +193,9 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - **Codegen**：每个 `MirExtern` 以 `Linkage::Import` 声明并用原始符号名调用；若符号已在内建 `RUNTIME_FNS` 表中则校验签名一致后复用（避免重复导入）；签名冲突报错。运行时新增 `konlina_rt_abs_i32`、`konlina_rt_lerp` 供 FFI 实测，并加入 `force_link`。
 - **验证**：workspace 102 项测试全过、无警告；parser 测试覆盖块/单项声明；MIR 测试检查 externs 表、签名与“未调用 extern 不导入”；e2e 原生 exe 测试覆盖模块内 `pub extern` + `use` 别名、单项 `extern "C" fn`、void 调用、运行时同名符号复用、i32/f64 参数返回，输出 `7 / 12 / 12.5 / 9`；ABI/参数个数错误诊断测试通过；`examples/showcase.kon` 加入 extern 调用并输出 `ffi=42`。
 - **边界**：当前外部符号依赖最终链接可见的符号（运行时 rlib + 系统 CRT）；尚无 `#[link]`/库名指定、C 字符串/裸指针、C 结构体布局、回调函数指针。
+
+
+### 默认系统 C 库链接（2026-12-20 晚续 4）
+
+- `crates/konlinac/src/link.rs` 新增 `default_system_link_args()`：`cfg(all(target_os="linux", target_env="gnu"))` 时给 rustc 追加 `-C link-arg=-lm/-lc/-lpthread/-ldl/-lrt`（glibc 系统显式默认链接）；Windows 沿用 rustc 默认 MSVC/UCRT（`abs`/`floor`/`pow` 等直接可用），其他平台沿用目标默认 libc（如 macOS libSystem）。
+- e2e 新增 `extern_c_can_call_default_system_c_library`：`extern "C"` 声明直接调用 `abs`/`floor`/`pow`，输出 `13 / 3 / 1024`；当前宿主机 Windows 实测通过，Linux glibc 分支为条件编译路径、未在 Linux 宿主实测。

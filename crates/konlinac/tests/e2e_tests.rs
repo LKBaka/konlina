@@ -489,3 +489,25 @@ fn rejects_unsupported_abi_and_extern_arity() {
         arity_err
     );
 }
+
+
+#[test]
+fn extern_c_can_call_default_system_c_library() {
+    let src = r#"
+extern "C" {
+    fn abs(x: i32) -> i32;
+    fn floor(x: f64) -> f64;
+    fn pow(x: f64, y: f64) -> f64;
+}
+
+fn main() -> i32 {
+    print(abs(-13)); print("\n");
+    print(floor(3.75)); print("\n");
+    print(pow(2.0, 10.0)); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run("libc", src);
+    assert_eq!(out, "13\n3\n1024\n", "默认系统 C 库调用输出不符");
+    assert_eq!(code, 0);
+}

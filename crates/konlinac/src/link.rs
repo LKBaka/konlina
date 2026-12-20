@@ -28,6 +28,23 @@ fn main() {
 }
 "#;
 
+/// 默认并入的系统 C 运行时/库。
+///
+/// - Linux GNU（glibc）：显式追加 `libm`、`libc`、`pthread`、`dl`、`rt`，
+///   这样 `extern "C"` 直接调用 `abs` / `floor` / `pow` / `sin` 等 libc/libm 函数无需额外配置；
+/// - Windows：MSVC/UCRT 由 rustc 默认链接（`abs` / `floor` / `pow` 等 UCRT 符号可直接用）；
+/// - 其他平台沿用 rustc 目标默认 C 运行时（macOS libSystem 等）。
+fn default_system_link_args() -> &'static [&'static str] {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        &["-lm", "-lc", "-lpthread", "-ldl", "-lrt"]
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        &[]
+    }
+}
+
 /// 链接目标文件 `obj` 为可执行文件 `out`。
 pub fn link_executable(obj: &[u8], out: &Path) -> Result<(), String> {
     // 同进程内可能并发链接（测试并行），临时目录必须唯一。
@@ -65,8 +82,8 @@ pub fn link_executable(obj: &[u8], out: &Path) -> Result<(), String> {
             }
         }
 
-        let output = Command::new("rustc")
-            .arg("--edition")
+        let mut cmd = Command::new("rustc");
+        cmd.arg("--edition")
             .arg("2021")
             .arg("-O")
             .arg(&shim_path)
@@ -77,7 +94,12 @@ pub fn link_executable(obj: &[u8], out: &Path) -> Result<(), String> {
             .arg("-L")
             .arg(format!("dependency={}", deps_dir.display()))
             .arg("-C")
-            .arg(format!("link-arg={}", obj_path.display()))
+            .arg(format!("link-arg={}", obj_path.display()));
+        // 默认链接系统 C 库（Linux GNU = glibc/libm 等；Windows = rustc 自带的 UCRT）
+        for lib in default_system_link_args() {
+            cmd.arg("-C").arg(format!("link-arg={}", lib));
+        }
+        let output = cmd
             .output()
             .map_err(|e| format!("无法启动 rustc 进行链接：{}", e))?;
 
