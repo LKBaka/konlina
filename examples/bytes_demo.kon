@@ -1,4 +1,4 @@
-// Bytes 原语示例：GC 托管的可增长字节缓冲区（push / slice / memcpy / to_string）。
+// std::bytes::Bytes 示例：在 Konlina 里用原始指针（*mut u8）+ GC 原始分配实现的字节缓冲区。
 //
 // 编译运行（项目根目录）：
 //   target\release\konlinac.exe examples\bytes_demo.kon -o bytes_demo.exe
@@ -11,6 +11,8 @@
 //   slice=ell
 //   patched=hElLo
 
+use std::bytes::Bytes;
+
 fn main() -> i32 {
     let b = Bytes::from_string("hello");
     print("len="); print(b.len()); print(" text="); print(b.to_string()); print("\n");
@@ -19,8 +21,8 @@ fn main() -> i32 {
     b.push(33);
     print("push="); print(b.len()); print(" text="); print(b.to_string()); print("\n");
 
-    let c = b;
-    c.push(63); // '?'（值语义：写时复制，不影响 b）
+    let c = b.clone();
+    c.push(63); // '?'（clone 深拷贝独立副本；`let c = b` 则共享句柄）
     print("copy="); print(c.to_string()); print(" orig="); print(b.to_string()); print("\n");
 
     let sl = b.slice(1, 4);

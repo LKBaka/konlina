@@ -213,6 +213,8 @@ pub enum Type {
     Named { path: Vec<String>, args: Vec<Type>, span: Span },
     /// `&T`：共享可变引用，无生命周期标注。
     Ref { inner: Box<Type>, span: Span },
+    /// `*T` / `*mut T` / `*const T`：原始指针类型。
+    Ptr { mutable: bool, inner: Box<Type>, span: Span },
     /// `T?`：可空类型，配合 `?.` / `??`。
     Nullable { inner: Box<Type>, span: Span },
     /// `(A, B)`
@@ -234,6 +236,7 @@ impl Type {
         match self {
             Type::Named { span, .. }
             | Type::Ref { span, .. }
+            | Type::Ptr { span, .. }
             | Type::Nullable { span, .. }
             | Type::Tuple { span, .. }
             | Type::Slice { span, .. }

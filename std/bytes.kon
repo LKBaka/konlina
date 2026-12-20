@@ -1,0 +1,150 @@
+// 标准库：GC 托管的可变字节缓冲区（基于原始指针原语 `*mut u8` + `konlina_rt_raw_alloc` 实现）。
+//
+// 语义说明：Bytes 是可变缓冲句柄（类似底层 buffer handle）：
+// - `let c = b;` 复制句柄，两者指向同一缓冲；需要独立副本请用 `b.clone()`。
+// - 通过 `&Bytes` 方法原地修改（扩容会替换底层原始块，句柄内指针随更新）。
+extern "C" {
+    fn konlina_rt_raw_alloc(size: i64) -> *mut u8;
+    fn konlina_rt_str_from_buf(ptr: *const u8, len: i64) -> String;
+}
+
+pub struct Bytes {
+    ptr: *mut u8,
+    n: i32,
+    cap: i32,
+}
+
+impl Bytes {
+    pub fn new() -> Bytes {
+        Bytes { ptr: 0 as *mut u8, n: 0, cap: 0 }
+    }
+
+    pub fn with_capacity(cap: i32) -> Bytes {
+        let c = if cap > 0 { cap } else { 0 };
+        if c == 0 {
+            return Bytes { ptr: 0 as *mut u8, n: 0, cap: 0 };
+        };
+        let p = konlina_rt_raw_alloc(c as i64);
+        if p.is_null() {
+            return Bytes { ptr: 0 as *mut u8, n: 0, cap: 0 };
+        };
+        Bytes { ptr: p, n: 0, cap: c }
+    }
+
+    pub fn from_string(s: String) -> Bytes {
+        let n = s.len();
+        if n == 0 {
+            return Bytes::new();
+        };
+        let b = Bytes::with_capacity(n);
+        let src = s.as_str_ptr() as *const u8;
+        let dst = b.ptr;
+        let i = 0;
+        while i < n {
+            *(dst.offset(i)) = *(src.offset(i));
+            i = i + 1;
+        };
+        Bytes { ptr: dst, n: n, cap: n }
+    }
+
+    pub fn len(self: &Bytes) -> i32 {
+        self.n
+    }
+
+    pub fn capacity(self: &Bytes) -> i32 {
+        self.cap
+    }
+
+    pub fn get(self: &Bytes, i: i32) -> i32 {
+        if i < 0 {
+            return -1;
+        };
+        if i >= self.n {
+            return -1;
+        };
+        *(self.ptr.offset(i)) as i32
+    }
+
+    pub fn set(self: &Bytes, i: i32, v: i32) {
+        if i < 0 {
+            return;
+        };
+        if i >= self.n {
+            return;
+        };
+        *(self.ptr.offset(i)) = v as u8;
+    }
+
+    fn grow(self: &Bytes, need: i32) {
+        let twice = self.cap * 2;
+        let base = if twice > 8 { twice } else { 8 };
+        let newcap = if need > base { need } else { base };
+        let newptr = konlina_rt_raw_alloc(newcap as i64);
+        let i = 0;
+        while i < self.n {
+            *(newptr.offset(i)) = *(self.ptr.offset(i));
+            i = i + 1;
+        };
+        self.ptr = newptr;
+        self.cap = newcap;
+    }
+
+    pub fn push(self: &Bytes, v: i32) {
+        if self.n >= self.cap {
+            self.grow(self.n + 1);
+        };
+        *(self.ptr.offset(self.n)) = v as u8;
+        self.n = self.n + 1;
+    }
+
+    pub fn slice(self: &Bytes, start: i32, end: i32) -> Bytes {
+        let n = self.n;
+        let s = if start < 0 { 0 } else if start > n { n } else { start };
+        let e = if end < s { s } else if end > n { n } else { end };
+        let count = e - s;
+        if count <= 0 {
+            return Bytes::new();
+        };
+        let out = Bytes::with_capacity(count);
+        let dst = out.ptr;
+        let i = 0;
+        while i < count {
+            *(dst.offset(i)) = *(self.ptr.offset(s + i));
+            i = i + 1;
+        };
+        Bytes { ptr: dst, n: count, cap: count }
+    }
+
+    pub fn memcpy(self: &Bytes, dst_off: i32, src: &Bytes, src_off: i32, count: i32) {
+        if dst_off < 0 || src_off < 0 || count <= 0 {
+            return;
+        };
+        let avail = src.n - src_off;
+        if avail <= 0 {
+            return;
+        };
+        let n = if count < avail { count } else { avail };
+        // 先快照源区间，避免与目标重叠或扩容替换底层块时读到被覆盖的数据
+        let tmp = src.slice(src_off, src_off + n);
+        let need = dst_off + n;
+        if need > self.n {
+            if need > self.cap {
+                self.grow(need);
+            };
+            self.n = need;
+        };
+        let i = 0;
+        while i < n {
+            *(self.ptr.offset(dst_off + i)) = *(tmp.ptr.offset(i));
+            i = i + 1;
+        };
+    }
+
+    pub fn clone(self: &Bytes) -> Bytes {
+        self.slice(0, self.n)
+    }
+
+    pub fn to_string(self: &Bytes) -> String {
+        konlina_rt_str_from_buf(self.ptr as *const u8, self.n as i64)
+    }
+}

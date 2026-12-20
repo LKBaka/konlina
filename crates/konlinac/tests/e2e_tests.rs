@@ -777,15 +777,12 @@ fn main() -> i32 {
 }
 
 #[test]
-fn bytes_buffer_basics_refs_and_value_semantics() {
+fn std_bytes_buffer_basics_refs_and_cloning() {
     let src = r#"
+use std::bytes::Bytes;
+
 fn append_byte(x: &Bytes, v: i32) {
     x.push(v);
-}
-
-fn append_copy(x: Bytes) -> Bytes {
-    x.push(33);
-    x
 }
 
 fn main() -> i32 {
@@ -794,19 +791,25 @@ fn main() -> i32 {
     b.push(105);
     print(b.len()); print(" "); print(b.get(0)); print(" "); print(b.get(1)); print(" "); print(b.get(2)); print("\n");
 
-    let c = b;
+    let c = b.clone();
     c.push(33);
     print(b.to_string()); print(" "); print(c.to_string()); print("\n");
 
+    // 句柄复制共享底层缓冲（可变 buffer handle 语义）
+    let shared = b;
+    shared.push(63);
+    print(b.to_string()); print("\n");
+
     let d = Bytes::with_capacity(4);
-    d.memcpy(0, c, 0, 3);
-    d.memcpy(1, d, 0, 2);
+    d.memcpy(0, &c, 0, 3);
+    d.memcpy(1, &d, 0, 2);
     print(d.len()); print(" "); print(d.to_string()); print("\n");
 
     append_byte(&d, 63);
     print(d.len()); print(" "); print(d.to_string()); print("\n");
 
-    let e = append_copy(d);
+    let e = d.clone();
+    e.push(33);
     print(d.len()); print(" "); print(e.len()); print(" "); print(e.to_string()); print("\n");
 
     let f = Bytes::from_string("hello world");
@@ -817,15 +820,16 @@ fn main() -> i32 {
     0
 }
 "#;
-    let (code, out) = build_and_run("bytes", src);
-    let expected = "2 104 105 -1\nhi hi!\n3 hhi\n4 hhi?\n4 5 hhi?!\n5 world\n0 hello world\n";
-    assert_eq!(out, expected, "Bytes 基础操作输出不符");
+    let (code, out) = build_and_run_std("bytes", src);
+    let expected = "2 104 105 -1\nhi hi!\nhi?\n3 hhi\n4 hhi?\n4 5 hhi?!\n5 world\n0 hello world\n";
+    assert_eq!(out, expected, "std::bytes::Bytes 基础操作输出不符");
     assert_eq!(code, 0);
 }
 
 #[test]
 fn bytes_grows_and_survives_gc_and_supports_ffi_buffer() {
     let src = r#"
+use std::bytes::Bytes;
 use std::gc::{collect, live};
 extern "C" {
     fn strlen(p: i64) -> i64;

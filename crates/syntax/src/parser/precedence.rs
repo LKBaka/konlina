@@ -53,5 +53,11 @@ pub(crate) fn table() -> HashMap<TokenKind, InfixEntry> {
     for k in [Star, Slash, Percent] {
         m.insert(k, bin(90, 91));
     }
+    // `as` 转换：优先级介于一元前缀（BP_UNARY=95）与乘除（90）之间，
+    // 这样 `*p as i32` 解析为 `(*p) as i32` 而非 `*(p as i32)`。
+    m.insert(
+        As,
+        InfixEntry { lbp: 92, rbp: 93, parse: Parser::parse_cast },
+    );
     m
 }

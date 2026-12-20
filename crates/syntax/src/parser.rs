@@ -911,6 +911,23 @@ impl Parser {
             return Ok(Type::Ref { inner: Box::new(inner), span: Span::join(start, self.prev_span()) });
         }
 
+        if self.eat(TokenKind::Star) {
+            let mutable = if self.eat(TokenKind::Mut) {
+                true
+            } else if self.eat(TokenKind::Const) {
+                false
+            } else {
+                // 裸 `*T` 按可变指针处理（等价 `*mut T`）
+                true
+            };
+            let inner = self.parse_type()?;
+            return Ok(Type::Ptr {
+                mutable,
+                inner: Box::new(inner),
+                span: Span::join(start, self.prev_span()),
+            });
+        }
+
         if self.eat(TokenKind::Bang) {
             return Ok(Type::Never { span: start });
         }
@@ -1172,10 +1189,6 @@ impl Parser {
                     kind: ExprKind::StructLit { path, fields, spread },
                     span: Span::join(e.span, end),
                 };
-            } else if self.eat(TokenKind::As) {
-                let ty = self.parse_type()?;
-                let span = Span::join(e.span, ty.span());
-                e = Expr { kind: ExprKind::Cast { expr: Box::new(e), ty }, span };
             } else {
                 break;
             }

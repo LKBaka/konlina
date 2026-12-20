@@ -52,6 +52,7 @@ pub fn unify(t1: &Ty, t2: &Ty) -> UResult<Subst> {
             Ok(compose(&s, &s2))
         }
         (Ty::Ref(a), Ty::Ref(b)) | (Ty::Nullable(a), Ty::Nullable(b)) => unify(a, b),
+        (Ty::Ptr(a, ma), Ty::Ptr(b, mb)) if ma == mb => unify(a, b),
         (Ty::Constrained(a, _), Ty::Constrained(b, _)) => unify(a, b),
         // 约束类型与其主体透明合一，trait 检查留待后续。
         (Ty::Constrained(a, _), b) => unify(a, b),

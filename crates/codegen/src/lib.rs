@@ -64,22 +64,6 @@ const RUNTIME_FNS: &[(&str, &[MirTy], MirTy)] = &[
     ("konlina_rt_str_cstr", &[MirTy::I64], MirTy::I64),
     ("konlina_rt_alloc", &[MirTy::I64, MirTy::I64, MirTy::I64], MirTy::I64),
     ("konlina_rt_cow_clone", &[MirTy::I64], MirTy::I64),
-    ("konlina_rt_bytes_new", &[], MirTy::I64),
-    ("konlina_rt_bytes_with_capacity", &[MirTy::I32], MirTy::I64),
-    ("konlina_rt_bytes_from_string", &[MirTy::I64], MirTy::I64),
-    ("konlina_rt_bytes_to_string", &[MirTy::I64], MirTy::I64),
-    ("konlina_rt_bytes_len", &[MirTy::I64], MirTy::I32),
-    ("konlina_rt_bytes_capacity", &[MirTy::I64], MirTy::I32),
-    ("konlina_rt_bytes_get", &[MirTy::I64, MirTy::I32], MirTy::I32),
-    ("konlina_rt_bytes_set", &[MirTy::I64, MirTy::I32, MirTy::I32], MirTy::Unit),
-    ("konlina_rt_bytes_push", &[MirTy::I64, MirTy::I32], MirTy::I64),
-    ("konlina_rt_bytes_slice", &[MirTy::I64, MirTy::I32, MirTy::I32], MirTy::I64),
-    (
-        "konlina_rt_bytes_memcpy",
-        &[MirTy::I64, MirTy::I32, MirTy::I64, MirTy::I32, MirTy::I32],
-        MirTy::Unit,
-    ),
-    ("konlina_rt_bytes_from_buf", &[MirTy::I64, MirTy::I64], MirTy::I64),
 ];
 
 fn cl_ty(t: MirTy) -> Option<Type> {
@@ -91,9 +75,7 @@ fn cl_ty(t: MirTy) -> Option<Type> {
         MirTy::Char => Some(types::I32),
         MirTy::Unit => None,
         // 堆对象统一为指针
-        MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum | MirTy::Tuple | MirTy::Bytes => {
-            Some(types::I64)
-        }
+        MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum | MirTy::Tuple => Some(types::I64),
     }
 }
 
@@ -301,7 +283,13 @@ fn collect_strings_stmt(stmt: &MirStmt, out: &mut Vec<String>) {
             | MirRvalue::Unary { operand: op, .. }
             | MirRvalue::FieldGet { base: op, .. }
             | MirRvalue::EnumTag { base: op }
-            | MirRvalue::Cast { operand: op, .. } => collect_strings_operand(op, out),
+            | MirRvalue::Cast { operand: op, .. }
+            | MirRvalue::Load { ptr: op, .. }
+            | MirRvalue::PtrIsNull { base: op } => collect_strings_operand(op, out),
+            MirRvalue::PtrOffset { base, index, .. } => {
+                collect_strings_operand(base, out);
+                collect_strings_operand(index, out);
+            }
             MirRvalue::Binary { lhs, rhs, .. } | MirRvalue::ListGet { base: lhs, index: rhs, .. } => {
                 collect_strings_operand(lhs, out);
                 collect_strings_operand(rhs, out);
@@ -332,6 +320,10 @@ fn collect_strings_stmt(stmt: &MirStmt, out: &mut Vec<String>) {
         }
         MirStmt::ListSet { index, value, .. } => {
             collect_strings_operand(index, out);
+            collect_strings_operand(value, out);
+        }
+        MirStmt::PtrSet { ptr, value, .. } => {
+            collect_strings_operand(ptr, out);
             collect_strings_operand(value, out);
         }
     }
@@ -452,6 +444,48 @@ impl<'a> BodyGen<'a> {
                 }
                 Ok(())
             }
+            MirStmt::PtrSet { ptr, size, ty, value } => {
+                let p = self.value(ptr, MirTy::I64);
+                let v = self.value(value, *ty);
+                let vt = cl_ty(*ty).unwrap_or(types::I32);
+                let raw = match *size {
+                    1 => {
+                        if vt == types::I8 {
+                            v
+                        } else {
+                            self.b.ins().ireduce(types::I8, v)
+                        }
+                    }
+                    2 => {
+                        if vt == types::I16 {
+                            v
+                        } else {
+                            self.b.ins().ireduce(types::I16, v)
+                        }
+                    }
+                    4 => {
+                        if vt == types::I32 {
+                            v
+                        } else if vt == types::I64 {
+                            self.b.ins().ireduce(types::I32, v)
+                        } else {
+                            return Err(CodegenError::new("指针写入宽度与值类型不匹配"));
+                        }
+                    }
+                    8 => {
+                        if vt == types::I64 {
+                            v
+                        } else if vt == types::I32 {
+                            self.b.ins().sextend(types::I64, v)
+                        } else {
+                            return Err(CodegenError::new("指针写入宽度与值类型不匹配"));
+                        }
+                    }
+                    _ => return Err(CodegenError::new("不支持的指针写入宽度")),
+                };
+                self.b.ins().store(MemFlags::new(), raw, p, Offset32::new(0));
+                Ok(())
+            }
         }
     }
 
@@ -536,7 +570,91 @@ impl<'a> BodyGen<'a> {
                 Ok(self.b.ins().load(types::I64, MemFlags::new(), base_v, Offset32::new(16)))
             }
             MirRvalue::Cast { from, to, operand } => self.cast(*from, *to, operand),
+            MirRvalue::Load { ptr, size, signed } => {
+                self.mem_load(ptr, *size, *signed, expected)
+            }
+            MirRvalue::PtrOffset { base, index, scale } => {
+                let base_v = self.value(base, MirTy::I64);
+                let idx_ty = match index {
+                    MirOperand::Copy(l) => self.locals[*l as usize].ty,
+                    _ => MirTy::I32,
+                };
+                let idx = self.value(index, idx_ty);
+                let idx64 = if cl_ty(idx_ty) == Some(types::I32) {
+                    self.b.ins().sextend(types::I64, idx)
+                } else {
+                    idx
+                };
+                let off = if *scale == 1 {
+                    idx64
+                } else if *scale == 0 {
+                    self.b.ins().iconst(types::I64, 0)
+                } else {
+                    self.b.ins().imul_imm(idx64, *scale as i64)
+                };
+                Ok(self.b.ins().iadd(base_v, off))
+            }
+            MirRvalue::PtrIsNull { base } => {
+                let b = self.value(base, MirTy::I64);
+                let z = self.b.ins().iconst(types::I64, 0);
+                Ok(self.b.ins().icmp(IntCC::Equal, b, z))
+            }
         }
+    }
+
+    /// 原始指针解引用读取：按 `size` 宽度加载，再按符号/语类型扩展或提升。
+    fn mem_load(
+        &mut self,
+        ptr: &MirOperand,
+        size: u8,
+        signed: bool,
+        expected: MirTy,
+    ) -> CResult<Value> {
+        let p = self.value(ptr, MirTy::I64);
+        let flags = MemFlags::new();
+        if expected == MirTy::F64 {
+            return match size {
+                8 => Ok(self.b.ins().load(types::F64, flags, p, Offset32::new(0))),
+                4 => {
+                    let v = self.b.ins().load(types::F32, flags, p, Offset32::new(0));
+                    Ok(self.b.ins().fpromote(types::F64, v))
+                }
+                _ => Err(CodegenError::new("浮点指针解引用只支持 4/8 字节宽度")),
+            };
+        }
+        let raw_ty = match size {
+            1 => types::I8,
+            2 => types::I16,
+            4 => types::I32,
+            8 => types::I64,
+            _ => return Err(CodegenError::new("不支持的指针读取宽度")),
+        };
+        let v = self.b.ins().load(raw_ty, flags, p, Offset32::new(0));
+        let dst = cl_ty(expected)
+            .ok_or_else(|| CodegenError::new("无法确定指针解引用的结果类型"))?;
+        if raw_ty == dst {
+            return Ok(v);
+        }
+        if dst == types::I32 {
+            if raw_ty == types::I8 || raw_ty == types::I16 {
+                return Ok(if signed {
+                    self.b.ins().sextend(types::I32, v)
+                } else {
+                    self.b.ins().uextend(types::I32, v)
+                });
+            }
+            if raw_ty == types::I64 {
+                return Ok(self.b.ins().ireduce(types::I32, v));
+            }
+        }
+        if dst == types::I64 {
+            return Ok(if signed {
+                self.b.ins().sextend(types::I64, v)
+            } else {
+                self.b.ins().uextend(types::I64, v)
+            });
+        }
+        Err(CodegenError::new("指针读取结果的机器类型不匹配"))
     }
 
     /// 标量 `as` 转换：整数/浮点（含 bool/char 的整数表示）。
@@ -677,7 +795,7 @@ impl<'a> BodyGen<'a> {
                 }
             },
             MirTy::Unit => Err(CodegenError::new("Unit 不支持二元运算")),
-            MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum | MirTy::Tuple | MirTy::Bytes => {
+            MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum | MirTy::Tuple => {
                 Err(CodegenError::new("复合类型应通过运行时调用完成二元运算"))
             }
         }

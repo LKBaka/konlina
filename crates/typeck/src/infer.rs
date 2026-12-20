@@ -253,28 +253,6 @@ impl Inferencer {
             "print".into(),
             Scheme { vars: vec![0], ty: Ty::Fun(vec![t], Box::new(Ty::unit())) },
         );
-        // Bytes 是内建的可增长字节缓冲区类型（原语），构造器在此注册。
-        let bytes_ty = Ty::Con("Bytes".into());
-        self.globals.insert(
-            "Bytes::new".into(),
-            Scheme::mono(Ty::Fun(Vec::new(), Box::new(bytes_ty.clone()))),
-        );
-        self.globals.insert(
-            "Bytes::with_capacity".into(),
-            Scheme::mono(Ty::Fun(vec![Ty::int()], Box::new(bytes_ty.clone()))),
-        );
-        self.globals.insert(
-            "Bytes::from_string".into(),
-            Scheme::mono(Ty::Fun(vec![Ty::string()], Box::new(bytes_ty.clone()))),
-        );
-        self.globals.insert(
-            "Bytes::from_buf".into(),
-            Scheme::mono(Ty::Fun(
-                vec![Ty::Con("i64".into()), Ty::Con("i64".into())],
-                Box::new(bytes_ty),
-            )),
-        );
-
         // 内建枚举 Option / Result
         self.register_enum(
             "Option",
@@ -1165,6 +1143,9 @@ impl Inferencer {
                     }
                     UnOp::Ref => Ok((s, Ty::Ref(Box::new(t)))),
                     UnOp::Deref => {
+                        if let Ty::Ptr(inner, _) = &t {
+                            return Ok((s, (**inner).clone()));
+                        }
                         let a = self.fresh_ty();
                         let su = unify(&t, &Ty::Ref(Box::new(a.clone())))
                             .map_err(|e| InferError::Unify(e, span))?;
@@ -1460,6 +1441,10 @@ impl Inferencer {
                 }
                 is_builtin_impl(name, tr)
             }
+            Ty::Ptr(..) => matches!(
+                tr,
+                "Eq" | "PartialEq" | "Clone" | "Copy" | "Ord" | "PartialOrd" | "Hash" | "Debug"
+            ),
             Ty::Fun(..) | Ty::Tuple(_) => false,
         }
     }
@@ -1492,7 +1477,7 @@ impl Inferencer {
                 .get(name)
                 .map(|ts| ts.iter().any(|t| t == "Ord" || t == "Num"))
                 .unwrap_or(false),
-            Ty::Fun(..) | Ty::Tuple(_) => false,
+            Ty::Ptr(..) | Ty::Fun(..) | Ty::Tuple(_) => false,
         }
     }
 
@@ -1822,6 +1807,19 @@ impl Inferencer {
                 }
                 Ok(self.fresh_ty())
             }
+            Ty::Ptr(inner, mutable) => {
+                match name {
+                    "offset" => {
+                        return Ok(Ty::Fun(
+                            vec![Ty::int()],
+                            Box::new(Ty::Ptr(inner.clone(), *mutable)),
+                        ));
+                    }
+                    "is_null" => return Ok(Ty::Fun(Vec::new(), Box::new(Ty::bool()))),
+                    _ => {}
+                }
+                Ok(self.fresh_ty())
+            }
             Ty::Rigid(v) | Ty::Var(v) => {
                 if let Some(ty) = self.generic_bound_method(*v, name)? {
                     return Ok(ty);
@@ -1947,31 +1945,6 @@ impl Inferencer {
 
     fn builtin_con_method(&mut self, type_name: &str, name: &str) -> Option<Ty> {
         match (type_name, name) {
-            // Bytes：GC 托管的可增长字节缓冲区原语
-            ("Bytes", "len") | ("Bytes", "capacity") => {
-                Some(Ty::Fun(Vec::new(), Box::new(Ty::int())))
-            }
-            ("Bytes", "get") => Some(Ty::Fun(vec![Ty::int()], Box::new(Ty::int()))),
-            ("Bytes", "set") => {
-                Some(Ty::Fun(vec![Ty::int(), Ty::int()], Box::new(Ty::unit())))
-            }
-            ("Bytes", "push") => Some(Ty::Fun(vec![Ty::int()], Box::new(Ty::unit()))),
-            ("Bytes", "slice") => Some(Ty::Fun(
-                vec![Ty::int(), Ty::int()],
-                Box::new(Ty::Con("Bytes".into())),
-            )),
-            ("Bytes", "memcpy") => Some(Ty::Fun(
-                vec![
-                    Ty::int(),
-                    Ty::Con("Bytes".into()),
-                    Ty::int(),
-                    Ty::int(),
-                ],
-                Box::new(Ty::unit()),
-            )),
-            ("Bytes", "to_string") => {
-                Some(Ty::Fun(Vec::new(), Box::new(Ty::string())))
-            }
             ("String", "len") => Some(Ty::Fun(Vec::new(), Box::new(Ty::int()))),
             // 返回指向 NUL 结尾字节的原始地址；可传给 `extern "C"` 的 i64 指针形参
             ("String", "as_str_ptr") => Some(Ty::Fun(
@@ -2094,7 +2067,7 @@ fn resolve_hty(t: &HType, vars: &HashMap<String, Ty>) -> Ty {
                     // `()` 与 `Unit` 统一为 Tuple([])，避免 `Ok(())` 与 `Result<Unit, E>` 不一致
                     "Unit" => Ty::unit(),
                     "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32"
-                    | "f64" | "bool" | "char" | "String" | "Bytes" => Ty::Con(name),
+                    | "f64" | "bool" | "char" | "String" => Ty::Con(name),
                     _ => Ty::App(name, Vec::new()),
                 }
             } else {
@@ -2102,6 +2075,9 @@ fn resolve_hty(t: &HType, vars: &HashMap<String, Ty>) -> Ty {
             }
         }
         HType::Ref(inner) => Ty::Ref(Box::new(resolve_hty(inner, vars))),
+        HType::Ptr { mutable, inner } => {
+            Ty::Ptr(Box::new(resolve_hty(inner, vars)), *mutable)
+        }
         HType::Nullable(inner) => Ty::Nullable(Box::new(resolve_hty(inner, vars))),
         HType::Tuple(elems) => Ty::Tuple(elems.iter().map(|e| resolve_hty(e, vars)).collect()),
         HType::Slice(inner) => Ty::App("List".into(), vec![resolve_hty(inner, vars)]),

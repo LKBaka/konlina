@@ -20,7 +20,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 当前可编译的语言子集：`i32/i64/f64/bool/char/Unit`、String、struct、enum（含 Option/Result）、List、元组、`&T`（堆对象引用）；函数/方法（含递归、泛型函数按调用点单态化）、`let`/赋值、算术/比较/逻辑（含短路）、`if/else`、`while`/`loop`/`break`/`continue`、结构体/枚举/元组/List/字符串字面量模式 `match`（含嵌套模式、守卫、or-pattern）、`print(...)`（标量与 String）、`sqrt`、`len(List/String)`、`gc_collect`/`gc_live`、`extern "C"` 外部函数声明与调用、`return`。  
 `konlinac examples/demo.kon -o demo.exe` 产出可运行原生 exe（约 170KB，链接 Rust 运行时后单文件）。
 
-测试基线：`cargo test --workspace` 121 项全过（9 lexer + 15 parser + 8 module + 19 infer + 20 semantic + 15 mir + 25 e2e + 5 runtime GC + 4 runtime Bytes + 1 doc），`cargo check --workspace --all-targets` 无警告。
+测试基线：`cargo test --workspace` 121 项全过（9 lexer + 16 parser + 8 module + 20 infer + 20 semantic + 15 mir + 25 e2e + 5 runtime GC + 2 runtime raw + 1 doc），`cargo check --workspace --all-targets` 无警告。
 
 标准库目录 `std/` 已建立骨架（`std/mod.kon` + math/string/fs/json/config），通过 `use std::...` 自动加载；`--std <dir>` 或 `KONLINA_STD` 可显式指定标准库根。
 
@@ -262,18 +262,33 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 
 ---
 
-## Bytes 底层字节缓冲区原语（2026-12-20 晚续 10）
+## 原始指针类型 + std::bytes::Bytes（2026-12-20 晚续 10，修正版）
 
-- **定位**：GC 托管、可增长、值语义（写时复制）的字节缓冲区原语，作为 String / Vec 的底层存储基础；编译器只保留 `Bytes` 类型与少量原语方法，不引入更多 builtin 函数。
-- **GC 对象布局**：
-  - 外层 `KIND_BYTES`：16 字节头 + 24 字节载荷（`len: u64`、`capacity: u64`、`data: *mut Buf`）；外层指针稳定，扩容只替换内层缓冲，GC 通过外层槽位里的缓冲基址追踪内层对象。
-  - 内层 `KIND_BYTES_BUF`：16 字节头（`aux = capacity`）+ `capacity` 字节原始数据；标记扫描遇到该 kind 跳过载荷（随机字节不当作指针）。
-  - `gc::clone_object` 对 `KIND_BYTES` 深拷贝（外层 + 内层缓冲），确保 CoW 后不共享数据区；普通复合对象仍走原有浅拷贝逻辑。
-- **运行时导出（12 个）**：`konlina_rt_bytes_new` / `with_capacity` / `from_buf` / `from_string` / `to_string` / `len` / `capacity` / `get` / `set` / `push` / `slice` / `memcpy`；已加入 `force_link`（34 项）与 codegen `RUNTIME_FNS`。
-- **语言层 API（内建 `Bytes` 类型，`MirTy::Bytes` = I64 指针）**：
-  - 构造：`Bytes::new()`、`Bytes::with_capacity(n)`、`Bytes::from_string(s)`、`Bytes::from_buf(ptr_i64, len_i64)`
-  - 读/长度：`len()`、`capacity()`、`get(i) -> i32`（越界 -1）、`slice(start, end) -> Bytes`（自动截断，保证 start <= end）、`to_string() -> String`
-  - 写（原地语义 + CoW）：`push(v: i32)`（低 8 位）、`set(i, v)`、`memcpy(dst_off, src: Bytes, src_off, count)`；支持 src==dst 与重叠（先快照源字节），写入超出长度时自动扩展并对空洞补 0
-  - `push/set/memcpy` 的接收者必须是变量：值语义局部在写点先 `konlina_rt_cow_clone`（深拷贝）再原地写；`&Bytes` 参数或 `&b` 标记的别名局部共享原地修改（外层指针稳定，扩容不影响引用方）。
-- **验证**：workspace 121 项全过、无警告。新增运行时 4 项（push/get/set/grow/slice、memcpy 重叠与空洞、string 往返、GC 保活内层缓冲 + cow_clone 深拷贝隔离）、MIR 1 项（构造器/方法调用降级与 `&Bytes` 不克隆）、e2e 2 项（原生 exe 值语义/引用语义/切片/截断；3000 次 push 扩容 + GC 后数据完好 + Bytes→String 传 `strlen`）；`examples/bytes_demo.kon` 实测输出 `len=5 text=hello / push=7 text=hello!! / copy=hello!!? orig=hello!! / slice=ell / patched=hElLo`。
-- **边界**：`push/set/memcpy` 接收者仅支持局部变量（字段/索引接收者暂不支持）；Bytes 每字节按 i32 传参低 8 位使用；容量增长用 `max(need, cap*2, 8)`；仍为标注量无 refcount，值语义写点一律深拷贝（与现有 CoW 策略一致，后续可做共享判定优化）。下一步可基于 Bytes 做 `Vec<u8>`/字符串重写与更通用的元素槽 `Vec<T>` 原语。
+> 最初误把 Bytes 做成了编译期内置类型（含运行时高层 bytes_* 接口与 MIR 特判），已全部撤销；改为下面的正确分层：语言只提供原始指针原语与一个极小的 GC 原始分配，Bytes 在 std 里用 Konlina 实现。
+
+- **指针类型 `*T` / `*mut T` / `*const T`**：
+  - 语法/AST：`Type::Ptr { mutable, inner }`；parser 在类型位置解析 `*T`（默认可变）、`*mut T`、`*const T`。
+  - 类型系统：`HType::Ptr` / `Ty::Ptr(Box<Ty>, mutable)`；`*mut` 与 `*const` 区分（unify 要求可变性一致）。
+  - 表达式：一元 `*p` 解引用读（按指向类型宽度 1/2/4/8 加载并符号/零扩展，支持 u8/i8/u16/i16/u32/i32/u64/i64/bool/char/f64/指针）；`*p = v` 写入（禁止写 `*const`；按宽度截断存储）；`&expr` 仍保留原 `&T` 堆引用语义，与原始指针分开。
+  - 转换：`as` 提升为正确优先级的中缀（92，介于一元 95 与乘除 90 之间），`*p as i32` 解析为 `(*p) as i32`；允许整数↔指针、指针↔指针转换（机器层均为 I64）；`0 as *mut u8` 表示空指针。
+  - 指针方法：`p.offset(n: i32) -> 同种指针`（按指向类型字节宽度缩放；`*u8` 步长 1）、`p.is_null() -> bool`；指针支持 `==`/`!=`。
+  - MIR/后端：`MirRvalue::Load { size, signed }`、`PtrOffset { scale }`、`PtrIsNull`、`MirStmt::PtrSet { size, ty }`；`Ty::Ptr` 机器表示 `MirTy::I64`；Cranelift 按宽度 load/store/扩展与指针算术。
+  - 解析器注意：块表达式（`if/while`）后紧跟以 `*` 开头的语句需要写 `;`，否则会被当作乘法续接（语言现有无分号块的歧义，暂未改语句边界规则）。
+- **GC 原始分配与内部指针保活**：
+  - 运行时只新增一个原语 `konlina_rt_raw_alloc(size: i64) -> *mut u8`：分配 `KIND_RAW` GC 对象，返回载荷起始地址（对象基址 + 16）；载荷为原始字节、扫描时跳过。
+  - `gc.rs` 根扫描改为**内部指针可保活**：`owner_of(heap, word)` 接受对象基址或落入 `[base, base+size)` 的任意内部指针（栈、寄存器、运行时根、堆槽位统一处理），确保 `*mut u8` 载荷指针存进结构体/局部变量时整块对象不被回收；其余对象与 GC 逻辑不变。
+  - 零散泄漏清理：撤销 `KIND_BYTES/KIND_BYTES_BUF`、深拷贝特判、12 个 `konlina_rt_bytes_*` 高层导出与 codegen 对应的 RUNTIME_FNS/MirTy::Bytes/typeck 内建 Bytes 类型与方法。
+- **`std/bytes.kon`（纯 Konlina 实现）**：
+  - `pub struct Bytes { ptr: *mut u8, n: i32, cap: i32 }`，模块内 `extern "C"` 绑定 `konlina_rt_raw_alloc` 与 `konlina_rt_str_from_buf`。
+  - 构造：`Bytes::new()`、`with_capacity(cap)`、`from_string(s)`（用 `s.as_str_ptr() as *const u8` + 指针循环复制）。
+  - 方法：`len()`、`capacity()`、`get(i)`（越界 -1）、`set(i, v)`、`push(v)`、`slice(start, end)`、`memcpy(dst_off, &src, src_off, count)`（先 `src.slice` 快照，支持重叠/自拷贝；必要时 grow 并扩展长度）、`clone()`（深拷贝 = `slice(0, len)`）、`to_string()`。
+  - 扩容：`grow` 用 `raw_alloc(newcap)` 分配新块（`max(need, cap*2, 8)`），指针循环复制旧内容，更新 `ptr/cap`；旧块由 GC 自动回收。
+  - 语义：`Bytes` 是**可变缓冲句柄**（底层 raw pointer 包装）；`let c = b` 共享底层存储，需要独立副本用 `b.clone()`；通过 `&Bytes` 方法原地修改。字段 `n` 避开方法名 `len`（避免字段/方法同名歧义）。
+- **验证**：workspace 121 项全过、无警告。新增/改写：
+  - runtime 2 项：`raw_alloc` 内部指针跨 GC 保活、零尺寸分配可写；
+  - parser 1 项：`*mut/*const/*T` 类型语法与 `*p as i32` 优先级；
+  - infer 1 项：指针解引用类型、`offset/is_null`、`as` 转指针；
+  - MIR 1 项：raw_alloc 外部调用、`Load` 1 字节读、`PtrSet` 1 字节写、`PtrOffset` scale=1、`PtrIsNull`；
+  - e2e 2 项：`use std::bytes::Bytes` 的 push/get/set/slice/memcpy/clone/句柄共享语义，以及 3000 次 push 扩容 + GC 后数据完好 + Bytes→String→`strlen`；
+  - `examples/bytes_demo.kon` 实测输出 `len=5 text=hello / push=7 text=hello!! / copy=hello!!? orig=hello!! / slice=ell / patched=hElLo`。
+- **下一步**：基于 `*T` 指针与 `KIND_RAW` 原始分配，可以在 std 里实现更通用的 `RawVec<T>`（按元素宽度/槽位管理）、`Vec<T>` 以及最终重写 `String`（届时编译器只需保留字符串字面量/打印分派等最小特判）。

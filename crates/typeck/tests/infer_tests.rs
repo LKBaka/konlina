@@ -215,3 +215,28 @@ fn detailed_check_records_expr_and_bind_types() {
     assert_eq!(checked.bind_types.get(&bind.id), Some(&Ty::int()));
     assert_eq!(checked.expr_types.get(&value.id), Some(&Ty::int()), "x + 1 的记录类型应被最终替换解出");
 }
+
+
+#[test]
+fn infers_raw_pointer_types_deref_and_methods() {
+    assert_eq!(
+        body("fn f(p: *const u8) { *p }"),
+        Ty::Con("u8".into()),
+        "*const u8 解引用应得到 u8"
+    );
+    assert_eq!(
+        body("fn f(p: *mut u8) -> *mut u8 { p.offset(3) }"),
+        Ty::Ptr(Box::new(Ty::Con("u8".into())), true),
+        "offset 返回同种指针"
+    );
+    assert_eq!(
+        body("fn f(p: *const u8) -> bool { p.is_null() }"),
+        Ty::bool(),
+        "is_null 返回 bool"
+    );
+    assert_eq!(
+        body("fn f(x: i64) -> *mut u8 { x as *mut u8 }"),
+        Ty::Ptr(Box::new(Ty::Con("u8".into())), true),
+        "整数可 as 转指针"
+    );
+}

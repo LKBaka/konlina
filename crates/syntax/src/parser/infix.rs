@@ -28,6 +28,14 @@ impl Parser {
             span,
         })
     }
+
+    /// `expr as Type`：类型转换表达式。
+    pub(crate) fn parse_cast(&mut self, lhs: Expr) -> PResult<Expr> {
+        self.advance(); // 当前 token 是 `as`，中缀函数自行消费
+        let ty = self.parse_type()?;
+        let span = Span::join(lhs.span, ty.span());
+        Ok(Expr { kind: ExprKind::Cast { expr: Box::new(lhs), ty }, span })
+    }
 }
 
 fn bin_op(kind: TokenKind) -> Option<BinOp> {

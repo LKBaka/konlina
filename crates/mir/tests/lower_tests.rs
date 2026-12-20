@@ -345,60 +345,57 @@ fn main() -> i32 {
 }
 
 #[test]
-fn lowers_bytes_constructors_methods_and_cow_writes() {
+fn lowers_raw_pointer_alloc_deref_store_and_offset() {
     let src = r#"
-fn bump(x: &Bytes) { x.push(1); }
+extern "C" {
+    fn konlina_rt_raw_alloc(size: i64) -> *mut u8;
+}
 fn main() -> i32 {
-    let b = Bytes::new();
-    b.push(65);
-    let c = Bytes::with_capacity(4);
-    c.memcpy(0, b, 0, 1);
-    let s = b.slice(0, 1).to_string();
-    let f = Bytes::from_string(s);
-    bump(&b);
-    f.len()
+    let p: *mut u8 = konlina_rt_raw_alloc(8 as i64);
+    *p = 65 as u8;
+    let q = p.offset(1);
+    *(q) = 66 as u8;
+    let v = *q;
+    let is_null = p.is_null();
+    if is_null { 0 } else { v as i32 }
 }
 "#;
     let m = mir(src).unwrap();
-    let calls_of = |fname: &str| -> Vec<String> {
-        let f = m.functions.iter().find(|f| f.name == fname).unwrap();
-        f.blocks
-            .iter()
-            .flat_map(|b| b.stmts.iter())
-            .filter_map(|s| match s {
-                MirStmt::Assign { value: MirRvalue::Call { func, .. }, .. } => Some(func.clone()),
-                MirStmt::Call { func, .. } => Some(func.clone()),
-                _ => None,
-            })
-            .collect()
-    };
-
-    let main_calls = calls_of("main");
-    for expected in [
-        "konlina_rt_bytes_new",
-        "konlina_rt_bytes_with_capacity",
-        "konlina_rt_bytes_memcpy",
-        "konlina_rt_bytes_slice",
-        "konlina_rt_bytes_to_string",
-        "konlina_rt_bytes_from_string",
-        "konlina_rt_bytes_push",
-        "konlina_rt_bytes_len",
-        "konlina_rt_cow_clone",
-    ] {
-        assert!(
-            main_calls.contains(&expected.to_string()),
-            "main 缺少调用 {}: {:?}",
-            expected,
-            main_calls
-        );
-    }
-
-    // &Bytes 参数本身是别名局部：原地 push，不应先 cow_clone
-    let bump_calls = calls_of("bump");
-    assert!(bump_calls.contains(&"konlina_rt_bytes_push".to_string()), "{:?}", bump_calls);
+    let f = m.functions.iter().find(|f| f.name == "main").unwrap();
+    let stmts: Vec<&MirStmt> = f.blocks.iter().flat_map(|b| b.stmts.iter()).collect();
     assert!(
-        !bump_calls.contains(&"konlina_rt_cow_clone".to_string()),
-        "&Bytes 参数上的 push 应原地修改: {:?}",
-        bump_calls
+        stmts.iter().any(|s| matches!(
+            s,
+            MirStmt::Assign { value: MirRvalue::Call { func, .. }, .. } if func == "konlina_rt_raw_alloc"
+        )),
+        "应调用外部原始分配函数"
+    );
+    assert!(
+        stmts.iter().any(|s| matches!(
+            s,
+            MirStmt::Assign { value: MirRvalue::Load { size: 1, signed: false, .. }, .. }
+        )),
+        "*u8 应按 1 字节无符号读取"
+    );
+    assert!(
+        stmts.iter().any(|s| matches!(
+            s,
+            MirStmt::PtrSet { size: 1, ty: MirTy::I32, .. }
+        )),
+        "*p = ... as u8 应按 1 字节写入"
+    );
+    assert!(
+        stmts.iter().any(|s| matches!(
+            s,
+            MirStmt::Assign { value: MirRvalue::PtrOffset { scale: 1, .. }, .. }
+        )),
+        "u8 指针 offset 步长应为 1"
+    );
+    assert!(
+        stmts.iter().any(|s| matches!(
+            s,
+            MirStmt::Assign { value: MirRvalue::PtrIsNull { .. }, .. }
+        )),
+        "is_null 应降级为 PtrIsNull"
     );
 }

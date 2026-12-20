@@ -29,6 +29,8 @@ pub enum HType {
     /// 具名类型：`i32`、`String`、`Vec<T>`、`std::json::Value`。
     Named { path: Vec<String>, args: Vec<HType> },
     Ref(Box<HType>),
+    /// 原始指针：`*T` / `*mut T` / `*const T`（`mutable` 区分 const/mut）。
+    Ptr { mutable: bool, inner: Box<HType> },
     Nullable(Box<HType>),
     Tuple(Vec<HType>),
     Slice(Box<HType>),
@@ -56,6 +58,10 @@ impl HType {
                 }
             }
             HType::Ref(inner) => HType::Ref(Box::new(inner.substitute_self(target))),
+            HType::Ptr { mutable, inner } => HType::Ptr {
+                mutable: *mutable,
+                inner: Box::new(inner.substitute_self(target)),
+            },
             HType::Nullable(inner) => HType::Nullable(Box::new(inner.substitute_self(target))),
             HType::Tuple(elems) => {
                 HType::Tuple(elems.iter().map(|e| e.substitute_self(target)).collect())

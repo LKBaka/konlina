@@ -120,8 +120,80 @@ fn strip_refs_ty(ty: &Ty) -> &Ty {
 fn is_composite_mir(m: MirTy) -> bool {
     matches!(
         m,
-        MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum | MirTy::Tuple | MirTy::Bytes
+        MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum | MirTy::Tuple
     )
+}
+
+/// 指针指向类型的字节宽度（用于 offset 的元素步长）。
+fn ptr_elem_size(ty: &Ty, span: Span) -> MResult<i32> {
+    match ty {
+        Ty::Con(n) => match n.as_str() {
+            "u8" | "i8" | "bool" => Ok(1),
+            "u16" | "i16" => Ok(2),
+            "u32" | "i32" | "char" => Ok(4),
+            "u64" | "i64" | "f64" => Ok(8),
+            other => Err(err(
+                format!("指针算术暂不支持指向类型 `{}`（仅支持标量/指针）", other),
+                span,
+            )),
+        },
+        Ty::Ptr(..) => Ok(8),
+        other => Err(err(
+            format!("指针算术暂不支持指向类型 {:?}（仅支持标量/指针）", other),
+            span,
+        )),
+    }
+}
+
+/// 指针解引用读取信息：结果机器类型、字节宽度、是否有符号。
+fn ptr_load_info(ty: &Ty, span: Span) -> MResult<(MirTy, u8, bool)> {
+    match ty {
+        Ty::Con(n) => match n.as_str() {
+            "u8" => Ok((MirTy::I32, 1, false)),
+            "i8" => Ok((MirTy::I32, 1, true)),
+            "u16" => Ok((MirTy::I32, 2, false)),
+            "i16" => Ok((MirTy::I32, 2, true)),
+            "u32" => Ok((MirTy::I32, 4, false)),
+            "i32" => Ok((MirTy::I32, 4, true)),
+            "u64" => Ok((MirTy::I64, 8, false)),
+            "i64" => Ok((MirTy::I64, 8, true)),
+            "bool" => Ok((MirTy::Bool, 1, false)),
+            "char" => Ok((MirTy::I32, 4, false)),
+            "f64" => Ok((MirTy::F64, 8, true)),
+            other => Err(err(
+                format!("指针解引用暂不支持指向类型 `{}`", other),
+                span,
+            )),
+        },
+        Ty::Ptr(..) => Ok((MirTy::I64, 8, false)),
+        other => Err(err(
+            format!("指针解引用暂不支持指向类型 {:?}", other),
+            span,
+        )),
+    }
+}
+
+/// 指针写入信息：写入值机器类型、字节宽度。
+fn ptr_store_info(ty: &Ty, span: Span) -> MResult<(MirTy, u8)> {
+    match ty {
+        Ty::Con(n) => match n.as_str() {
+            "u8" | "i8" => Ok((MirTy::I32, 1)),
+            "u16" | "i16" => Ok((MirTy::I32, 2)),
+            "u32" | "i32" | "char" => Ok((MirTy::I32, 4)),
+            "u64" | "i64" => Ok((MirTy::I64, 8)),
+            "bool" => Ok((MirTy::Bool, 1)),
+            "f64" => Err(err("暂不支持通过原始指针写入浮点类型", span)),
+            other => Err(err(
+                format!("指针写入暂不支持指向类型 `{}`", other),
+                span,
+            )),
+        },
+        Ty::Ptr(..) => Ok((MirTy::I64, 8)),
+        other => Err(err(
+            format!("指针写入暂不支持指向类型 {:?}", other),
+            span,
+        )),
+    }
 }
 
 fn is_unit_ty(ty: &Ty) -> bool {
@@ -385,7 +457,6 @@ impl<'a> ModuleCtx<'a> {
             "char" => Ok(MirTy::Char),
             "Unit" | "Never" => Ok(MirTy::Unit),
             "String" => Ok(MirTy::Str),
-            "Bytes" => Ok(MirTy::Bytes),
             n if self.structs.contains_key(n) => Ok(MirTy::Struct),
             n if self.enums.contains_key(n) => Ok(MirTy::Enum),
             other => Err(err(
@@ -399,6 +470,7 @@ impl<'a> ModuleCtx<'a> {
     fn mir_ty(&self, ty: &Ty, span: Span) -> MResult<MirTy> {
         match ty {
             Ty::Constrained(inner, _) => self.mir_ty(inner, span),
+            Ty::Ptr(_, _) => Ok(MirTy::I64),
             Ty::Ref(inner) => {
                 let m = self.mir_ty(inner, span)?;
                 if is_composite_mir(m) {
@@ -459,11 +531,15 @@ impl<'a> ModuleCtx<'a> {
                     .collect();
                 match name.as_str() {
                     "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32"
-                    | "f64" | "bool" | "char" | "String" | "Bytes" | "Unit" => Ty::Con(name),
+                    | "f64" | "bool" | "char" | "String" | "Unit" => Ty::Con(name),
                     _ => Ty::App(name, args),
                 }
             }
             HType::Ref(inner) => Ty::Ref(Box::new(self.resolve_htype(inner, vars))),
+            HType::Ptr { mutable, inner } => Ty::Ptr(
+                Box::new(self.resolve_htype(inner, vars)),
+                *mutable,
+            ),
             HType::Nullable(inner) => Ty::Nullable(Box::new(self.resolve_htype(inner, vars))),
             HType::Tuple(elems) => {
                 Ty::Tuple(elems.iter().map(|e| self.resolve_htype(e, vars)).collect())
@@ -1397,6 +1473,26 @@ impl<'a> FnLower<'a> {
 
     fn lower_assign(&mut self, lhs: &HirExpr, rhs: &HirExpr, span: Span) -> MResult<MirOperand> {
         match &lhs.kind {
+            // `*ptr = value`：通过原始指针写入
+            HirExprKind::Unary { op: UnOp::Deref, expr: inner } => {
+                let ptr_ty = self.expr_ty(inner)?;
+                let Ty::Ptr(pointee, mutable) = strip_refs_ty(&ptr_ty).clone() else {
+                    return Err(err("赋值左侧解引用需要原始指针", span));
+                };
+                if !mutable {
+                    return Err(err("不能通过 `*const` 指针写入", span));
+                }
+                let (ty, size) = ptr_store_info(&pointee, span)?;
+                let ptr_op = self.lower_expr(inner)?;
+                let value = self.lower_expr(rhs)?;
+                self.emit_stmt(MirStmt::PtrSet {
+                    ptr: ptr_op,
+                    size,
+                    ty,
+                    value,
+                });
+                Ok(MirOperand::Const(MirConst::Unit))
+            }
             HirExprKind::Var(Resolved::Local(id)) => {
                 let dest = self.lookup_local(*id, lhs.span)?;
                 let lty = self.expr_ty(lhs)?;
@@ -1568,8 +1664,23 @@ impl<'a> FnLower<'a> {
                 self.lower_expr(inner)
             }
             UnOp::Deref => {
-                // 解引用得到值语义的共享指针（复合类型）；标量引用暂不支持。
+                // 原始指针解引用：按指向类型宽度从内存读取一个值。
                 let ity = self.expr_ty(inner)?;
+                if let Ty::Ptr(pointee, _) = strip_refs_ty(&ity).clone() {
+                    let (res_mir, size, signed) = ptr_load_info(&pointee, span)?;
+                    let ptr_op = self.lower_expr(inner)?;
+                    let d = self.temp(res_mir);
+                    self.emit_stmt(MirStmt::Assign {
+                        dest: d,
+                        value: MirRvalue::Load {
+                            ptr: ptr_op,
+                            size,
+                            signed,
+                        },
+                    });
+                    return Ok(MirOperand::Copy(d));
+                }
+                // 复合类型 `&T` 解引用得到共享指针本身（值语义）。
                 let m = self.ctx.mir_ty(&ity, span)?;
                 if !is_composite_mir(m) {
                     return Err(err(
@@ -1641,51 +1752,6 @@ impl<'a> FnLower<'a> {
                 param_tys: ext.param_tys,
             };
             return Ok(self.finish_call(&ext.symbol, &sig, ops));
-        }
-
-        // Bytes 构造器（内建原语类型）
-        match name.as_str() {
-            "Bytes::new" => {
-                if !args.is_empty() {
-                    return Err(err("`Bytes::new()` 不接受参数", span));
-                }
-                return Ok(self.raw_call("konlina_rt_bytes_new", Vec::new(), Some(MirTy::Bytes)));
-            }
-            "Bytes::with_capacity" => {
-                if args.len() != 1 {
-                    return Err(err("`Bytes::with_capacity(cap)` 期待 1 个参数", span));
-                }
-                let cap = self.lower_expr(&args[0])?;
-                return Ok(self.raw_call(
-                    "konlina_rt_bytes_with_capacity",
-                    vec![cap],
-                    Some(MirTy::Bytes),
-                ));
-            }
-            "Bytes::from_string" => {
-                if args.len() != 1 {
-                    return Err(err("`Bytes::from_string(s)` 期待 1 个参数", span));
-                }
-                let s_op = self.lower_expr(&args[0])?;
-                return Ok(self.raw_call(
-                    "konlina_rt_bytes_from_string",
-                    vec![s_op],
-                    Some(MirTy::Bytes),
-                ));
-            }
-            "Bytes::from_buf" => {
-                if args.len() != 2 {
-                    return Err(err("`Bytes::from_buf(ptr, len)` 期待 2 个参数", span));
-                }
-                let ptr = self.lower_expr(&args[0])?;
-                let len = self.lower_expr(&args[1])?;
-                return Ok(self.raw_call(
-                    "konlina_rt_bytes_from_buf",
-                    vec![ptr, len],
-                    Some(MirTy::Bytes),
-                ));
-            }
-            _ => {}
         }
 
         if path.len() == 1 && name == "print" {
@@ -1769,10 +1835,6 @@ impl<'a> FnLower<'a> {
         let bty = self.expr_ty(base)?;
         let bare = strip_refs_ty(&bty).clone();
 
-        if matches!(&bare, Ty::Con(s) if s == "Bytes") {
-            return self.lower_bytes_method(base, name, args, span);
-        }
-
         // 内建方法
         match &bare {
             Ty::Con(s) if s == "String" && name == "len" && args.is_empty() => {
@@ -1792,6 +1854,45 @@ impl<'a> FnLower<'a> {
                 return Ok(self.field_get(&b, MirTy::I32, 8));
             }
             _ => {}
+        }
+
+        // 原始指针方法：offset / is_null
+        if let Ty::Ptr(inner, _) = &bare {
+            match name {
+                "offset" => {
+                    if args.len() != 1 {
+                        return Err(err("`ptr.offset(n)` 期待 1 个参数", span));
+                    }
+                    let base_op = self.lower_expr(base)?;
+                    let idx = self.lower_expr(&args[0])?;
+                    let scale = ptr_elem_size(inner, span)?;
+                    let d = self.temp(MirTy::I64);
+                    self.emit_stmt(MirStmt::Assign {
+                        dest: d,
+                        value: MirRvalue::PtrOffset {
+                            base: base_op,
+                            index: idx,
+                            scale,
+                        },
+                    });
+                    return Ok(MirOperand::Copy(d));
+                }
+                "is_null" => {
+                    if !args.is_empty() {
+                        return Err(err("`ptr.is_null()` 不接受参数", span));
+                    }
+                    let base_op = self.lower_expr(base)?;
+                    let d = self.temp(MirTy::Bool);
+                    self.emit_stmt(MirStmt::Assign {
+                        dest: d,
+                        value: MirRvalue::PtrIsNull { base: base_op },
+                    });
+                    return Ok(MirOperand::Copy(d));
+                }
+                _ => {
+                    return Err(err(format!("原始指针没有方法 `{}`", name), span));
+                }
+            }
         }
 
         let target_name = match &bare {
@@ -1938,128 +2039,6 @@ impl<'a> FnLower<'a> {
             }
         }
         Ok(self.finish_call(&inst_name, &sig, ops))
-    }
-
-    /// Bytes 原地方法：取得接收者对应的局部变量，若为值语义局部则先 CoW 深拷贝，
-    /// 返回需要回写结果的局部变量 id（运行时保持外层指针稳定，扩容只替换内层缓冲）。
-    fn bytes_mut_receiver(&mut self, base: &HirExpr, span: Span) -> MResult<LocalId> {
-        let HirExprKind::Var(Resolved::Local(id)) = &base.kind else {
-            return Err(err(
-                "Bytes 的原地方法暂只支持变量接收者（如 `b.push(...)`）",
-                span,
-            ));
-        };
-        let lid = *self
-            .bind_map
-            .get(id)
-            .ok_or_else(|| err("内部错误：Bytes 接收者未映射到局部变量", span))?;
-        if !self.alias_locals.contains(&lid) {
-            let cloned = self.raw_call(
-                "konlina_rt_cow_clone",
-                vec![MirOperand::Copy(lid)],
-                Some(MirTy::Bytes),
-            );
-            self.emit_stmt(MirStmt::Assign {
-                dest: lid,
-                value: MirRvalue::Use(cloned),
-            });
-        }
-        Ok(lid)
-    }
-
-    fn lower_bytes_method(
-        &mut self,
-        base: &HirExpr,
-        name: &str,
-        args: &[HirExpr],
-        span: Span,
-    ) -> MResult<MirOperand> {
-        let check = |n: usize, what: &str| -> MResult<()> {
-            if args.len() != n {
-                return Err(err(
-                    format!("`Bytes.{}` 期待 {} 个参数，实际 {}", name, n, args.len()),
-                    span,
-                ));
-            }
-            let _ = what;
-            Ok(())
-        };
-        match name {
-            "len" => {
-                check(0, "")?;
-                let b = self.lower_expr(base)?;
-                Ok(self.raw_call("konlina_rt_bytes_len", vec![b], Some(MirTy::I32)))
-            }
-            "capacity" => {
-                check(0, "")?;
-                let b = self.lower_expr(base)?;
-                Ok(self.raw_call("konlina_rt_bytes_capacity", vec![b], Some(MirTy::I32)))
-            }
-            "get" => {
-                check(1, "")?;
-                let b = self.lower_expr(base)?;
-                let idx = self.lower_expr(&args[0])?;
-                Ok(self.raw_call("konlina_rt_bytes_get", vec![b, idx], Some(MirTy::I32)))
-            }
-            "slice" => {
-                check(2, "")?;
-                let b = self.lower_expr(base)?;
-                let start = self.lower_expr(&args[0])?;
-                let end = self.lower_expr(&args[1])?;
-                Ok(self.raw_call(
-                    "konlina_rt_bytes_slice",
-                    vec![b, start, end],
-                    Some(MirTy::Bytes),
-                ))
-            }
-            "to_string" => {
-                check(0, "")?;
-                let b = self.lower_expr(base)?;
-                Ok(self.raw_call("konlina_rt_bytes_to_string", vec![b], Some(MirTy::Str)))
-            }
-            "push" => {
-                check(1, "")?;
-                let lid = self.bytes_mut_receiver(base, span)?;
-                let v = self.lower_expr(&args[0])?;
-                let res = self.raw_call(
-                    "konlina_rt_bytes_push",
-                    vec![MirOperand::Copy(lid), v],
-                    Some(MirTy::Bytes),
-                );
-                self.emit_stmt(MirStmt::Assign {
-                    dest: lid,
-                    value: MirRvalue::Use(res),
-                });
-                Ok(MirOperand::Const(MirConst::Unit))
-            }
-            "set" => {
-                check(2, "")?;
-                let lid = self.bytes_mut_receiver(base, span)?;
-                let idx = self.lower_expr(&args[0])?;
-                let v = self.lower_expr(&args[1])?;
-                self.raw_call(
-                    "konlina_rt_bytes_set",
-                    vec![MirOperand::Copy(lid), idx, v],
-                    None,
-                );
-                Ok(MirOperand::Const(MirConst::Unit))
-            }
-            "memcpy" => {
-                check(4, "")?;
-                let lid = self.bytes_mut_receiver(base, span)?;
-                let dst_off = self.lower_expr(&args[0])?;
-                let src = self.lower_expr(&args[1])?;
-                let src_off = self.lower_expr(&args[2])?;
-                let count = self.lower_expr(&args[3])?;
-                self.raw_call(
-                    "konlina_rt_bytes_memcpy",
-                    vec![MirOperand::Copy(lid), dst_off, src, src_off, count],
-                    None,
-                );
-                Ok(MirOperand::Const(MirConst::Unit))
-            }
-            other => Err(err(format!("Bytes 没有方法 `{}`", other), span)),
-        }
     }
 
     fn lower_print(&mut self, arg: &HirExpr) -> MResult<MirOperand> {
@@ -2613,6 +2592,7 @@ fn subst_rigid(ty: &Ty, args: &[Ty]) -> Ty {
             Box::new(subst_rigid(r, args)),
         ),
         Ty::Ref(inner) => Ty::Ref(Box::new(subst_rigid(inner, args))),
+        Ty::Ptr(inner, m) => Ty::Ptr(Box::new(subst_rigid(inner, args)), *m),
         Ty::Nullable(inner) => Ty::Nullable(Box::new(subst_rigid(inner, args))),
         Ty::Constrained(inner, bounds) => {
             Ty::Constrained(Box::new(subst_rigid(inner, args)), bounds.clone())
@@ -2658,6 +2638,7 @@ fn mangle_ty(ty: &Ty, span: Span) -> MResult<String> {
             }
         }
         Ty::Ref(inner) => format!("ref_{}", mangle_ty(inner, span)?),
+        Ty::Ptr(inner, m) => format!("ptr{}_{}", if *m { "m" } else { "c" }, mangle_ty(inner, span)?),
         Ty::Nullable(inner) => format!("opt_{}", mangle_ty(inner, span)?),
         Ty::Constrained(inner, _) => mangle_ty(inner, span)?,
         Ty::Never => "never".to_string(),
@@ -2765,6 +2746,10 @@ fn bind_htype(
         }
         HType::Ref(inner) => match actual {
             Ty::Ref(t) => bind_htype(inner, t, generics, out),
+            other => bind_htype(inner, other, generics, out),
+        },
+        HType::Ptr { inner, .. } => match actual {
+            Ty::Ptr(t, _) => bind_htype(inner, t, generics, out),
             other => bind_htype(inner, other, generics, out),
         },
         HType::Nullable(inner) => match actual {

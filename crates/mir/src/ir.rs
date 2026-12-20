@@ -30,8 +30,6 @@ pub enum MirTy {
     Enum,
     /// 元组堆对象指针（载荷为 8 字节元素槽，偏移 16 起）。
     Tuple,
-    /// Bytes 可增长字节缓冲区对象指针（GC 堆，外层对象 + 内层数据缓冲）。
-    Bytes,
 }
 
 /// 常量操作数。
@@ -118,6 +116,20 @@ pub enum MirRvalue {
         to: MirTy,
         operand: MirOperand,
     },
+    /// 通过原始指针读取一个值（`size` 为字节宽度 1/2/4/8，`signed` 决定符号扩展）。
+    Load {
+        ptr: MirOperand,
+        size: u8,
+        signed: bool,
+    },
+    /// 指针按元素个数偏移：`base + index * scale`（byte address）。
+    PtrOffset {
+        base: MirOperand,
+        index: MirOperand,
+        scale: i32,
+    },
+    /// 指针是否为 null。
+    PtrIsNull { base: MirOperand },
 }
 
 /// 语句：赋值或不使用返回值的调用（如 `print`）。
@@ -149,6 +161,13 @@ pub enum MirStmt {
         elem_ty: MirTy,
         value: MirOperand,
         cow: bool,
+    },
+    /// 通过原始指针写入一个值：`*ptr = value`（`size` 为字节宽度）。
+    PtrSet {
+        ptr: MirOperand,
+        size: u8,
+        ty: MirTy,
+        value: MirOperand,
     },
 }
 

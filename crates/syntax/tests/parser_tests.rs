@@ -375,3 +375,18 @@ fn parses_extern_c_block_and_single_declaration() {
     assert_eq!(single.functions[0].name, "sqrt");
     assert_eq!(single.functions[0].params.len(), 1);
 }
+
+
+#[test]
+fn parses_raw_pointer_type_syntax() {
+    let f = first_fn("fn f(p: *mut u8, q: *const u8, r: *u8) -> *mut u8 { p }");
+    assert!(matches!(f.params[0].ty, Type::Ptr { mutable: true, .. }));
+    assert!(matches!(f.params[1].ty, Type::Ptr { mutable: false, .. }));
+    assert!(matches!(f.params[2].ty, Type::Ptr { mutable: true, .. }));
+    assert!(matches!(f.ret, Some(Type::Ptr { mutable: true, .. })));
+    // `*p as i32` 应解析为 `(*p) as i32`（as 优先级低于一元 *）
+    let g = first_fn("fn g(p: *const u8) -> i32 { *p as i32 }");
+    let Stmt::Expr { expr, .. } = &g.body.stmts[0] else { panic!("expected expr stmt") };
+    let ExprKind::Cast { expr: inner, .. } = &expr.kind else { panic!("expected cast, got {:?}", expr.kind) };
+    assert!(matches!(inner.kind, ExprKind::Unary { op: UnOp::Deref, .. }));
+}

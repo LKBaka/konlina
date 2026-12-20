@@ -16,10 +16,9 @@ pub const KIND_STRING: u64 = 1;
 pub const KIND_STRUCT: u64 = 2;
 pub const KIND_ENUM: u64 = 3;
 pub const KIND_LIST: u64 = 4;
-/// Bytes 缓冲区外层对象：载荷 3 个 u64 槽位 `[len, capacity, data_ptr]`。
-pub const KIND_BYTES: u64 = 5;
-/// Bytes 内层字节缓冲对象：载荷为 `capacity` 字节数据（不扫描内部字节为指针）。
-pub const KIND_BYTES_BUF: u64 = 6;
+/// 原始字节块（std 的 Bytes/RawBuf 等底层缓冲区）：载荷为原始字节，不扫描指针。
+/// `konlina_rt_raw_alloc` 返回其载荷起始地址（对象基址 + 16）；GC 根扫描接受指向对象内部的指针。
+pub const KIND_RAW: u64 = 5;
 
 struct HeapObj {
     size: usize,
@@ -101,33 +100,6 @@ pub fn clone_object(ptr: *mut u8) -> *mut u8 {
     if payload == 0 && kind == 0 {
         return ptr;
     }
-    // Bytes 外层对象需要深拷贝：内层缓冲也克隆，避免写时复制后共享同一数据区。
-    if kind == KIND_BYTES {
-        push_root(ptr);
-        let len = unsafe { (ptr.add(HEADER_SIZE) as *const u64).read() };
-        let cap = unsafe { (ptr.add(HEADER_SIZE + 8) as *const u64).read() };
-        let oldbuf =
-            unsafe { (ptr.add(HEADER_SIZE + 16) as *const u64).read() } as *const u8;
-        let newbuf = alloc_object(KIND_BYTES_BUF, cap, cap as usize);
-        if len > 0 && !oldbuf.is_null() {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    oldbuf.add(HEADER_SIZE),
-                    newbuf.add(HEADER_SIZE),
-                    len as usize,
-                );
-            }
-        }
-        push_root(newbuf);
-        let newouter = alloc_object(KIND_BYTES, aux, 24);
-        unsafe {
-            (newouter.add(HEADER_SIZE) as *mut u64).write(len);
-            (newouter.add(HEADER_SIZE + 8) as *mut u64).write(cap);
-            (newouter.add(HEADER_SIZE + 16) as *mut u64).write(newbuf as u64);
-        }
-        pop_roots(2);
-        return newouter;
-    }
     push_root(ptr);
     let newp = alloc_object(kind, aux, payload);
     unsafe {
@@ -158,21 +130,42 @@ pub fn live_count() -> usize {
     HEAP.with(|cell| cell.borrow().objs.len())
 }
 
+/// 找到包含 `word` 的对象基址：根可以是对象起始地址，也可以是指向对象内部（载荷）的指针，
+/// 例如 `*mut u8` 指向原始字节块载荷。保守 GC 用内部指针保活整个对象。
+fn owner_of(heap: &Heap, word: usize) -> Option<usize> {
+    if word == 0 {
+        return None;
+    }
+    if heap.objs.contains_key(&word) {
+        return Some(word);
+    }
+    for (&addr, obj) in heap.objs.iter() {
+        if word > addr && word < addr + obj.size {
+            return Some(addr);
+        }
+    }
+    None
+}
+
 fn collect_locked(heap: &mut Heap) {
     let mut marked: HashSet<usize> = HashSet::new();
     let mut work: Vec<usize> = Vec::new();
     // 1) 运行时显式根
     EXTRA_ROOTS.with(|r| {
         for &w in r.borrow().iter() {
-            if heap.objs.contains_key(&w) && marked.insert(w) {
-                work.push(w);
+            if let Some(base) = owner_of(heap, w) {
+                if marked.insert(base) {
+                    work.push(base);
+                }
             }
         }
     });
-    // 2) 线程栈 + 寄存器快照（闭包需要同时访问 marked/work）
+    // 2) 线程栈 + 寄存器快照（接受对象基址与内部指针）
     scan_roots(|word| {
-        if heap.objs.contains_key(&word) && marked.insert(word) {
-            work.push(word);
+        if let Some(base) = owner_of(heap, word) {
+            if marked.insert(base) {
+                work.push(base);
+            }
         }
     });
 
@@ -182,16 +175,18 @@ fn collect_locked(heap: &mut Heap) {
             Some(o) => o.size,
             None => continue,
         };
-        // 原始字节缓冲区不做指针扫描（随机字节不应影响标记）。
+        // 原始字节块不做指针扫描（随机字节不应影响标记）。
         let kind = unsafe { (addr as *const u64).read() };
-        if kind == KIND_BYTES_BUF {
+        if kind == KIND_RAW {
             continue;
         }
         let mut off = HEADER_SIZE;
         while off + 8 <= size {
             let word = unsafe { ((addr as *const u8).add(off) as *const u64).read() } as usize;
-            if heap.objs.contains_key(&word) && marked.insert(word) {
-                work.push(word);
+            if let Some(base) = owner_of(heap, word) {
+                if marked.insert(base) {
+                    work.push(base);
+                }
             }
             off += 8;
         }
