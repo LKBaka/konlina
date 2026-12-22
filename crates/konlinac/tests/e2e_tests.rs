@@ -1213,9 +1213,9 @@ fn main() -> i32 {
 }
 
 #[test]
-fn std_iter_trait_defaults_and_concrete_iterators() {
+fn std_iter_to_iter_trait_and_defaults() {
     let src = r#"
-use std::iter::{Iterator, range, range_inclusive, iter, iter_list, bytes};
+use std::iter::{ToIter, Iterator, range, range_inclusive};
 use std::vec::Vec;
 use std::option::Option;
 
@@ -1229,39 +1229,40 @@ fn any_even<I: Iterator>(it: &I) -> bool { it.any(is_even) }
 fn sum_it<I: Iterator>(it: &I) -> i32 { it.fold(0, add) }
 
 fn main() -> i32 {
-    let r = range(0, 5);
+    let r = range(0, 5).to_iter();
     print(count_all(&r)); print(" ");
-    let r2 = range(0, 5);
+    let r2 = range(0, 5).to_iter();
     match r2.last() { Some(v) => print(v), None => print(-1) };
     print(" ");
-    let r3 = range(1, 4);
+    let r3 = range(1, 4).to_iter();
     r3.for_each(show);
     print(" ");
-    let r4 = range(1, 6);
+    let r4 = range(1, 6).to_iter();
     print(r4.any(gt_three)); print(" ");
-    let r5 = range(1, 6);
+    let r5 = range(1, 6).to_iter();
     print(r5.all(is_even)); print(" ");
-    let r6 = range(1, 5);
+    let r6 = range(1, 5).to_iter();
     print(sum_it(&r6)); print(" ");
-    let ri = range_inclusive(2, 4);
+    let ri = range_inclusive(2, 4).to_iter();
     print(ri.count()); print(" ");
 
+    // Vec<T> 实现 ToIter：to_iter 把 Vec 转成迭代器
     let mut v: Vec<i32> = Vec::new();
     v.push(10); v.push(20); v.push(30);
-    let vi = iter(&v);
+    let vi = v.to_iter();
     print(vi.count()); print(" ");
-    let vi2 = iter(&v);
+    let vi2 = v.to_iter();
     print(sum_it(&vi2)); print(" ");
-    let vi3 = iter(&v);
+    let vi3 = v.to_iter();
     match vi3.next() { Some(x) => print(x), None => print(-1) };
     print(" ");
 
-    let sb = bytes("abc");
+    let sb = "abc".to_iter();
     sb.for_each(show);
     print(" ");
-    let li = iter_list([10, 20, 30]);
+    let li = [10, 20, 30].to_iter();
     print(li.count()); print(" ");
-    let li2 = iter_list([4, 5, 6]);
+    let li2 = [4, 5, 6].to_iter();
     match li2.next() { Some(v) => print(v), None => print(-1) };
     print("\n");
     0

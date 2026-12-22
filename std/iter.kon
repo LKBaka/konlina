@@ -1,14 +1,21 @@
 //! `std::iter`：迭代器协议与基础迭代器。
 //!
-//! `Iterator` 是普通 trait（关联类型 `Item` + `next`），所有默认方法也是普通
-//! trait 默认方法；`Range` / `RangeInclusive` / `VecIter` 等迭代器实现同样写在
-//! 标准库中，编译器不包含任何迭代器内建类型或内建方法。
+//! 全部是普通 trait / 普通实现，编译器不含任何迭代器内建类型或内建方法：
+//! - `Iterator`：关联类型 `Item` + `next` + 一组默认方法；
+//! - `ToIter`：关联类型 `Iter` + `to_iter(self)`，把可迭代对象转换成迭代器。
+//!   `for-in` 降级即基于 `expr.to_iter()` 得到迭代器再反复调 `next`。
 //!
 //! 约定：`next` 通过 `&Self` 就地推进游标（与 `Vec` 的可变句柄语义一致）；
 //! 返回 `None` 表示迭代结束。
 
 use std::option::Option;
 use std::vec::Vec;
+
+/// 把 `Self` 转换成迭代器 `Iter`（`Iter` 应实现 `Iterator`）。
+pub trait ToIter {
+    type Iter;
+    fn to_iter(self: Self) -> Self::Iter;
+}
 
 pub trait Iterator {
     type Item;
@@ -115,6 +122,11 @@ impl Iterator for Range {
     }
 }
 
+impl ToIter for Range {
+    type Iter = Range;
+    fn to_iter(self: Self) -> Range { self }
+}
+
 /// 闭区间迭代器 `[start, end]`，元素为递增的 `i32`。
 pub struct RangeInclusive {
     cur: i32,
@@ -137,14 +149,15 @@ impl Iterator for RangeInclusive {
     }
 }
 
+impl ToIter for RangeInclusive {
+    type Iter = RangeInclusive;
+    fn to_iter(self: Self) -> RangeInclusive { self }
+}
+
 /// `Vec<T>` 的顺序迭代器（持有 Vec 句柄与游标，原地推进）。
 pub struct VecIter<T> {
     vec: Vec<T>,
     idx: i32,
-}
-
-pub fn iter<T>(vec: &Vec<T>) -> VecIter<T> {
-    VecIter { vec: *vec, idx: 0 }
 }
 
 impl<T> Iterator for VecIter<T> {
@@ -160,14 +173,17 @@ impl<T> Iterator for VecIter<T> {
     }
 }
 
+impl<T> ToIter for Vec<T> {
+    type Iter = VecIter<T>;
+    fn to_iter(self: Self) -> VecIter<T> {
+        VecIter { vec: self, idx: 0 }
+    }
+}
+
 /// `String` 的字节迭代器（元素为字节值 `i32`，越界返回 `None`）。
 pub struct StringBytes {
     s: String,
     idx: i32,
-}
-
-pub fn bytes(s: String) -> StringBytes {
-    StringBytes { s: s, idx: 0 }
 }
 
 impl Iterator for StringBytes {
@@ -180,14 +196,17 @@ impl Iterator for StringBytes {
     }
 }
 
+impl ToIter for String {
+    type Iter = StringBytes;
+    fn to_iter(self: Self) -> StringBytes {
+        StringBytes { s: self, idx: 0 }
+    }
+}
+
 /// `List<T>` 的顺序迭代器（持有列表句柄与游标）。
 pub struct ListIter<T> {
     xs: List<T>,
     idx: i32,
-}
-
-pub fn iter_list<T>(xs: List<T>) -> ListIter<T> {
-    ListIter { xs: xs, idx: 0 }
 }
 
 impl<T> Iterator for ListIter<T> {
@@ -197,5 +216,12 @@ impl<T> Iterator for ListIter<T> {
         let v = self.xs[self.idx];
         self.idx = self.idx + 1;
         Some(v)
+    }
+}
+
+impl<T> ToIter for List<T> {
+    type Iter = ListIter<T>;
+    fn to_iter(self: Self) -> ListIter<T> {
+        ListIter { xs: self, idx: 0 }
     }
 }

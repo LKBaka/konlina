@@ -516,3 +516,20 @@ fn std_iter_is_a_plain_trait_with_assoc_types() {
     );
     assert!(msg.contains("返回类型与 trait"), "{}", msg);
 }
+
+#[test]
+fn std_to_iter_trait_on_vec() {
+    // Vec<T> 实现 ToIter，to_iter 返回关联类型 Iter（归约为 VecIter<T>）
+    checked_ok(
+        "use std::iter::{ToIter, Iterator};\n\
+         use std::vec::Vec;\n\
+         fn f() -> i32 { let v: Vec<i32> = Vec::new(); let it = v.to_iter(); it.count() }",
+    );
+    // to_iter 返回类型与关联类型 Iter 不一致应报错
+    let msg = check_err(
+        "use std::iter::ToIter;\n\
+         struct Bad { x: i32 }\n\
+         impl ToIter for Bad { type Iter = i32; fn to_iter(self: Self) -> bool { true } }",
+    );
+    assert!(msg.contains("返回类型与 trait"), "{}", msg);
+}
