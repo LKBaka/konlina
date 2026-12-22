@@ -197,6 +197,75 @@ fn main() -> i32 {
 }
 
 #[test]
+fn closures_mutate_captured_cells_and_share_with_outer_scope() {
+    let src = r#"
+struct Counter {
+    n: i32,
+}
+
+fn make_counter() -> fn(i32) -> i32 {
+    let n = 0;
+    |x: i32| { n = n + x; n }
+}
+
+fn main() -> i32 {
+    let n = 0;
+    let inc = |x: i32| { n = n + x; n };
+    print(inc(1)); print(" ");
+    print(inc(2)); print(" ");
+    print(n); print("\n");
+
+    // `&` 取址也触发按引用捕获
+    let m = 10;
+    let add = |x: i32| { let r = &m; *r = *r + x; };
+    add(5);
+    print(m); print("\n");
+
+    // 复合值字段写入共享
+    let c = Counter { n: 0 };
+    let bump = |x: i32| { c.n = c.n + x; };
+    bump(3); bump(4);
+    print(c.n); print("\n");
+
+    // 函数参数被闭包可变捕获
+    let g = make_counter();
+    print(g(10)); print(" "); print(g(1)); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run("closure_mut", src);
+    assert_eq!(out, "1 3 3\n15\n7\n10 11\n");
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn nested_closures_share_captured_cell() {
+    let src = r#"
+fn main() -> i32 {
+    let n = 0;
+    let outer = |x: i32| {
+        let inner = |y: i32| { n = n + y; };
+        inner(x);
+        n
+    };
+    print(outer(2)); print(" ");
+    print(outer(3)); print(" ");
+    print(n); print("\n");
+
+    let a = 7;
+    let b = 1;
+    let f = |x: i32| { b = b + 1; a + b + x };
+    print(f(0)); print(" "); print(f(0)); print(" ");
+    print(a); print(" "); print(b); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run("closure_nested_mut", src);
+    assert_eq!(out, "2 5 5\n9 10 7 3\n");
+    assert_eq!(code, 0);
+}
+
+#[test]
 fn closure_capture_survives_gc() {
     let src = r#"
 use std::gc::collect;

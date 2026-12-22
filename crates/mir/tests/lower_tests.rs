@@ -1,5 +1,6 @@
 use konlina_mir::{
-    lower_module, MirBinOp, MirModule, MirOperand, MirRvalue, MirStmt, MirTerminator, MirTy,
+    lower_module, MirBinOp, MirConst, MirModule, MirOperand, MirRvalue, MirStmt, MirTerminator,
+    MirTy,
 };
 use konlina_syntax::parse;
 use konlina_typeck::{check_detailed, lower_program};
@@ -220,6 +221,40 @@ fn main() -> i32 { let p = P { x: 1 }; bump(&p); p.x }
     assert!(
         !stmts.iter().any(|s| matches!(s, MirStmt::CowFieldSet { .. })),
         "引用参数不应触发 CoW 克隆"
+    );
+}
+
+#[test]
+fn lowered_mutable_capture_uses_heap_cell() {
+    let m = mir("fn main() -> i32 { let n = 0; let f = |x: i32| { n = n + x; n }; f(2) }")
+        .unwrap();
+    let main = m.functions.iter().find(|f| f.name == "main").unwrap();
+    let stmts: Vec<&MirStmt> = main.blocks[main.entry as usize].stmts.iter().collect();
+    assert!(
+        stmts.iter().any(|s| matches!(
+            s,
+            MirStmt::Assign { value: MirRvalue::Call { func, args }, .. }
+                if func == "konlina_rt_raw_alloc_traced"
+                    && matches!(args.first(), Some(MirOperand::Const(MirConst::Int(8))))
+        )),
+        "可变捕获应分配单槽 cell"
+    );
+    let cl = m
+        .functions
+        .iter()
+        .find(|f| f.name.starts_with("main__closure__"))
+        .expect("应生成闭包函数");
+    let cl_stmts: Vec<&MirStmt> = cl.blocks.iter().flat_map(|b| b.stmts.iter()).collect();
+    assert!(
+        cl_stmts.iter().any(|s| matches!(
+            s,
+            MirStmt::Assign { value: MirRvalue::Load { size: 4, .. }, .. }
+        )),
+        "闭包内 boxed 标量读取应经 cell 加载"
+    );
+    assert!(
+        cl_stmts.iter().any(|s| matches!(s, MirStmt::PtrSet { .. })),
+        "闭包内对被捕获变量的写入应 PtrSet 到 cell"
     );
 }
 

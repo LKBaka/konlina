@@ -112,6 +112,8 @@ struct ModuleCtx<'a> {
     extra_checked: RefCell<HashMap<String, CheckedFunction>>,
     /// 闭包函数的捕获列表（模板名 → [(被捕获绑定 id, 捕获类型)]，按下标即 env 槽位 - 1）。
     extra_captures: RefCell<HashMap<String, Vec<(u32, Ty)>>>,
+    /// 被闭包按引用/可变捕获的绑定 id：其局部槽位存放 GC 堆单元指针，读写都经该单元。
+    boxed_binds: HashSet<u32>,
 }
 
 /// 去掉 `&` / `T?` / 约束外壳。
@@ -284,6 +286,7 @@ impl<'a> ModuleCtx<'a> {
             extra_hir: RefCell::new(HashMap::new()),
             extra_checked: RefCell::new(HashMap::new()),
             extra_captures: RefCell::new(HashMap::new()),
+            boxed_binds: collect_boxed_binds(hir),
         };
 
         // `Option` / `Result` 已迁到 std::option / std::result，
@@ -485,14 +488,8 @@ impl<'a> ModuleCtx<'a> {
             Ty::Ptr(_, _) => Ok(MirTy::I64),
             Ty::Ref(inner) => {
                 let m = self.mir_ty(inner, span)?;
-                if is_composite_mir(m) {
-                    Ok(m)
-                } else {
-                    Err(err(
-                        "代码生成暂不支持标量引用 `&T`（当前仅支持引用堆对象）",
-                        span,
-                    ))
-                }
+                // 复合引用就是对象指针本身；标量引用（目前仅来自按引用捕获的 cell）为机器指针。
+                if is_composite_mir(m) { Ok(m) } else { Ok(MirTy::I64) }
             }
             Ty::Nullable(_) => Err(err("代码生成暂不支持可空类型 `T?`", span)),
             Ty::Con(name) => self.con_mir_ty(name, span),
@@ -868,6 +865,82 @@ impl<'a> FnLower<'a> {
         Ok(op)
     }
 
+    fn is_boxed(&self, id: u32) -> bool {
+        self.ctx.boxed_binds.contains(&id)
+    }
+
+    /// 读取绑定：被闭包可变捕获的绑定实际存的是 cell 指针，需经 cell 取值。
+    fn read_bind(&mut self, id: u32, span: Span) -> MResult<MirOperand> {
+        let lid = self.lookup_local(id, span)?;
+        if !self.is_boxed(id) {
+            return Ok(MirOperand::Copy(lid));
+        }
+        let ty = self.bind_ty(id, span)?;
+        let (mty, size, signed) = self.ctx.ptr_load_info(&ty, span)?;
+        let d = self.temp(mty);
+        self.emit_stmt(MirStmt::Assign {
+            dest: d,
+            value: MirRvalue::Load { ptr: MirOperand::Copy(lid), size, signed },
+        });
+        Ok(MirOperand::Copy(d))
+    }
+
+    /// 写入绑定：boxed 绑定写进 cell 而不是覆盖局部槽位。
+    fn write_bind(&mut self, id: u32, value: MirOperand, span: Span) -> MResult<()> {
+        let lid = self.lookup_local(id, span)?;
+        if !self.is_boxed(id) {
+            self.emit_stmt(MirStmt::Assign {
+                dest: lid,
+                value: MirRvalue::Use(value),
+            });
+            return Ok(());
+        }
+        let ty = self.bind_ty(id, span)?;
+        let (mty, size) = self.ctx.ptr_store_info(&ty, span)?;
+        self.emit_stmt(MirStmt::PtrSet {
+            ptr: MirOperand::Copy(lid),
+            size,
+            ty: mty,
+            value,
+        });
+        Ok(())
+    }
+
+    /// 取得绑定对应的对象槽位：boxed 绑定先经 cell 读出对象指针并标记为共享别名。
+    fn bind_slot(&mut self, id: u32, span: Span) -> MResult<LocalId> {
+        let lid = self.lookup_local(id, span)?;
+        if !self.is_boxed(id) {
+            return Ok(lid);
+        }
+        let op = self.read_bind(id, span)?;
+        let MirOperand::Copy(obj) = op else {
+            return Err(err("内部错误：boxed 复合绑定未读出指针", span));
+        };
+        self.alias_locals.insert(obj);
+        Ok(obj)
+    }
+
+    /// 把值装进 GC 堆上的单槽 cell，返回 cell 指针局部。
+    fn box_value(&mut self, value: MirOperand, ty: &Ty, span: Span) -> MResult<LocalId> {
+        let cell = self.raw_call(
+            "konlina_rt_raw_alloc_traced",
+            vec![MirOperand::Const(MirConst::Int(8))],
+            Some(MirTy::I64),
+        );
+        let cell_lid = match cell {
+            MirOperand::Copy(l) => l,
+            _ => return Err(err("内部错误：cell 分配未返回指针", span)),
+        };
+        let (mty, size) = self.ctx.ptr_store_info(ty, span)?;
+        self.emit_stmt(MirStmt::PtrSet {
+            ptr: MirOperand::Copy(cell_lid),
+            size,
+            ty: mty,
+            value,
+        });
+        Ok(cell_lid)
+    }
+
     fn lower_one_arg(
         &mut self,
         arg: &HirExpr,
@@ -915,9 +988,7 @@ impl<'a> FnLower<'a> {
                 }))
             }
 
-            HirExprKind::Var(Resolved::Local(id)) => {
-                Ok(MirOperand::Copy(self.lookup_local(*id, span)?))
-            }
+            HirExprKind::Var(Resolved::Local(id)) => self.read_bind(*id, span),
 
             HirExprKind::Var(Resolved::Global(path)) => {
                 let key = path.join("::");
@@ -976,11 +1047,16 @@ impl<'a> FnLower<'a> {
                 let local_ty = self.ctx.mir_ty(&bty, bind.span)?;
                 let op = self.lower_expr(value)?;
                 let op = self.maybe_clone_copy(op, local_ty, value, &bty)?;
-                let lid = self.new_local(&bind.name, local_ty);
-                self.emit_stmt(MirStmt::Assign {
-                    dest: lid,
-                    value: MirRvalue::Use(op),
-                });
+                let lid = if self.is_boxed(bind.id) {
+                    self.box_value(op, &bty, bind.span)?
+                } else {
+                    let l = self.new_local(&bind.name, local_ty);
+                    self.emit_stmt(MirStmt::Assign {
+                        dest: l,
+                        value: MirRvalue::Use(op),
+                    });
+                    l
+                };
                 self.bind_map.insert(bind.id, lid);
                 if matches!(bty, Ty::Ref(_)) || self.borrowed_binds.contains(&bind.id) {
                     self.alias_locals.insert(lid);
@@ -1510,12 +1586,23 @@ impl<'a> FnLower<'a> {
             // `*ptr = value`：通过原始指针写入
             HirExprKind::Unary { op: UnOp::Deref, expr: inner } => {
                 let ptr_ty = self.expr_ty(inner)?;
-                let Ty::Ptr(pointee, mutable) = strip_refs_ty(&ptr_ty).clone() else {
-                    return Err(err("赋值左侧解引用需要原始指针", span));
-                };
-                if !mutable {
-                    return Err(err("不能通过 `*const` 指针写入", span));
+                // 只剥 `T?` / 约束外壳；不能剥 `&`（解引用赋值需区分引用与值）。
+                let mut bare = &ptr_ty;
+                while let Ty::Nullable(inner) | Ty::Constrained(inner, _) = bare {
+                    bare = inner;
                 }
+                let bare = bare.clone();
+                let pointee = match bare {
+                    Ty::Ptr(inner, mutable) => {
+                        if !mutable {
+                            return Err(err("不能通过 `*const` 指针写入", span));
+                        }
+                        *inner
+                    }
+                    // `&T` 引用（当前仅 boxed 标量捕获会产生标量引用）可写入
+                    Ty::Ref(inner) => *inner,
+                    _ => return Err(err("赋值左侧解引用需要原始指针或引用", span)),
+                };
                 let (ty, size) = self.ctx.ptr_store_info(&pointee, span)?;
                 let ptr_op = self.lower_expr(inner)?;
                 let value = self.lower_expr(rhs)?;
@@ -1528,15 +1615,11 @@ impl<'a> FnLower<'a> {
                 Ok(MirOperand::Const(MirConst::Unit))
             }
             HirExprKind::Var(Resolved::Local(id)) => {
-                let dest = self.lookup_local(*id, lhs.span)?;
                 let lty = self.expr_ty(lhs)?;
                 let lm = self.ctx.mir_ty(&lty, lhs.span)?;
                 let rv = self.lower_expr(rhs)?;
                 let rv = self.maybe_clone_copy(rv, lm, rhs, &lty)?;
-                self.emit_stmt(MirStmt::Assign {
-                    dest,
-                    value: MirRvalue::Use(rv),
-                });
+                self.write_bind(*id, rv, lhs.span)?;
                 Ok(MirOperand::Const(MirConst::Unit))
             }
             HirExprKind::Field { .. } => {
@@ -1544,7 +1627,7 @@ impl<'a> FnLower<'a> {
                 if segs.is_empty() {
                     return Err(err("字段赋值缺少目标字段", span));
                 }
-                let root_local = self.lookup_local(root_id, lhs.span)?;
+                let root_local = self.bind_slot(root_id, lhs.span)?;
                 let last = segs.last().cloned().expect("non-empty checked above");
                 let rhs_op = self.lower_expr(rhs)?;
                 let rhs_op = self.maybe_clone_copy(rhs_op, last.2, rhs, &last.1)?;
@@ -1618,7 +1701,7 @@ impl<'a> FnLower<'a> {
             HirExprKind::Index { base, index } => {
                 let base_local = match &base.kind {
                     HirExprKind::Var(Resolved::Local(id)) => {
-                        self.lookup_local(*id, base.span)?
+                        self.bind_slot(*id, base.span)?
                     }
                     _ => {
                         return Err(err(
@@ -1681,12 +1764,19 @@ impl<'a> FnLower<'a> {
                 Ok(MirOperand::Copy(res))
             }
             UnOp::Ref => {
+                // 被闭包按引用捕获的标量已装箱：直接返回 cell 指针作为 `&T`。
+                if let HirExprKind::Var(Resolved::Local(id)) = &inner.kind {
+                    if self.is_boxed(*id) {
+                        let lid = self.lookup_local(*id, span)?;
+                        return Ok(MirOperand::Copy(lid));
+                    }
+                }
                 // `&T` 与堆对象使用同一指针表示；取引用会把局部标记为别名（写入改为原地修改）。
                 let ity = self.expr_ty(inner)?;
                 let m = self.ctx.mir_ty(&ity, span)?;
                 if !is_composite_mir(m) {
                     return Err(err(
-                        "代码生成暂不支持标量引用 `&T`（当前仅支持引用堆对象）",
+                        "代码生成暂不支持标量引用 `&T`（当前仅支持引用堆对象与按引用捕获的绑定）",
                         span,
                     ));
                 }
@@ -1698,9 +1788,18 @@ impl<'a> FnLower<'a> {
                 self.lower_expr(inner)
             }
             UnOp::Deref => {
-                // 原始指针解引用：按指向类型宽度从内存读取一个值。
+                // 原始指针 / 引用解引用：按指向类型宽度从内存读取一个值。
                 let ity = self.expr_ty(inner)?;
-                if let Ty::Ptr(pointee, _) = strip_refs_ty(&ity).clone() {
+                let mut bare = &ity;
+                while let Ty::Nullable(inner) | Ty::Constrained(inner, _) = bare {
+                    bare = inner;
+                }
+                let pointee = match bare.clone() {
+                    Ty::Ptr(inner, _) => Some(*inner),
+                    Ty::Ref(inner) => Some(*inner),
+                    _ => None,
+                };
+                if let Some(pointee) = pointee {
                     let (res_mir, size, signed) = self.ctx.ptr_load_info(&pointee, span)?;
                     let ptr_op = self.lower_expr(inner)?;
                     let d = self.temp(res_mir);
@@ -2004,7 +2103,13 @@ impl<'a> FnLower<'a> {
                 .ok_or_else(|| err("内部错误：捕获绑定缺少类型", span))?;
             let cap_ty = subst_opt(&cap_ty, &self.generic_args);
             let cap_local = self.lookup_local(*cap_id, span)?;
-            let (mty, width) = self.ctx.ptr_store_info(&cap_ty, span)?;
+            // 可变捕获传递 cell 指针本身（而非值副本），外层与闭包共享同一槽。
+            let boxed = self.is_boxed(*cap_id);
+            let (mty, width) = if boxed {
+                (MirTy::I64, 8)
+            } else {
+                self.ctx.ptr_store_info(&cap_ty, span)?
+            };
             let cap_op = if mty == MirTy::Unit {
                 MirOperand::Const(MirConst::Unit)
             } else {
@@ -2417,11 +2522,16 @@ impl<'a> FnLower<'a> {
             HirPatKind::Bind(b) => {
                 let bty = self.bind_ty(b.id, b.span)?;
                 let lty = self.ctx.mir_ty(&bty, b.span)?;
-                let lid = self.new_local(&b.name, lty);
-                self.emit_stmt(MirStmt::Assign {
-                    dest: lid,
-                    value: MirRvalue::Use(scrut),
-                });
+                let lid = if self.is_boxed(b.id) {
+                    self.box_value(scrut, &bty, b.span)?
+                } else {
+                    let l = self.new_local(&b.name, lty);
+                    self.emit_stmt(MirStmt::Assign {
+                        dest: l,
+                        value: MirRvalue::Use(scrut),
+                    });
+                    l
+                };
                 self.bind_map.insert(b.id, lid);
                 if matches!(bty, Ty::Ref(_)) || self.borrowed_binds.contains(&b.id) {
                     self.alias_locals.insert(lid);
@@ -2707,7 +2817,196 @@ fn lit_to_const(lit: &Literal) -> MirConst {
     }
 }
 
-/// 预先扫描函数体里被 `&x` 取过引用的局部绑定。
+/// 扫描所有函数体里的闭包：被闭包体内赋值或 `&` 取址的自由绑定必须按引用捕获，
+/// 使用 GC 堆上的单槽 cell 让外层与闭包共享同一份存储。
+fn collect_boxed_binds(hir: &HirProgram) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    for item in &hir.items {
+        let HirItem::Function(f) = item else { continue };
+        // 函数参数相对闭包是自由绑定，因此这里从空 bound 开始扫描。
+        let mut bound: HashSet<u32> = HashSet::new();
+        scan_boxed_in(&f.body, &mut bound, &mut out);
+    }
+    out
+}
+
+fn scan_boxed_in(e: &HirExpr, bound: &mut HashSet<u32>, out: &mut HashSet<u32>) {
+    match &e.kind {
+        HirExprKind::Lit(_)
+        | HirExprKind::Var(_)
+        | HirExprKind::Break
+        | HirExprKind::Continue
+        | HirExprKind::Error => {}
+        HirExprKind::Closure { params, body } => {
+            // 自由绑定相对闭包计算：仅闭包自身参数被屏蔽，外层局部变量属于捕获。
+            let mut inner: HashSet<u32> = params.iter().map(|p| p.id).collect();
+            let mut free: Vec<u32> = Vec::new();
+            let mut written: HashSet<u32> = HashSet::new();
+            collect_free_binds(body, &mut inner, &mut free);
+            collect_written_binds(body, &mut written);
+            for id in free {
+                if written.contains(&id) {
+                    out.insert(id);
+                }
+            }
+            scan_boxed_in(body, bound, out);
+        }
+        HirExprKind::Let { bind, value, body, .. } => {
+            scan_boxed_in(value, bound, out);
+            bound.insert(bind.id);
+            scan_boxed_in(body, bound, out);
+            bound.remove(&bind.id);
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            scan_boxed_in(scrutinee, bound, out);
+            for arm in arms {
+                let mut pats: Vec<Bind> = Vec::new();
+                arm.pat.binds(&mut pats);
+                let inserted: Vec<u32> = pats.iter().map(|b| b.id).collect();
+                for id in &inserted {
+                    bound.insert(*id);
+                }
+                if let Some(g) = &arm.guard {
+                    scan_boxed_in(g, bound, out);
+                }
+                scan_boxed_in(&arm.body, bound, out);
+                for id in inserted {
+                    bound.remove(&id);
+                }
+            }
+        }
+        HirExprKind::If { cond, then, els } => {
+            scan_boxed_in(cond, bound, out);
+            scan_boxed_in(then, bound, out);
+            if let Some(e) = els {
+                scan_boxed_in(e, bound, out);
+            }
+        }
+        HirExprKind::Binary { lhs, rhs, .. } => {
+            scan_boxed_in(lhs, bound, out);
+            scan_boxed_in(rhs, bound, out);
+        }
+        HirExprKind::Unary { expr, .. }
+        | HirExprKind::Field { base: expr, .. }
+        | HirExprKind::Try(expr)
+        | HirExprKind::Loop(expr)
+        | HirExprKind::Await(expr) => scan_boxed_in(expr, bound, out),
+        HirExprKind::Index { base, index } => {
+            scan_boxed_in(base, bound, out);
+            scan_boxed_in(index, bound, out);
+        }
+        HirExprKind::Call { callee, args } => {
+            scan_boxed_in(callee, bound, out);
+            for a in args {
+                scan_boxed_in(a, bound, out);
+            }
+        }
+        HirExprKind::Tuple(items) | HirExprKind::Array(items) | HirExprKind::Block(items) => {
+            for i in items {
+                scan_boxed_in(i, bound, out);
+            }
+        }
+        HirExprKind::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                scan_boxed_in(v, bound, out);
+            }
+        }
+        HirExprKind::Return(Some(v)) => scan_boxed_in(v, bound, out),
+        HirExprKind::Return(None) => {}
+        HirExprKind::Cast { expr, .. } => scan_boxed_in(expr, bound, out),
+    }
+}
+
+/// 收集闭包体内被赋值（局部变量/字段/下标根）或 `&` 取址的局部绑定 id。
+fn collect_written_binds(e: &HirExpr, out: &mut HashSet<u32>) {
+    match &e.kind {
+        HirExprKind::Lit(_)
+        | HirExprKind::Var(_)
+        | HirExprKind::Break
+        | HirExprKind::Continue
+        | HirExprKind::Error => {}
+        HirExprKind::Binary { op: BinOp::Assign, lhs, rhs } => {
+            collect_assign_root(lhs, out);
+            collect_written_binds(rhs, out);
+        }
+        HirExprKind::Unary { op: UnOp::Ref, expr } => {
+            if let HirExprKind::Var(Resolved::Local(id)) = &expr.kind {
+                out.insert(*id);
+            }
+            collect_written_binds(expr, out);
+        }
+        HirExprKind::Closure { body, .. } => collect_written_binds(body, out),
+        HirExprKind::Let { value, body, .. } => {
+            collect_written_binds(value, out);
+            collect_written_binds(body, out);
+        }
+        HirExprKind::If { cond, then, els } => {
+            collect_written_binds(cond, out);
+            collect_written_binds(then, out);
+            if let Some(e) = els {
+                collect_written_binds(e, out);
+            }
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            collect_written_binds(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_written_binds(g, out);
+                }
+                collect_written_binds(&arm.body, out);
+            }
+        }
+        HirExprKind::Binary { lhs, rhs, .. } => {
+            collect_written_binds(lhs, out);
+            collect_written_binds(rhs, out);
+        }
+        HirExprKind::Unary { expr, .. }
+        | HirExprKind::Field { base: expr, .. }
+        | HirExprKind::Try(expr)
+        | HirExprKind::Loop(expr)
+        | HirExprKind::Await(expr) => collect_written_binds(expr, out),
+        HirExprKind::Index { base, index } => {
+            collect_written_binds(base, out);
+            collect_written_binds(index, out);
+        }
+        HirExprKind::Call { callee, args } => {
+            collect_written_binds(callee, out);
+            for a in args {
+                collect_written_binds(a, out);
+            }
+        }
+        HirExprKind::Tuple(items) | HirExprKind::Array(items) | HirExprKind::Block(items) => {
+            for i in items {
+                collect_written_binds(i, out);
+            }
+        }
+        HirExprKind::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_written_binds(v, out);
+            }
+        }
+        HirExprKind::Return(v) => {
+            if let Some(v) = v {
+                collect_written_binds(v, out);
+            }
+        }
+        HirExprKind::Cast { expr, .. } => collect_written_binds(expr, out),
+    }
+}
+
+fn collect_assign_root(e: &HirExpr, out: &mut HashSet<u32>) {
+    match &e.kind {
+        HirExprKind::Var(Resolved::Local(id)) => {
+            out.insert(*id);
+        }
+        HirExprKind::Field { base, .. } | HirExprKind::Index { base, .. } => {
+            collect_assign_root(base, out)
+        }
+        HirExprKind::Unary { expr, .. } => collect_assign_root(expr, out),
+        _ => {}
+    }
+}
+
 /// 收集闭包体中自由引用的局部绑定 id（按首次出现顺序；值语义下按值捕获）。
 /// `bound` 为闭包参数与体内新引入的绑定（let/模式/嵌套闭包参数），遍历结束恢复原状。
 fn collect_free_binds(body: &HirExpr, bound: &mut HashSet<u32>, out: &mut Vec<u32>) {
@@ -2908,18 +3207,40 @@ fn lower_function_instance(
         }
         params.push(lid);
     }
+    // 被闭包可变捕获的参数在函数入口装箱：后续读写经 cell，签名仍用原参数槽位。
+    let param_specs: Vec<(u32, Ty, Span)> = f
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let raw = cf.params.get(i).cloned().unwrap_or_else(Ty::unit);
+            (b.id, subst_opt(&raw, &lw.generic_args), b.span)
+        })
+        .collect();
+    let entry = lw.new_block();
+    lw.cur = Some(entry);
+    for (id, ty, span) in param_specs {
+        if !lw.is_boxed(id) {
+            continue;
+        }
+        let src = MirOperand::Copy(lw.lookup_local(id, span)?);
+        let cell = lw.box_value(src, &ty, span)?;
+        lw.bind_map.insert(id, cell);
+    }
     let ret_ty = subst_opt(&cf.ret, &lw.generic_args);
     let ret = lw.ctx.mir_ty(&ret_ty, f.span)?;
 
-    let entry = lw.new_block();
-    lw.cur = Some(entry);
-
     // 闭包函数：从 env 对象槽位加载捕获值（槽 0 为代码地址，捕获从槽 1 起）。
-    if let Some(caps) = ctx.extra_captures.borrow().get(&f.name).cloned() {
+        if let Some(caps) = ctx.extra_captures.borrow().get(&f.name).cloned() {
         let env_lid = params[0];
         for (i, (cap_id, cap_ty)) in caps.iter().enumerate() {
             let cty = subst_opt(cap_ty, &lw.generic_args);
-            let (mty, size, signed) = lw.ctx.ptr_load_info(&cty, f.span)?;
+            // boxed 捕获槽存的是 cell 指针：加载为 I64，read_bind/write_bind 会解引用。
+            let (mty, size, signed) = if lw.is_boxed(*cap_id) {
+                (MirTy::I64, 8, false)
+            } else {
+                lw.ctx.ptr_load_info(&cty, f.span)?
+            };
             let lid = lw.new_local(&format!("__cap_{}", i), mty);
             lw.bind_map.insert(*cap_id, lid);
             if matches!(cty, Ty::Ref(_)) || lw.borrowed_binds.contains(cap_id) {
