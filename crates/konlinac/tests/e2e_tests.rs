@@ -161,11 +161,57 @@ fn reports_type_error_and_unsupported_feature() {
     let err = konlinac::compile_object("fn main() -> i32 { true }").unwrap_err();
     assert!(err.contains("类型错误"), "{}", err);
 
-    let err = konlinac::compile_object(
-        "fn main() -> i32 { let f = |x: i32| x + 1; 0 }",
-    )
-    .unwrap_err();
-    assert!(err.contains("代码生成尚不支持"), "{}", err);
+    // 闭包现已支持：可正常编译为目标文件
+    konlinac::compile_object("fn main() -> i32 { let f = |x: i32| x + 1; 0 }")
+        .unwrap_or_else(|e| panic!("闭包编译失败：{}", e));
+}
+
+#[test]
+fn closures_capture_and_call_as_function_values() {
+    let src = r#"
+struct Handler {
+    f: fn(i32) -> i32,
+}
+
+fn apply(f: fn(i32) -> i32, x: i32) -> i32 {
+    f(x)
+}
+
+fn main() -> i32 {
+    let n = 5;
+    let add = |x: i32| x + n;
+    let h = Handler { f: |x: i32| x * 2 };
+    print(add(10)); print(" ");
+    print((h.f)(21)); print(" ");
+    // 参数类型由使用处推断
+    let inferred = |x| x + 7;
+    print(apply(inferred, 35)); print("\n");
+    // 方法调用的 callee 也是 Field(Fun)，不能误判为函数值字段
+    print((16.0).sqrt()); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run("closure", src);
+    assert_eq!(out, "15 42 42\n4\n");
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn closure_capture_survives_gc() {
+    let src = r#"
+use std::gc::collect;
+
+fn main() -> i32 {
+    let s = "ab" + "cd";
+    let f = |x: i32| s.len() + x;
+    collect();
+    print(f(1)); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("closure_gc", src);
+    assert_eq!(out, "5\n");
+    assert_eq!(code, 0);
 }
 
 #[test]

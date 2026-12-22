@@ -224,9 +224,41 @@ fn main() -> i32 { let p = P { x: 1 }; bump(&p); p.x }
 }
 
 #[test]
-fn rejects_closure() {
-    let err = mir("fn main() -> i32 { let f = |x: i32| x + 1; 0 }").unwrap_err();
-    assert!(err.message.contains("代码生成尚不支持"), "{}", err.message);
+fn lowers_closure_to_env_object_and_indirect_call() {
+    let m = mir("fn main() -> i32 { let f = |x: i32| x + 1; f(2) }").unwrap();
+    // 闭包函数作为独立函数生成：名为 main__closure__<exprId>
+    let cl = m
+        .functions
+        .iter()
+        .find(|f| f.name.starts_with("main__closure__"))
+        .expect("应生成闭包函数");
+    assert_eq!(cl.params.len(), 2, "闭包函数参数 = env 指针 + 用户参数");
+    assert_eq!(cl.locals[0].ty, MirTy::I64, "env 参数为指针");
+    // 闭包创建：FuncAddr + raw_alloc_traced
+    let main = m.functions.iter().find(|f| f.name == "main").unwrap();
+    let stmts: Vec<&MirStmt> = main.blocks[main.entry as usize].stmts.iter().collect();
+    assert!(
+        stmts.iter().any(|s| matches!(
+            s,
+            MirStmt::Assign { value: MirRvalue::FuncAddr { func }, .. } if func.starts_with("main__closure__")
+        )),
+        "应生成 FuncAddr"
+    );
+    assert!(
+        stmts.iter().any(|s| matches!(
+            s,
+            MirStmt::Assign { value: MirRvalue::Call { func, .. }, .. }
+                if func == "konlina_rt_raw_alloc_traced"
+        )),
+        "应通过 traced raw alloc 分配闭包 env"
+    );
+    assert!(
+        stmts.iter().any(|s| matches!(
+            s,
+            MirStmt::Assign { value: MirRvalue::CallIndirect { .. }, .. }
+        )),
+        "函数值调用应降级为 CallIndirect"
+    );
 }
 
 #[test]

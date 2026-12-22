@@ -30,6 +30,8 @@ pub enum MirTy {
     Enum,
     /// 元组堆对象指针（载荷为 8 字节元素槽，偏移 16 起）。
     Tuple,
+    /// 函数值 / 闭包对象指针（机器层为 8 字节；闭包对象槽 0 存代码地址）。
+    Fn,
 }
 
 /// 常量操作数。
@@ -115,6 +117,17 @@ pub enum MirRvalue {
         from: MirTy,
         to: MirTy,
         operand: MirOperand,
+    },
+    /// 函数地址：具名 Konlina 函数（含单态化实例）的入口地址。
+    FuncAddr { func: String },
+    /// 间接调用函数值：`func` 为闭包对象指针（槽 0 是代码地址），
+    /// 调用约定为 `call(code, env, args...)`（`env` 由调用方放首参）。
+    CallIndirect {
+        func: MirOperand,
+        args: Vec<MirOperand>,
+        /// 被调签名（含首位的 env 指针参数）。
+        params: Vec<MirTy>,
+        ret: MirTy,
     },
     /// 通过原始指针读取一个值（`size` 为字节宽度 1/2/4/8，`signed` 决定符号扩展）。
     Load {

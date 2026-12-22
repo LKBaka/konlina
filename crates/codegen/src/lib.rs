@@ -60,6 +60,7 @@ const RUNTIME_FNS: &[(&str, &[MirTy], MirTy)] = &[
     ("konlina_rt_print_cstr", &[MirTy::I64], MirTy::Unit),
     ("konlina_rt_alloc", &[MirTy::I64, MirTy::I64, MirTy::I64], MirTy::I64),
     ("konlina_rt_cow_clone", &[MirTy::I64], MirTy::I64),
+    ("konlina_rt_raw_alloc_traced", &[MirTy::I64], MirTy::I64),
 ];
 
 fn cl_ty(t: MirTy) -> Option<Type> {
@@ -71,7 +72,9 @@ fn cl_ty(t: MirTy) -> Option<Type> {
         MirTy::Char => Some(types::I32),
         MirTy::Unit => None,
         // 堆对象统一为指针
-        MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum | MirTy::Tuple => Some(types::I64),
+        MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum | MirTy::Tuple | MirTy::Fn => {
+            Some(types::I64)
+        }
     }
 }
 
@@ -230,6 +233,7 @@ pub fn emit_object(module: &MirModule) -> CResult<Vec<u8>> {
 
             let mut gen = BodyGen {
                 b,
+                call_conv,
                 module: &mut obj,
                 prog: &prog,
                 rt: &rt,
@@ -343,6 +347,13 @@ fn collect_strings_stmt(stmt: &MirStmt, out: &mut Vec<String>) {
                     collect_strings_operand(a, out);
                 }
             }
+            MirRvalue::CallIndirect { func, args, .. } => {
+                collect_strings_operand(func, out);
+                for a in args {
+                    collect_strings_operand(a, out);
+                }
+            }
+            MirRvalue::FuncAddr { .. } => {}
             MirRvalue::StrLit { value } => {
                 if !out.contains(value) {
                     out.push(value.clone());
@@ -388,6 +399,7 @@ fn collect_strings_term(term: &MirTerminator, out: &mut Vec<String>) {
 
 struct BodyGen<'a> {
     b: FunctionBuilder<'a>,
+    call_conv: CallConv,
     module: &'a mut ObjectModule,
     prog: &'a HashMap<String, CallTarget>,
     rt: &'a HashMap<String, CallTarget>,
@@ -553,6 +565,31 @@ impl<'a> BodyGen<'a> {
                 }
                 self.invoke(func, &vals)?
                     .ok_or_else(|| CodegenError::new(format!("调用 `{}` 没有返回值", func)))
+            }
+            MirRvalue::FuncAddr { func } => {
+                let target = self.target(func)?;
+                let fref = self.module.declare_func_in_func(target.id, self.b.func);
+                Ok(self.b.ins().func_addr(types::I64, fref))
+            }
+            MirRvalue::CallIndirect { func, args, params, ret } => {
+                let fv = self.value(func, MirTy::I64);
+                if args.len() != params.len() {
+                    return Err(CodegenError::new(
+                        "间接调用实参个数与签名不匹配".to_string(),
+                    ));
+                }
+                let mut vals = Vec::with_capacity(args.len());
+                for (a, pty) in args.iter().zip(params.iter()) {
+                    vals.push(self.value(a, *pty));
+                }
+                let sig = make_signature(self.call_conv, params, *ret);
+                let sig_ref = self.b.func.import_signature(sig);
+                let call = self.b.ins().call_indirect(sig_ref, fv, &vals);
+                if cl_ty(*ret).is_some() {
+                    Ok(self.b.inst_results(call)[0])
+                } else {
+                    Ok(self.b.ins().iconst(types::I32, 0))
+                }
             }
             MirRvalue::StrLit { value } => {
                 let (data_id, len) = self
@@ -812,7 +849,7 @@ impl<'a> BodyGen<'a> {
                 }
                 _ => Err(CodegenError::new(format!("浮点数不支持运算 {:?}", op))),
             },
-            MirTy::I32 | MirTy::I64 | MirTy::Char | MirTy::Bool => match op {
+            MirTy::I32 | MirTy::I64 | MirTy::Char | MirTy::Bool | MirTy::Fn => match op {
                 Add => Ok(self.b.ins().iadd(l, r)),
                 Sub => Ok(self.b.ins().isub(l, r)),
                 Mul => Ok(self.b.ins().imul(l, r)),

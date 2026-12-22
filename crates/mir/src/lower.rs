@@ -14,8 +14,8 @@ use std::fmt;
 use konlina_syntax::ast::{BinOp, Literal, UnOp};
 use konlina_syntax::token::Span;
 use konlina_typeck::{
-    CheckedFunction, CheckedProgram, HType, HirArm, HirExpr, HirExprKind, HirFunction,
-    HirItem, HirPat, HirPatKind, HirProgram, Resolved, Ty,
+    Bind, CheckedFunction, CheckedProgram, HType, HirArm, HirExpr, HirExprKind, HirFunction,
+    HirItem, HirPat, HirPatKind, HirProgram, Resolved, Scheme, Ty,
 };
 
 use crate::ir::*;
@@ -106,6 +106,12 @@ struct ModuleCtx<'a> {
     structs: HashMap<String, StructDecl>,
     enums: HashMap<String, EnumDeclM>,
     variants: HashMap<String, VariantRef>,
+    /// 闭包函数模板（降级闭包表达式时动态注册）：规范名 → HIR 函数。
+    extra_hir: RefCell<HashMap<String, HirFunction>>,
+    /// 闭包函数模板的类型检查结果。
+    extra_checked: RefCell<HashMap<String, CheckedFunction>>,
+    /// 闭包函数的捕获列表（模板名 → [(被捕获绑定 id, 捕获类型)]，按下标即 env 槽位 - 1）。
+    extra_captures: RefCell<HashMap<String, Vec<(u32, Ty)>>>,
 }
 
 /// 去掉 `&` / `T?` / 约束外壳。
@@ -275,6 +281,9 @@ impl<'a> ModuleCtx<'a> {
             structs: HashMap::new(),
             enums: HashMap::new(),
             variants: HashMap::new(),
+            extra_hir: RefCell::new(HashMap::new()),
+            extra_checked: RefCell::new(HashMap::new()),
+            extra_captures: RefCell::new(HashMap::new()),
         };
 
         // `Option` / `Result` 已迁到 std::option / std::result，
@@ -379,9 +388,12 @@ impl<'a> ModuleCtx<'a> {
         type_args: Vec<Ty>,
         span: Span,
     ) -> MResult<(String, FnSig)> {
-        let f = self.functions.get(name).cloned().ok_or_else(|| {
-            err(format!("未知泛型函数 `{}`", name), span)
-        })?;
+        let f = self
+            .functions
+            .get(name)
+            .cloned()
+            .or_else(|| self.extra_hir.borrow().get(name).cloned())
+            .ok_or_else(|| err(format!("未知泛型函数 `{}`", name), span))?;
         if type_args.len() != f.generics.len() {
             return Err(err(
                 format!(
@@ -393,13 +405,21 @@ impl<'a> ModuleCtx<'a> {
                 span,
             ));
         }
-        let inst_name = format!("{}__mono__{}", name, mangle_type_args(&type_args, span)?);
+        let inst_name = if type_args.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}__mono__{}", name, mangle_type_args(&type_args, span)?)
+        };
         if let Some(sig) = self.sigs.borrow().get(&inst_name).cloned() {
             return Ok((inst_name, sig));
         }
-        let cf: &CheckedFunction = *self.checked_by_name.get(name).ok_or_else(|| {
-            err(format!("内部错误：函数 `{}` 缺少类型检查结果", name), span)
-        })?;
+        let cf: CheckedFunction = if let Some(c) = self.checked_by_name.get(name) {
+            (*c).clone()
+        } else {
+            self.extra_checked.borrow().get(name).cloned().ok_or_else(|| {
+                err(format!("内部错误：函数 `{}` 缺少类型检查结果", name), span)
+            })?
+        };
         let mut params = Vec::with_capacity(cf.params.len());
         let mut param_tys = Vec::with_capacity(cf.params.len());
         for t in &cf.params {
@@ -415,7 +435,7 @@ impl<'a> ModuleCtx<'a> {
         // 先登记签名再降级函数体：递归调用同一实例时直接命中缓存。
         let func = lower_function_instance(
             &f,
-            cf,
+            &cf,
             self,
             inst_name.clone(),
             Some(type_args),
@@ -501,7 +521,7 @@ impl<'a> ModuleCtx<'a> {
                 format!("代码生成不支持未单态化的泛型参数（?{}）", v),
                 span,
             )),
-            Ty::Fun(..) => Err(err("代码生成尚不支持函数值", span)),
+            Ty::Fun(..) => Ok(MirTy::Fn),
             Ty::Error => Err(err("内部错误：类型检查失败的表达式进入代码生成", span)),
         }
     }
@@ -696,6 +716,11 @@ struct FnLower<'a> {
     /// 当前正在降级的泛型实例的类型实参（用于替换标注中的 `Rigid(i)`）。
     generic_args: Option<Vec<Ty>>,
     loops: Vec<LoopCtx>,
+    /// 所属函数的规范模板名（闭包函数命名前缀）。
+    fn_name: String,
+    /// 所属函数模板的泛型参数名与约束（闭包函数继承）。
+    owner_generics: Vec<String>,
+    owner_bounds: Vec<Vec<String>>,
 }
 
 impl<'a> FnLower<'a> {
@@ -915,6 +940,18 @@ impl<'a> FnLower<'a> {
                     );
                     return Ok(MirOperand::Copy(d));
                 }
+                // 具名函数引用：包装为闭包对象（槽 0 = 代码地址），与闭包统一调用约定
+                if self.ctx.functions.contains_key(&key)
+                    || self.ctx.extra_hir.borrow().contains_key(&key)
+                {
+                    if self.ctx.generic_fns.contains(&key) {
+                        return Err(err(
+                            format!("泛型函数 `{}` 需先单态化，暂不能直接作为值引用", key),
+                            span,
+                        ));
+                    }
+                    return self.make_closure_value(&key, &[]);
+                }
                 Err(err(
                     format!("代码生成暂不支持把全局符号 `{}` 当作值使用", key),
                     span,
@@ -1121,7 +1158,7 @@ impl<'a> FnLower<'a> {
                 Ok(MirOperand::Copy(d))
             }
 
-            HirExprKind::Closure { .. } => Err(err("代码生成暂不支持闭包", span)),
+            HirExprKind::Closure { params, body } => self.lower_closure(e, params, body),
             HirExprKind::Try(_) => Err(err("代码生成暂不支持 `?` 错误传播", span)),
             HirExprKind::Await(_) => Err(err("代码生成暂不支持 `await`", span)),
         }
@@ -1704,6 +1741,19 @@ impl<'a> FnLower<'a> {
             if *safe {
                 return Err(err("代码生成暂不支持 `?.` 安全调用", span));
             }
+            // 只有真实结构体字段（字段类型为函数）才走函数值调用；
+            // 方法调用在 HIR 中同样是 `Field(base, name)`，其类型也是 `Fun`，必须继续走方法派发。
+            let is_field = match strip_refs_ty(&self.expr_ty(base)?) {
+                Ty::App(struct_name, _) | Ty::Con(struct_name) => self
+                    .ctx
+                    .structs
+                    .get(struct_name)
+                    .map_or(false, |d| d.fields.iter().any(|(n, _)| n == name)),
+                _ => false,
+            };
+            if is_field && matches!(strip_refs_ty(&self.expr_ty(callee)?), Ty::Fun(..)) {
+                return self.lower_call_value(e, callee, args, span);
+            }
             return self.lower_method_call(e, base, name, args, span);
         }
 
@@ -1715,7 +1765,14 @@ impl<'a> FnLower<'a> {
                     span,
                 ))
             }
-            _ => return Err(err("代码生成暂只支持直接函数调用与方法调用", span)),
+            // 函数值（闭包/函数引用）调用：`f(args...)`
+            _ => {
+                let callee_ty = self.expr_ty(callee)?;
+                if matches!(strip_refs_ty(&callee_ty), Ty::Fun(..)) {
+                    return self.lower_call_value(e, callee, args, span);
+                }
+                return Err(err("代码生成暂只支持直接函数调用与方法调用", span));
+            }
         };
         let name = path.join("::");
 
@@ -1819,6 +1876,229 @@ impl<'a> FnLower<'a> {
             }
         }
         Ok(self.finish_call(&name, &sig, ops))
+    }
+
+    // ------------------------------------------------------------------
+    // 闭包与函数值
+    // ------------------------------------------------------------------
+
+    /// 降级闭包表达式：生成独立闭包函数（env 指针 + 用户参数），创建闭包对象。
+    fn lower_closure(
+        &mut self,
+        e: &HirExpr,
+        params: &[Bind],
+        body: &HirExpr,
+    ) -> MResult<MirOperand> {
+        let span = e.span;
+        // 闭包类型：Fun(参数, 返回)（泛型体内为 Rigid 占位，按当前实例替换）
+        let fty = self.expr_ty(e)?;
+        let (param_tys, ret_ty) = match strip_refs_ty(&fty) {
+            Ty::Fun(ps, r) => (ps.clone(), (**r).clone()),
+            other => {
+                return Err(err(
+                    format!("内部错误：闭包表达式类型不是函数类型：{:?}", other),
+                    span,
+                ))
+            }
+        };
+        let param_tys: Vec<Ty> = param_tys
+            .iter()
+            .map(|t| subst_opt(t, &self.generic_args))
+            .collect();
+        let ret_ty = subst_opt(&ret_ty, &self.generic_args);
+        for pt in &param_tys {
+            self.ctx.mir_ty(pt, span)?;
+        }
+        self.ctx.mir_ty(&ret_ty, span)?;
+
+        // 自由变量捕获（按值复制进 env 对象；按首次出现顺序）
+        let mut bound: HashSet<u32> = params.iter().map(|p| p.id).collect();
+        let mut caps: Vec<u32> = Vec::new();
+        collect_free_binds(body, &mut bound, &mut caps);
+        let cap_tys: Vec<Ty> = caps
+            .iter()
+            .map(|id| {
+                self.ctx
+                    .checked
+                    .bind_types
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| err("内部错误：捕获绑定缺少类型", span))
+            })
+            .collect::<MResult<Vec<_>>>()?;
+
+        // 注册闭包函数模板（规范名 = 所属函数 __closure__ 表达式 id）
+        let base_name = format!("{}__closure__{}", self.fn_name, e.id);
+        let env_ty = Ty::Ptr(Box::new(Ty::Con("u8".into())), true);
+        let mut cf_params = vec![env_ty.clone()];
+        cf_params.extend(param_tys.iter().cloned());
+        let cf = CheckedFunction {
+            name: base_name.clone(),
+            scheme: Scheme::mono(fty.clone()),
+            body_ty: ret_ty.clone(),
+            params: cf_params,
+            ret: ret_ty.clone(),
+        };
+        let mut hir_params = vec![Bind::new(0, "__env".to_string(), span)];
+        hir_params.extend(params.iter().cloned());
+        let hirf = HirFunction {
+            name: base_name.clone(),
+            generics: self.owner_generics.clone(),
+            bounds: self.owner_bounds.clone(),
+            params: hir_params,
+            param_types: vec![HType::Infer; params.len() + 1],
+            ret: Some(HType::Infer),
+            body: body.clone(),
+            span,
+        };
+        let caps_with_tys: Vec<(u32, Ty)> =
+            caps.iter().cloned().zip(cap_tys.iter().cloned()).collect();
+        self.ctx
+            .extra_hir
+            .borrow_mut()
+            .insert(base_name.clone(), hirf);
+        self.ctx
+            .extra_checked
+            .borrow_mut()
+            .insert(base_name.clone(), cf);
+        self.ctx
+            .extra_captures
+            .borrow_mut()
+            .insert(base_name.clone(), caps_with_tys);
+
+        // 非泛型闭包：空实参单态化即本名；泛型闭包：按所属实例的类型实参单态化
+        let type_args = self.generic_args.clone().unwrap_or_default();
+        let (inst_name, _sig) = self.ctx.ensure_instance(&base_name, type_args, span)?;
+
+        self.make_closure_value(&inst_name, &caps)
+    }
+
+    /// 创建闭包对象：`env = raw_alloc_traced(8*(n+1))`；槽 0 存代码地址，
+    /// 槽 1..n 存按值捕获的变量。返回 env 指针（机器层 I64 / 语义 Fn）。
+    fn make_closure_value(&mut self, func: &str, caps: &[u32]) -> MResult<MirOperand> {
+        let span = Span::dummy();
+        let size = 8 * (caps.len() as i64 + 1);
+        let env = self.raw_call(
+            "konlina_rt_raw_alloc_traced",
+            vec![MirOperand::Const(MirConst::Int(size))],
+            Some(MirTy::I64),
+        );
+        let faddr = self.temp(MirTy::I64);
+        self.emit_stmt(MirStmt::Assign {
+            dest: faddr,
+            value: MirRvalue::FuncAddr { func: func.to_string() },
+        });
+        self.emit_stmt(MirStmt::PtrSet {
+            ptr: env.clone(),
+            size: 8,
+            ty: MirTy::I64,
+            value: MirOperand::Copy(faddr),
+        });
+        for (i, cap_id) in caps.iter().enumerate() {
+            let cap_ty = self
+                .ctx
+                .checked
+                .bind_types
+                .get(cap_id)
+                .cloned()
+                .ok_or_else(|| err("内部错误：捕获绑定缺少类型", span))?;
+            let cap_ty = subst_opt(&cap_ty, &self.generic_args);
+            let cap_local = self.lookup_local(*cap_id, span)?;
+            let (mty, width) = self.ctx.ptr_store_info(&cap_ty, span)?;
+            let cap_op = if mty == MirTy::Unit {
+                MirOperand::Const(MirConst::Unit)
+            } else {
+                MirOperand::Copy(cap_local)
+            };
+            let slot = self.temp(MirTy::I64);
+            self.emit_stmt(MirStmt::Assign {
+                dest: slot,
+                value: MirRvalue::PtrOffset {
+                    base: env.clone(),
+                    index: MirOperand::Const(MirConst::Int(8 * (i as i64 + 1))),
+                    scale: 1,
+                },
+            });
+            self.emit_stmt(MirStmt::PtrSet {
+                ptr: MirOperand::Copy(slot),
+                size: width,
+                ty: mty,
+                value: cap_op,
+            });
+        }
+        Ok(env)
+    }
+
+    /// 调用函数值：`code = env[0]`，`call_indirect(code, env, args...)`。
+    fn lower_call_value(
+        &mut self,
+        _e: &HirExpr,
+        callee: &HirExpr,
+        args: &[HirExpr],
+        span: Span,
+    ) -> MResult<MirOperand> {
+        let callee_ty = self.expr_ty(callee)?;
+        let (param_tys, ret_ty) = match strip_refs_ty(&callee_ty) {
+            Ty::Fun(ps, r) => (ps.clone(), (**r).clone()),
+            other => {
+                return Err(err(
+                    format!("内部错误：被调表达式类型不是函数类型：{:?}", other),
+                    span,
+                ))
+            }
+        };
+        let param_tys: Vec<Ty> = param_tys
+            .iter()
+            .map(|t| subst_opt(t, &self.generic_args))
+            .collect();
+        let ret_ty = subst_opt(&ret_ty, &self.generic_args);
+
+        let env = self.lower_expr(callee)?;
+        let code = self.temp(MirTy::I64);
+        self.emit_stmt(MirStmt::Assign {
+            dest: code,
+            value: MirRvalue::Load { ptr: env.clone(), size: 8, signed: false },
+        });
+
+        // 签名：首位为 env 指针参数
+        let mut mir_params = vec![MirTy::I64];
+        for pt in &param_tys {
+            mir_params.push(self.ctx.mir_ty(pt, span)?);
+        }
+        let mir_ret = self.ctx.mir_ty(&ret_ty, span)?;
+
+        let mut ops = vec![env.clone()];
+        for ((a, pty), pm) in args.iter().zip(param_tys.iter()).zip(mir_params[1..].iter()) {
+            if let Some(op) = self.lower_one_arg(a, pty, *pm)? {
+                ops.push(op);
+            }
+        }
+
+        if mir_ret == MirTy::Unit {
+            let d = self.temp(MirTy::Unit);
+            self.emit_stmt(MirStmt::Assign {
+                dest: d,
+                value: MirRvalue::CallIndirect {
+                    func: MirOperand::Copy(code),
+                    args: ops,
+                    params: mir_params,
+                    ret: mir_ret,
+                },
+            });
+            Ok(MirOperand::Const(MirConst::Unit))
+        } else {
+            let d = self.temp(mir_ret);
+            self.emit_stmt(MirStmt::Assign {
+                dest: d,
+                value: MirRvalue::CallIndirect {
+                    func: MirOperand::Copy(code),
+                    args: ops,
+                    params: mir_params,
+                    ret: mir_ret,
+                },
+            });
+            Ok(MirOperand::Copy(d))
+        }
     }
 
     fn lower_method_call(
@@ -2428,6 +2708,96 @@ fn lit_to_const(lit: &Literal) -> MirConst {
 }
 
 /// 预先扫描函数体里被 `&x` 取过引用的局部绑定。
+/// 收集闭包体中自由引用的局部绑定 id（按首次出现顺序；值语义下按值捕获）。
+/// `bound` 为闭包参数与体内新引入的绑定（let/模式/嵌套闭包参数），遍历结束恢复原状。
+fn collect_free_binds(body: &HirExpr, bound: &mut HashSet<u32>, out: &mut Vec<u32>) {
+    match &body.kind {
+        HirExprKind::Lit(_)
+        | HirExprKind::Break
+        | HirExprKind::Continue
+        | HirExprKind::Error => {}
+        HirExprKind::Var(Resolved::Local(id)) => {
+            if !bound.contains(id) && !out.contains(id) {
+                out.push(*id);
+            }
+        }
+        HirExprKind::Var(Resolved::Global(_)) | HirExprKind::Var(Resolved::External(_)) => {}
+        HirExprKind::Closure { params, body } => {
+            let inserted: Vec<u32> = params.iter().map(|p| p.id).collect();
+            for id in &inserted {
+                bound.insert(*id);
+            }
+            collect_free_binds(body, bound, out);
+            for id in inserted {
+                bound.remove(&id);
+            }
+        }
+        HirExprKind::Let { bind, value, body, .. } => {
+            collect_free_binds(value, bound, out);
+            bound.insert(bind.id);
+            collect_free_binds(body, bound, out);
+            bound.remove(&bind.id);
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            collect_free_binds(scrutinee, bound, out);
+            for arm in arms {
+                let mut pats: Vec<Bind> = Vec::new();
+                arm.pat.binds(&mut pats);
+                let inserted: Vec<u32> = pats.iter().map(|b| b.id).collect();
+                for id in &inserted {
+                    bound.insert(*id);
+                }
+                if let Some(g) = &arm.guard {
+                    collect_free_binds(g, bound, out);
+                }
+                collect_free_binds(&arm.body, bound, out);
+                for id in inserted {
+                    bound.remove(&id);
+                }
+            }
+        }
+        HirExprKind::If { cond, then, els } => {
+            collect_free_binds(cond, bound, out);
+            collect_free_binds(then, bound, out);
+            if let Some(e) = els {
+                collect_free_binds(e, bound, out);
+            }
+        }
+        HirExprKind::Binary { lhs, rhs, .. } => {
+            collect_free_binds(lhs, bound, out);
+            collect_free_binds(rhs, bound, out);
+        }
+        HirExprKind::Unary { expr, .. }
+        | HirExprKind::Field { base: expr, .. }
+        | HirExprKind::Try(expr)
+        | HirExprKind::Loop(expr)
+        | HirExprKind::Await(expr) => collect_free_binds(expr, bound, out),
+        HirExprKind::Index { base, index } => {
+            collect_free_binds(base, bound, out);
+            collect_free_binds(index, bound, out);
+        }
+        HirExprKind::Call { callee, args } => {
+            collect_free_binds(callee, bound, out);
+            for a in args {
+                collect_free_binds(a, bound, out);
+            }
+        }
+        HirExprKind::Tuple(items) | HirExprKind::Array(items) | HirExprKind::Block(items) => {
+            for i in items {
+                collect_free_binds(i, bound, out);
+            }
+        }
+        HirExprKind::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_free_binds(v, bound, out);
+            }
+        }
+        HirExprKind::Return(Some(v)) => collect_free_binds(v, bound, out),
+        HirExprKind::Return(None) => {}
+        HirExprKind::Cast { expr, .. } => collect_free_binds(expr, bound, out),
+    }
+}
+
 fn collect_borrowed(e: &HirExpr, out: &mut HashSet<u32>) {
     match &e.kind {
         HirExprKind::Lit(_)
@@ -2521,6 +2891,9 @@ fn lower_function_instance(
         borrowed_binds,
         generic_args,
         loops: Vec::new(),
+        fn_name: f.name.clone(),
+        owner_generics: f.generics.clone(),
+        owner_bounds: f.bounds.clone(),
     };
 
     let mut params = Vec::new();
@@ -2540,6 +2913,38 @@ fn lower_function_instance(
 
     let entry = lw.new_block();
     lw.cur = Some(entry);
+
+    // 闭包函数：从 env 对象槽位加载捕获值（槽 0 为代码地址，捕获从槽 1 起）。
+    if let Some(caps) = ctx.extra_captures.borrow().get(&f.name).cloned() {
+        let env_lid = params[0];
+        for (i, (cap_id, cap_ty)) in caps.iter().enumerate() {
+            let cty = subst_opt(cap_ty, &lw.generic_args);
+            let (mty, size, signed) = lw.ctx.ptr_load_info(&cty, f.span)?;
+            let lid = lw.new_local(&format!("__cap_{}", i), mty);
+            lw.bind_map.insert(*cap_id, lid);
+            if matches!(cty, Ty::Ref(_)) || lw.borrowed_binds.contains(cap_id) {
+                lw.alias_locals.insert(lid);
+            }
+            let slot = lw.temp(MirTy::I64);
+            lw.emit_stmt(MirStmt::Assign {
+                dest: slot,
+                value: MirRvalue::PtrOffset {
+                    base: MirOperand::Copy(env_lid),
+                    index: MirOperand::Const(MirConst::Int(8 * (i as i64 + 1))),
+                    scale: 1,
+                },
+            });
+            lw.emit_stmt(MirStmt::Assign {
+                dest: lid,
+                value: MirRvalue::Load {
+                    ptr: MirOperand::Copy(slot),
+                    size,
+                    signed,
+                },
+            });
+        }
+    }
+
     let body = lw.lower_expr(&f.body)?;
     if lw.cur.is_some() {
         if ret == MirTy::Unit {
