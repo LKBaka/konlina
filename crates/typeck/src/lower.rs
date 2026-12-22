@@ -7,7 +7,7 @@
 //! - 类型名解析为规范路径（模块内结构体/枚举带模块前缀），外部类型保留原路径；
 //! - 项名统一规范化为 `mod::...::name`，方法为 `<Target>::<method>`。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use konlina_syntax::ast::*;
 use konlina_syntax::module::{ModuleTable, ResolveOutcome};
@@ -130,8 +130,10 @@ struct LowerCtx<'a> {
     scopes: Vec<Vec<Bind>>,
     table: &'a ModuleTable,
     module: Vec<String>,
-    /// impl 方法降级时，`Self` 解析到该目标类型规范名。
-    self_type: Option<String>,
+    /// impl 方法降级时，`Self` 解析到该目标类型规范名及其泛型参数名。
+    self_type: Option<(String, Vec<String>)>,
+    /// 规范 trait 名 -> AST 定义（用于为未覆盖的默认方法合成 impl 函数）。
+    trait_defs: HashMap<String, TraitDef>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -142,6 +144,7 @@ impl<'a> LowerCtx<'a> {
             table,
             module: Vec::new(),
             self_type: None,
+            trait_defs: HashMap::new(),
         }
     }
 
@@ -228,7 +231,7 @@ impl<'a> LowerCtx<'a> {
     fn resolve_type_path(&self, path: &[String], span: Span) -> LResult<Vec<String>> {
         if path.len() == 1 {
             if path[0] == "Self" {
-                if let Some(st) = &self.self_type {
+                if let Some((st, _)) = &self.self_type {
                     return Ok(st.split("::").map(|s| s.to_string()).collect());
                 }
                 return Ok(vec!["Self".to_string()]);
@@ -454,7 +457,7 @@ impl<'a> LowerCtx<'a> {
                         let h = self.lower_type(ty, &set)?;
                         assoc_types.push((n.clone(), h.substitute_self(&target_segs)));
                     }
-                    self.self_type = Some(target.clone());
+                    self.self_type = Some((target.clone(), generics.clone()));
                     let mut methods = Vec::new();
                     for m in &im.methods {
                         let mname = format!("{}::{}", target, m.name);
@@ -463,6 +466,34 @@ impl<'a> LowerCtx<'a> {
                         let hf = self.lower_function_with_generics(m, mname.clone(), &im.generics)?;
                         methods.push(mname);
                         out.push(HirItem::Function(hf));
+                    }
+                    // 未覆盖的 trait 默认方法：为当前 impl 目标合成一份函数体，
+                    // 使 `p.default_method()` 在 MIR 层有真实函数可调用。
+                    if let Some(tn) = &trait_name {
+                        if let Some(td) = self.trait_defs.get(tn).cloned() {
+                            let implemented: HashSet<&str> =
+                                im.methods.iter().map(|m| m.name.as_str()).collect();
+                            for tm in &td.methods {
+                                if implemented.contains(tm.name.as_str()) {
+                                    continue;
+                                }
+                                let Some(body) = &tm.body else { continue };
+                                let synth = Function {
+                                    name: tm.name.clone(),
+                                    generics: tm.generics.clone(),
+                                    params: tm.params.clone(),
+                                    ret: tm.ret.clone(),
+                                    body: body.clone(),
+                                    is_pub: false,
+                                    span: tm.span,
+                                };
+                                let mname = format!("{}::{}", target, tm.name);
+                                let hf = self
+                                    .lower_function_with_generics(&synth, mname.clone(), &im.generics)?;
+                                methods.push(mname);
+                                out.push(HirItem::Function(hf));
+                            }
+                        }
                     }
                     self.self_type = None;
                     out.push(HirItem::Impl(HirImpl {
@@ -597,6 +628,18 @@ impl<'a> LowerCtx<'a> {
             Type::Named { path, args, span } => {
                 if path.len() == 1 && generics.contains(path[0].as_str()) && args.is_empty() {
                     HType::Var(path[0].clone())
+                } else if path.len() == 1 && path[0] == "Self" && args.is_empty() {
+                    // `Self` 在 impl 内展开为目标类型并带上 impl 泛型实参：`impl<T> Wrap<T>` 里
+                    // 的 `Self` 是 `Wrap<T>` 而不是丢掉实参的 `Wrap`。
+                    if let Some((st, gens)) = &self.self_type {
+                        let h_args = gens.iter().map(|g| HType::Var(g.clone())).collect();
+                        HType::Named {
+                            path: st.split("::").map(|s| s.to_string()).collect(),
+                            args: h_args,
+                        }
+                    } else {
+                        HType::Named { path: path.clone(), args: Vec::new() }
+                    }
                 } else {
                     let canonical = self.resolve_type_path(path, *span)?;
                     let lowered_args = args
@@ -979,7 +1022,25 @@ pub fn lower_program(program: &Program) -> LResult<HirProgram> {
         span: e.span,
     })?;
     let mut ctx = LowerCtx::new(&table);
+    collect_trait_defs(&program.items, &[], &mut ctx.trait_defs);
     let mut items = Vec::new();
     ctx.lower_items(&program.items, &[], &mut items)?;
     Ok(HirProgram { items })
+}
+
+/// 递归收集所有模块（含内联模块）中的 trait AST 定义，键为规范名。
+fn collect_trait_defs(items: &[Item], module: &[String], out: &mut HashMap<String, TraitDef>) {
+    for item in items {
+        match item {
+            Item::Trait(t) => {
+                out.insert(join_path(module, &t.name), t.clone());
+            }
+            Item::Mod(m) => {
+                let mut child = module.to_vec();
+                child.push(m.name.clone());
+                collect_trait_defs(&m.items, &child, out);
+            }
+            _ => {}
+        }
+    }
 }

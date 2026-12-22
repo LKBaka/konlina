@@ -87,6 +87,13 @@ struct VariantRef {
     named_fields: Vec<(String, HType)>,
 }
 
+#[derive(Debug, Clone)]
+struct ImplAssocEntry {
+    trait_name: Option<String>,
+    generics: Vec<String>,
+    assoc: HashMap<String, HType>,
+}
+
 struct ModuleCtx<'a> {
     checked: &'a CheckedProgram,
     /// 所有已检查函数的类型产物（按规范名索引）。
@@ -114,6 +121,8 @@ struct ModuleCtx<'a> {
     extra_captures: RefCell<HashMap<String, Vec<(u32, Ty)>>>,
     /// 被闭包按引用/可变捕获的绑定 id：其局部槽位存放 GC 堆单元指针，读写都经该单元。
     boxed_binds: HashSet<u32>,
+    /// impl 关联类型绑定：目标类型名 → impl 条目（单态化时解析 `T::Item` 投影）。
+    impl_assocs: HashMap<String, Vec<ImplAssocEntry>>,
 }
 
 /// 去掉 `&` / `T?` / 约束外壳。
@@ -287,11 +296,27 @@ impl<'a> ModuleCtx<'a> {
             extra_checked: RefCell::new(HashMap::new()),
             extra_captures: RefCell::new(HashMap::new()),
             boxed_binds: collect_boxed_binds(hir),
+            impl_assocs: HashMap::new(),
         };
 
         // `Option` / `Result` 已迁到 std::option / std::result，
         // 作为普通泛型枚举随标准库 HIR 项在此注册。
 
+        for item in &hir.items {
+            if let HirItem::Impl(im) = item {
+                if !im.assoc_types.is_empty() {
+                    let assoc: HashMap<String, HType> = im.assoc_types.iter().cloned().collect();
+                    ctx.impl_assocs
+                        .entry(im.target.clone())
+                        .or_default()
+                        .push(ImplAssocEntry {
+                            trait_name: im.trait_name.clone(),
+                            generics: im.generics.clone(),
+                            assoc,
+                        });
+                }
+            }
+        }
         for item in &hir.items {
             match item {
                 HirItem::Struct(s) => {
@@ -427,10 +452,12 @@ impl<'a> ModuleCtx<'a> {
         let mut param_tys = Vec::with_capacity(cf.params.len());
         for t in &cf.params {
             let ct = subst_rigid(t, &type_args);
+            let ct = self.resolve_projections(&ct, &f.generics, &type_args, &f.bounds);
             params.push(self.mir_ty(&ct, span)?);
             param_tys.push(ct);
         }
         let ret_ty = subst_rigid(&cf.ret, &type_args);
+        let ret_ty = self.resolve_projections(&ret_ty, &f.generics, &type_args, &f.bounds);
         let ret = self.mir_ty(&ret_ty, span)?;
         let sig = FnSig { params, ret, param_tys };
         self.sigs.borrow_mut().insert(inst_name.clone(), sig.clone());
@@ -566,6 +593,127 @@ impl<'a> ModuleCtx<'a> {
                 .cloned()
                 .unwrap_or(Ty::Var(0)),
         }
+    }
+
+    /// 解析关联类型投影：把 `T::Item`（T 为泛型参数）或 `C::Item`（具体 impl 目标）
+    /// 按当前单态化实参替换成 impl 中绑定的具体类型。
+    fn resolve_projections(
+        &self,
+        ty: &Ty,
+        gen_names: &[String],
+        gen_args: &[Ty],
+        bounds: &[Vec<String>],
+    ) -> Ty {
+        match ty {
+            Ty::App(name, args) => {
+                let new_args: Vec<Ty> = args
+                    .iter()
+                    .map(|a| self.resolve_projections(a, gen_names, gen_args, bounds))
+                    .collect();
+                if let Some(assoc) = name.strip_prefix("__proj__") {
+                    if new_args.len() == 1 {
+                        if let Some(t) =
+                            self.lookup_assoc(&new_args[0], assoc, &[], gen_names, gen_args, bounds)
+                        {
+                            return t;
+                        }
+                    }
+                }
+                if new_args.is_empty() {
+                    if let Some((root, assoc)) = name.rsplit_once("::") {
+                        if let Some(idx) = gen_names.iter().position(|g| g == root) {
+                            if let Some(concrete) = gen_args.get(idx) {
+                                let bnds: &[String] =
+                                    bounds.get(idx).map(|v| v.as_slice()).unwrap_or(&[]);
+                                if let Some(t) = self.lookup_assoc(
+                                    concrete, assoc, bnds, gen_names, gen_args, bounds,
+                                ) {
+                                    return t;
+                                }
+                            }
+                        } else if let Some(t) = self.lookup_assoc(
+                            &Ty::App(root.to_string(), Vec::new()),
+                            assoc,
+                            &[],
+                            gen_names,
+                            gen_args,
+                            bounds,
+                        ) {
+                            return t;
+                        }
+                    }
+                }
+                Ty::App(name.clone(), new_args)
+            }
+            Ty::Con(_) | Ty::Var(_) | Ty::Rigid(_) | Ty::Never | Ty::Error => ty.clone(),
+            Ty::Tuple(es) => Ty::Tuple(
+                es.iter()
+                    .map(|e| self.resolve_projections(e, gen_names, gen_args, bounds))
+                    .collect(),
+            ),
+            Ty::Fun(ps, r) => Ty::Fun(
+                ps.iter()
+                    .map(|p| self.resolve_projections(p, gen_names, gen_args, bounds))
+                    .collect(),
+                Box::new(self.resolve_projections(r, gen_names, gen_args, bounds)),
+            ),
+            Ty::Ref(inner) => Ty::Ref(Box::new(
+                self.resolve_projections(inner, gen_names, gen_args, bounds),
+            )),
+            Ty::Ptr(inner, m) => Ty::Ptr(
+                Box::new(self.resolve_projections(inner, gen_names, gen_args, bounds)),
+                *m,
+            ),
+            Ty::Nullable(inner) => Ty::Nullable(Box::new(
+                self.resolve_projections(inner, gen_names, gen_args, bounds),
+            )),
+            Ty::Constrained(inner, b) => Ty::Constrained(
+                Box::new(self.resolve_projections(inner, gen_names, gen_args, bounds)),
+                b.clone(),
+            ),
+        }
+    }
+
+    fn lookup_assoc(
+        &self,
+        concrete: &Ty,
+        assoc: &str,
+        bound_names: &[String],
+        gen_names: &[String],
+        gen_args: &[Ty],
+        bounds: &[Vec<String>],
+    ) -> Option<Ty> {
+        let base = strip_refs_ty(concrete);
+        let (target, args) = match base {
+            Ty::App(n, a) => (n.as_str(), a.clone()),
+            Ty::Con(n) => (n.as_str(), Vec::new()),
+            _ => return None,
+        };
+        let entries = self.impl_assocs.get(target)?;
+        let trait_matches = |e: &ImplAssocEntry| -> bool {
+            let Some(tn) = &e.trait_name else { return false };
+            if bound_names.is_empty() {
+                return true;
+            }
+            bound_names.iter().any(|b| {
+                b == tn
+                    || tn.rsplit("::").next() == Some(b.as_str())
+                    || b.rsplit("::").next() == Some(tn.as_str())
+            })
+        };
+        let entry = entries
+            .iter()
+            .find(|e| e.assoc.contains_key(assoc) && trait_matches(e))
+            .or_else(|| entries.iter().find(|e| e.assoc.contains_key(assoc)))?;
+        let ht = entry.assoc.get(assoc)?;
+        let vars: HashMap<String, Ty> = entry
+            .generics
+            .iter()
+            .cloned()
+            .zip(args.into_iter())
+            .collect();
+        let resolved = self.resolve_htype(ht, &vars);
+        Some(self.resolve_projections(&resolved, gen_names, gen_args, bounds))
     }
 
     fn enum_concrete_args(
@@ -753,6 +901,14 @@ impl<'a> FnLower<'a> {
         }
     }
 
+    /// 把类型检查阶段的类型具体化：替换 Rigid 泛型并解析关联类型投影（`T::Item`）。
+    fn concrete_ty(&self, raw: &Ty) -> Ty {
+        let t = subst_opt(raw, &self.generic_args);
+        let args = self.generic_args.clone().unwrap_or_default();
+        self.ctx
+            .resolve_projections(&t, &self.owner_generics, &args, &self.owner_bounds)
+    }
+
     fn expr_ty(&self, e: &HirExpr) -> MResult<Ty> {
         let raw = self
             .ctx
@@ -761,7 +917,7 @@ impl<'a> FnLower<'a> {
             .get(&e.id)
             .cloned()
             .ok_or_else(|| err("内部错误：表达式缺少类型标注", e.span))?;
-        Ok(subst_opt(&raw, &self.generic_args))
+        Ok(self.concrete_ty(&raw))
     }
 
     fn bind_ty(&self, id: u32, span: Span) -> MResult<Ty> {
@@ -772,7 +928,7 @@ impl<'a> FnLower<'a> {
             .get(&id)
             .cloned()
             .ok_or_else(|| err("内部错误：绑定缺少类型标注", span))?;
-        Ok(subst_opt(&raw, &self.generic_args))
+        Ok(self.concrete_ty(&raw))
     }
 
     fn lookup_local(&self, id: u32, span: Span) -> MResult<LocalId> {
@@ -1194,10 +1350,10 @@ impl<'a> FnLower<'a> {
 
             HirExprKind::StructLit { path, fields } => self.lower_struct_lit(e, path, fields),
 
-            HirExprKind::Cast { expr: inner, ty } => {
+            HirExprKind::Cast { expr: inner, ty: _ } => {
                 let from_ty = self.expr_ty(inner)?;
-                let to_raw = self.ctx.resolve_htype(ty, &HashMap::new());
-                let to_ty = subst_opt(&to_raw, &self.generic_args);
+                // 转换目标类型直接取类型检查回填的结果（泛型体内 `as T` 已替换为具体类型）。
+                let to_ty = self.expr_ty(e)?;
                 let from_mir = self.ctx.mir_ty(&from_ty, inner.span)?;
                 let to_mir = self.ctx.mir_ty(&to_ty, span)?;
                 let op = self.lower_expr(inner)?;
@@ -1431,6 +1587,95 @@ impl<'a> FnLower<'a> {
         Ok(MirOperand::Const(MirConst::Unit))
     }
 
+    /// 用户类型运算符重载：查找 `Type::add` 等方法并降级为函数调用。
+    fn try_operator_overload(
+        &mut self,
+        op: &BinOp,
+        lty: &Ty,
+        l: MirOperand,
+        r: MirOperand,
+        span: Span,
+    ) -> MResult<Option<MirOperand>> {
+        let base = strip_refs_ty(lty);
+        let tname = match base {
+            Ty::App(n, _) | Ty::Con(n) => n.clone(),
+            _ => return Ok(None),
+        };
+        let (mname, want_bool) = match op {
+            BinOp::Add => ("add", false),
+            BinOp::Sub => ("sub", false),
+            BinOp::Mul => ("mul", false),
+            BinOp::Div => ("div", false),
+            BinOp::Mod => ("rem", false),
+            BinOp::Eq => ("eq", true),
+            BinOp::Ne => ("ne", true),
+            BinOp::Lt => ("lt", true),
+            BinOp::Le => ("le", true),
+            BinOp::Gt => ("gt", true),
+            BinOp::Ge => ("ge", true),
+            _ => return Ok(None),
+        };
+        let method_fn = format!("{}::{}", tname, mname);
+        if !self.ctx.functions.contains_key(&method_fn) {
+            // `!=` 可以只实现 `eq`，结果取反。
+            if matches!(op, BinOp::Ne) {
+                let eq_fn = format!("{}::eq", tname);
+                if self.ctx.functions.contains_key(&eq_fn) {
+                    let eq = self.call_operator_method(&eq_fn, lty, l, r, true, span)?;
+                    let d = self.temp(MirTy::Bool);
+                    self.emit_stmt(MirStmt::Assign {
+                        dest: d,
+                        value: MirRvalue::Unary {
+                            op: MirUnOp::Not,
+                            ty: MirTy::Bool,
+                            operand: eq,
+                        },
+                    });
+                    return Ok(Some(MirOperand::Copy(d)));
+                }
+            }
+            return Ok(None);
+        }
+        Ok(Some(self.call_operator_method(&method_fn, lty, l, r, want_bool, span)?))
+    }
+
+    fn call_operator_method(
+        &mut self,
+        method_fn: &str,
+        recv_ty: &Ty,
+        l: MirOperand,
+        r: MirOperand,
+        want_bool: bool,
+        span: Span,
+    ) -> MResult<MirOperand> {
+        if self.ctx.generic_fns.contains(method_fn) {
+            let f = self.ctx.functions.get(method_fn).cloned().ok_or_else(|| {
+                err(format!("未定义的运算符方法 `{}`", method_fn), span)
+            })?;
+            let ret_actual = if want_bool { Ty::bool() } else { recv_ty.clone() };
+            let arg_tys = vec![recv_ty.clone(), recv_ty.clone()];
+            let type_args = infer_generic_call_args(&f, &arg_tys, &ret_actual, span)?;
+            let (inst_name, sig) = self.ctx.ensure_instance(method_fn, type_args, span)?;
+            if sig.params.len() != 2 {
+                return Err(err(
+                    format!("运算符方法 `{}` 需要 2 个参数（self 与 other）", method_fn),
+                    span,
+                ));
+            }
+            return Ok(self.finish_call(&inst_name, &sig, vec![l, r]));
+        }
+        let sig = self.ctx.lookup_sig(method_fn).ok_or_else(|| {
+            err(format!("未定义的运算符方法 `{}`", method_fn), span)
+        })?;
+        if sig.params.len() != 2 {
+            return Err(err(
+                format!("运算符方法 `{}` 需要 2 个参数（self 与 other）", method_fn),
+                span,
+            ));
+        }
+        Ok(self.finish_call(method_fn, &sig, vec![l, r]))
+    }
+
     fn lower_binary(
         &mut self,
         e: &HirExpr,
@@ -1508,6 +1753,22 @@ impl<'a> FnLower<'a> {
                 }
                 _ => Err(err("String 只支持 `+` 拼接与 `==`/`!=` 比较", span)),
             };
+        }
+
+        // 复合类型（struct/enum 等）的运算符：分派到 impl 中约定的 trait 方法
+        // （`add/sub/mul/div/rem`、`eq/ne`、`lt/le/gt/ge`），实现用户自定义运算符。
+        if is_composite_mir(operand_ty) {
+            if let Some(res) = self.try_operator_overload(op, &lty, l.clone(), r.clone(), span)? {
+                return Ok(res);
+            }
+            return Err(err(
+                format!(
+                    "类型 {:?} 不支持运算符 {:?}（需要在 impl 中提供对应方法：add/sub/mul/div/rem、eq/ne、lt/le/gt/ge）",
+                    strip_refs_ty(&lty),
+                    op
+                ),
+                span,
+            ));
         }
 
         let (mop, is_cmp) = match op {
@@ -1788,40 +2049,49 @@ impl<'a> FnLower<'a> {
                 self.lower_expr(inner)
             }
             UnOp::Deref => {
-                // 原始指针 / 引用解引用：按指向类型宽度从内存读取一个值。
+                // 原始指针 / 引用解引用：标量按指向类型宽度从内存读取；
+                // 复合类型的 `&T` 机器层就是对象指针本身，解引用是恒等操作（不能按头字段加载）。
                 let ity = self.expr_ty(inner)?;
                 let mut bare = &ity;
                 while let Ty::Nullable(inner) | Ty::Constrained(inner, _) = bare {
                     bare = inner;
                 }
-                let pointee = match bare.clone() {
-                    Ty::Ptr(inner, _) => Some(*inner),
-                    Ty::Ref(inner) => Some(*inner),
-                    _ => None,
-                };
-                if let Some(pointee) = pointee {
-                    let (res_mir, size, signed) = self.ctx.ptr_load_info(&pointee, span)?;
-                    let ptr_op = self.lower_expr(inner)?;
-                    let d = self.temp(res_mir);
-                    self.emit_stmt(MirStmt::Assign {
-                        dest: d,
-                        value: MirRvalue::Load {
-                            ptr: ptr_op,
-                            size,
-                            signed,
-                        },
-                    });
-                    return Ok(MirOperand::Copy(d));
+                match bare.clone() {
+                    Ty::Ptr(pointee, _) => {
+                        let (res_mir, size, signed) = self.ctx.ptr_load_info(&pointee, span)?;
+                        let ptr_op = self.lower_expr(inner)?;
+                        let d = self.temp(res_mir);
+                        self.emit_stmt(MirStmt::Assign {
+                            dest: d,
+                            value: MirRvalue::Load {
+                                ptr: ptr_op,
+                                size,
+                                signed,
+                            },
+                        });
+                        Ok(MirOperand::Copy(d))
+                    }
+                    Ty::Ref(pointee) => {
+                        let pm = self.ctx.mir_ty(&pointee, span)?;
+                        if is_composite_mir(pm) {
+                            return self.lower_expr(inner);
+                        }
+                        // 标量引用（按引用捕获装箱的 cell）：从 cell 指针加载值。
+                        let (res_mir, size, signed) = self.ctx.ptr_load_info(&pointee, span)?;
+                        let ptr_op = self.lower_expr(inner)?;
+                        let d = self.temp(res_mir);
+                        self.emit_stmt(MirStmt::Assign {
+                            dest: d,
+                            value: MirRvalue::Load {
+                                ptr: ptr_op,
+                                size,
+                                signed,
+                            },
+                        });
+                        Ok(MirOperand::Copy(d))
+                    }
+                    _ => Err(err("解引用目标不是指针或引用", span)),
                 }
-                // 复合类型 `&T` 解引用得到共享指针本身（值语义）。
-                let m = self.ctx.mir_ty(&ity, span)?;
-                if !is_composite_mir(m) {
-                    return Err(err(
-                        "代码生成暂不支持标量引用解引用",
-                        span,
-                    ));
-                }
-                self.lower_expr(inner)
             }
             UnOp::Try => Err(err("代码生成暂不支持 `?` 错误传播", span)),
         }
@@ -3198,7 +3468,7 @@ fn lower_function_instance(
     let mut params = Vec::new();
     for (i, bind) in f.params.iter().enumerate() {
         let raw_ty = cf.params.get(i).cloned().unwrap_or_else(Ty::unit);
-        let ty = subst_opt(&raw_ty, &lw.generic_args);
+        let ty = lw.concrete_ty(&raw_ty);
         let mt = lw.ctx.mir_ty(&ty, bind.span)?;
         let lid = lw.new_local(&bind.name, mt);
         lw.bind_map.insert(bind.id, lid);
@@ -3214,7 +3484,7 @@ fn lower_function_instance(
         .enumerate()
         .map(|(i, b)| {
             let raw = cf.params.get(i).cloned().unwrap_or_else(Ty::unit);
-            (b.id, subst_opt(&raw, &lw.generic_args), b.span)
+            (b.id, lw.concrete_ty(&raw), b.span)
         })
         .collect();
     let entry = lw.new_block();
@@ -3227,7 +3497,7 @@ fn lower_function_instance(
         let cell = lw.box_value(src, &ty, span)?;
         lw.bind_map.insert(id, cell);
     }
-    let ret_ty = subst_opt(&cf.ret, &lw.generic_args);
+    let ret_ty = lw.concrete_ty(&cf.ret);
     let ret = lw.ctx.mir_ty(&ret_ty, f.span)?;
 
     // 闭包函数：从 env 对象槽位加载捕获值（槽 0 为代码地址，捕获从槽 1 起）。

@@ -1090,3 +1090,124 @@ fn main() -> i32 {
     assert_eq!(out, expected, "std String 方法/运算符/GC 输出不符");
     assert_eq!(code, 0);
 }
+
+#[test]
+fn trait_default_methods_generic_impls_and_builtin_impls() {
+    let src = r#"
+trait Show {
+    fn show(self: &Self) -> i32;
+    fn doubled(self: &Self) -> i32 { self.show() * 2 }
+}
+struct P { x: i32 }
+impl Show for P { fn show(self: &Self) -> i32 { self.x } }
+
+struct Q { y: i32 }
+impl Show for Q {
+    fn show(self: &Self) -> i32 { self.y }
+    fn doubled(self: &Self) -> i32 { 999 }
+}
+
+struct Wrap<T> { v: T }
+impl<T: Show> Show for Wrap<T> {
+    fn show(self: &Self) -> i32 { self.v.show() + 1 }
+}
+
+trait Clone2 { fn clone2(self: Self) -> Self; }
+impl Clone2 for i32 { fn clone2(self: Self) -> Self { self } }
+impl Clone2 for String {
+    fn clone2(self: Self) -> Self {
+        std::string::from_buf(self.as_str_ptr() as *const u8, self.len())
+    }
+}
+
+trait Base { fn b(self: &Self) -> i32; }
+trait Sub: Base { fn s(self: &Self) -> i32; }
+impl Base for P { fn b(self: &Self) -> i32 { self.x + 10 } }
+impl Sub for P { fn s(self: &Self) -> i32 { self.x + 20 } }
+fn sum<T: Sub>(x: &T) -> i32 { x.b() + x.s() }
+
+fn main() -> i32 {
+    let p = P { x: 3 };
+    let q = Q { y: 4 };
+    let w = Wrap { v: P { x: 5 } };
+    print(p.show()); print(" "); print(p.doubled()); print(" ");
+    print(q.doubled()); print(" ");
+    print(w.show()); print(" "); print(w.doubled()); print(" ");
+    print(sum(&p)); print(" ");
+    let n = 5;
+    print(n.clone2()); print(" "); print("ab".clone2()); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("traitdefault", src);
+    assert_eq!(out, "3 6 999 6 12 36 5 ab\n");
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn trait_method_generics_assoc_projection_and_operator_overloading() {
+    let src = r#"
+trait It { type Item; fn next(self: &Self) -> Self::Item; }
+struct C { n: i32 }
+impl It for C { type Item = i32; fn next(self: &Self) -> i32 { self.n } }
+fn get<T: It>(x: &T) -> T::Item { x.next() }
+
+trait Conv { fn conv<U>(self: &Self) -> U; }
+struct P { x: i32 }
+impl Conv for P { fn conv<U>(self: &Self) -> U { self.x as U } }
+
+struct Pt { x: i32, y: i32 }
+impl Eq for Pt { fn eq(self: &Self, o: &Self) -> bool { self.x == o.x && self.y == o.y } }
+impl Ord for Pt {
+    fn lt(self: &Self, o: &Self) -> bool { self.x < o.x || (self.x == o.x && self.y < o.y) }
+}
+impl Num for Pt { fn add(self: &Self, o: &Self) -> Pt { Pt { x: self.x + o.x, y: self.y + o.y } } }
+fn less<T: Ord>(a: &T, b: &T) -> bool { a < b }
+
+fn main() -> i32 {
+    let c = C { n: 42 };
+    print(get(&c)); print(" ");
+    let p = P { x: 7 };
+    let v: i64 = p.conv();
+    print(v); print(" ");
+    let a = Pt { x: 1, y: 2 };
+    let b = Pt { x: 1, y: 3 };
+    print(a == b); print(" "); print(a != b); print(" "); print(less(&a, &b)); print(" ");
+    let s = a + b;
+    print(s.x); print(","); print(s.y); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("traitsugar", src);
+    assert_eq!(out, "42 7 false true true 2,5\n");
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn trait_ref_receiver_deref_and_match_auto_deref() {
+    let src = r#"
+trait Show { fn show(self: &Self) -> i32; }
+enum E { A(i32), B }
+impl Show for E {
+    fn show(self: &Self) -> i32 {
+        match *self { E::A(x) => x, E::B => 0 }
+    }
+}
+struct P { x: i32 }
+impl P { fn get(self: &P) -> i32 { let q = *self; q.x } }
+fn show_ref(e: &E) -> i32 { match e { E::A(x) => x, E::B => 7 } }
+
+fn main() -> i32 {
+    let e = E::A(5);
+    let b = E::B;
+    let p = P { x: 9 };
+    print(e.show()); print(" "); print(b.show()); print(" ");
+    print(show_ref(&e)); print(" "); print(show_ref(&b)); print(" ");
+    print(p.get()); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("traitderef", src);
+    assert_eq!(out, "5 0 5 7 9\n");
+    assert_eq!(code, 0);
+}

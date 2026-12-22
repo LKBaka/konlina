@@ -459,3 +459,38 @@ fn with_std(mut program: konlina_syntax::ast::Program) -> konlina_syntax::ast::P
     }
     program
 }
+
+#[test]
+fn trait_impl_consistency_and_generic_self() {
+    // 同一目标重复实现同一 trait 应在类型检查阶段报错
+    let msg = check_err(
+        "trait T { fn f(self: &Self) -> i32; }\nstruct P { x: i32 }\n\
+         impl T for P { fn f(self: &Self) -> i32 { 1 } }\n\
+         impl T for P { fn f(self: &Self) -> i32 { 2 } }",
+    );
+    assert!(msg.contains("重复实现 trait"), "{}", msg);
+
+    // 固有方法与 trait 方法同名（或同目标方法重名）应报错
+    let msg = check_err(
+        "trait T { fn f(self: &Self) -> i32; }\nstruct P { x: i32 }\n\
+         impl P { fn f(self: &P) -> i32 { 1 } }\n\
+         impl T for P { fn f(self: &Self) -> i32 { 2 } }",
+    );
+    assert!(msg.contains("重复定义方法"), "{}", msg);
+
+    // 泛型 trait impl + 未覆盖默认方法：Self 带泛型实参，默认方法经 impl 派发
+    checked_ok(
+        "trait Show { fn show(self: &Self) -> i32; fn twice(self: &Self) -> i32 { self.show() * 2 } }\n\
+         struct Wrap<T> { v: T }\n\
+         impl<T: Show> Show for Wrap<T> { fn show(self: &Self) -> i32 { 1 } }\n\
+         fn f(w: &Wrap<i32>) -> i32 { w.twice() }",
+    );
+
+    // 内建类型（String/i32）上的 trait impl 签名校验应接受 Self
+    checked_ok(
+        "trait T { fn f(self: &Self) -> i32; }\n\
+         impl T for String { fn f(self: &Self) -> i32 { 1 } }\n\
+         impl T for i32 { fn f(self: &Self) -> i32 { *self } }\n\
+         fn g(s: &String, n: &i32) -> i32 { s.f() + n.f() }",
+    );
+}

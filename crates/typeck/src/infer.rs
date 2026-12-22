@@ -162,6 +162,8 @@ struct TraitInfo {
 struct ImplInfo {
     trait_name: Option<String>,
     target: String,
+    /// impl 块的泛型参数名（如 `impl<T> ...` 的 `["T"]`）。
+    generics: Vec<String>,
     assoc_types: Vec<(String, HType)>,
     methods: Vec<String>,
     span: Span,
@@ -390,6 +392,7 @@ impl Inferencer {
                     self.impls.push(ImplInfo {
                         trait_name: im.trait_name.clone(),
                         target: im.target.clone(),
+                        generics: im.generics.clone(),
                         assoc_types: im.assoc_types.clone(),
                         methods: im.methods.clone(),
                         span: im.span,
@@ -434,6 +437,36 @@ impl Inferencer {
 
     /// 校验 trait 声明与 impl 块：supertrait、方法集合与签名、关联类型。
     fn validate_declarations(&self) -> IResult<()> {
+        // 一致性：同一目标不能重复实现同一 trait；同一目标上方法名不能重复
+        // （当前代码生成按 `Target::method` 生成符号，重名/重复 impl 会撞符号）。
+        let mut trait_impls: HashMap<(String, String), Span> = HashMap::new();
+        let mut method_owners: HashMap<(String, String), Span> = HashMap::new();
+        for im in &self.impls {
+            if let Some(tn) = &im.trait_name {
+                if trait_impls
+                    .insert((im.target.clone(), tn.clone()), im.span)
+                    .is_some()
+                {
+                    return Err(InferError::Custom(
+                        format!("重复实现 trait `{}` for `{}`", tn, im.target),
+                        im.span,
+                    ));
+                }
+            }
+            let prefix = format!("{}::", im.target);
+            for m in &im.methods {
+                let short = m.strip_prefix(&prefix).unwrap_or(m).to_string();
+                if method_owners
+                    .insert((im.target.clone(), short.clone()), im.span)
+                    .is_some()
+                {
+                    return Err(InferError::Custom(
+                        format!("类型 `{}` 上重复定义方法 `{}`", im.target, short),
+                        im.span,
+                    ));
+                }
+            }
+        }
         // trait 声明的 supertrait 必须存在
         for (tname, tinfo) in &self.traits {
             for st in &tinfo.supertraits {
@@ -551,7 +584,7 @@ impl Inferencer {
         for (i, g) in expected.generics.iter().enumerate() {
             tvars.insert(g.clone(), Ty::Var(8000 + i as TyVar));
         }
-        tvars.insert("Self".into(), Ty::App(im.target.clone(), Vec::new()));
+        tvars.insert("Self".into(), impl_self_ty(im, 7000));
         for (an, default) in &tinfo.assoc_types {
             let bound = im
                 .assoc_types
@@ -640,6 +673,62 @@ impl Inferencer {
             .map(|(i, g)| (g.clone(), Ty::Rigid(i as TyVar)))
             .collect();
         resolve_hty(ht, &vars)
+    }
+
+    /// 递归归约关联类型投影：把 `__proj__Item(具体类型)` 解析为对应 impl 的关联类型绑定。
+    fn normalize_ty(&self, ty: &Ty) -> Ty {
+        match ty {
+            Ty::App(name, args) => {
+                let new_args: Vec<Ty> = args.iter().map(|a| self.normalize_ty(a)).collect();
+                if let Some(assoc) = name.strip_prefix("__proj__") {
+                    if new_args.len() == 1 {
+                        if let Some(t) = self.lookup_assoc_type(&new_args[0], assoc) {
+                            return self.normalize_ty(&t);
+                        }
+                    }
+                }
+                Ty::App(name.clone(), new_args)
+            }
+            Ty::Con(_) | Ty::Var(_) | Ty::Rigid(_) | Ty::Never | Ty::Error => ty.clone(),
+            Ty::Tuple(es) => Ty::Tuple(es.iter().map(|e| self.normalize_ty(e)).collect()),
+            Ty::Fun(ps, r) => Ty::Fun(
+                ps.iter().map(|p| self.normalize_ty(p)).collect(),
+                Box::new(self.normalize_ty(r)),
+            ),
+            Ty::Ref(inner) => Ty::Ref(Box::new(self.normalize_ty(inner))),
+            Ty::Ptr(inner, m) => Ty::Ptr(Box::new(self.normalize_ty(inner)), *m),
+            Ty::Nullable(inner) => Ty::Nullable(Box::new(self.normalize_ty(inner))),
+            Ty::Constrained(inner, b) => {
+                Ty::Constrained(Box::new(self.normalize_ty(inner)), b.clone())
+            }
+        }
+    }
+
+    /// 在 impl 表中查找目标类型的关联类型绑定（如 `impl It for C { type Item = i32; }`）。
+    fn lookup_assoc_type(&self, concrete: &Ty, assoc: &str) -> Option<Ty> {
+        let base = strip_refs(concrete);
+        let (target, args) = match &base {
+            Ty::App(n, a) => (n.as_str(), a.clone()),
+            Ty::Con(n) => (n.as_str(), Vec::new()),
+            _ => return None,
+        };
+        for im in &self.impls {
+            if im.target != target {
+                continue;
+            }
+            let Some((_, ht)) = im.assoc_types.iter().find(|(n, _)| n == assoc) else {
+                continue;
+            };
+            let vars: HashMap<String, Ty> = im
+                .generics
+                .iter()
+                .cloned()
+                .zip(args.iter().cloned())
+                .collect();
+            let t = resolve_hty(ht, &vars);
+            return Some(self.normalize_ty(&t));
+        }
+        None
     }
 
     fn fresh_ty(&mut self) -> Ty {
@@ -731,15 +820,27 @@ impl Inferencer {
         self.pending_preds = prev_preds;
         self.current_ret = prev_ret;
 
-        // 把最终替换应用到本函数记录的全部类型标注上（深度展开变量链）。
-        for t in self.expr_types.values_mut() {
-            *t = apply_deep(t, &total);
+        // 把最终替换应用到本函数记录的全部类型标注上（深度展开变量链），
+        // 并把已具体化的关联类型投影（`__proj__Item`）归约为 impl 中的真实类型。
+        let expr_ids: Vec<ExprId> = self.expr_types.keys().cloned().collect();
+        for id in expr_ids {
+            if let Some(t) = self.expr_types.get(&id).cloned() {
+                let n = self.normalize_ty(&apply_deep(&t, &total));
+                self.expr_types.insert(id, n);
+            }
         }
-        for t in self.bind_types.values_mut() {
-            *t = apply_deep(t, &total);
+        let bind_ids: Vec<BindId> = self.bind_types.keys().cloned().collect();
+        for id in bind_ids {
+            if let Some(t) = self.bind_types.get(&id).cloned() {
+                let n = self.normalize_ty(&apply_deep(&t, &total));
+                self.bind_types.insert(id, n);
+            }
         }
-        let params: Vec<Ty> = param_tys.iter().map(|t| apply_deep(t, &total)).collect();
-        let ret = apply_deep(&ret_ty, &total);
+        let params: Vec<Ty> = param_tys
+            .iter()
+            .map(|t| self.normalize_ty(&apply_deep(t, &total)))
+            .collect();
+        let ret = self.normalize_ty(&apply_deep(&ret_ty, &total));
         let final_ty = apply_deep(&final_ty, &total);
 
         // 穷尽性与不可达臂检查（依赖最终化的表达式类型）。
@@ -1070,9 +1171,14 @@ impl Inferencer {
                 let (s0, t_scrut) = self.infer(env, scrutinee)?;
                 let mut sub = s0;
                 let scrut_ty = t_scrut.apply(&sub);
+                // `match self`（self: &T）自动解引用一层，与字段访问/方法调用的透明引用一致。
+                let pat_ty = match scrut_ty.apply(&sub) {
+                    Ty::Ref(inner) => *inner,
+                    other => other,
+                };
                 let mut result_ty: Option<Ty> = None;
                 for arm in arms {
-                    let (sp, binds) = self.check_pattern(&arm.pat, &scrut_ty.apply(&sub), arm.span)?;
+                    let (sp, binds) = self.check_pattern(&arm.pat, &pat_ty.apply(&sub), arm.span)?;
                     sub = compose(&sub, &sp);
                     let mut env_arm = apply_env(env, &sub);
                     for (id, ty) in binds {
@@ -1934,7 +2040,7 @@ impl Inferencer {
             for g in &tinfo.generics {
                 vars.insert(g.clone(), self.fresh_ty());
             }
-            vars.insert("Self".into(), Ty::App(target.to_string(), Vec::new()));
+            vars.insert("Self".into(), impl_self_ty(im, 7000));
             for (an, default) in &tinfo.assoc_types {
                 let bound = im
                     .assoc_types
@@ -2078,6 +2184,14 @@ fn resolve_hty(t: &HType, vars: &HashMap<String, Ty>) -> Ty {
                 if let Some(t) = vars.get(&name) {
                     return t.clone();
                 }
+                // 泛型参数上的关联类型投影（如 `T::Item`）：编码为
+                // `App("__proj__Item", [T 的类型])`，待 T 具体化后由 normalize_ty 归约。
+                if path.len() >= 2 {
+                    if let Some(root_ty) = vars.get(&path[0]) {
+                        let assoc = path[1..].join("::");
+                        return Ty::App(format!("__proj__{}", assoc), vec![root_ty.clone()]);
+                    }
+                }
             }
             let args: Vec<Ty> = args.iter().map(|a| resolve_hty(a, vars)).collect();
             if args.is_empty() {
@@ -2106,6 +2220,27 @@ fn resolve_hty(t: &HType, vars: &HashMap<String, Ty>) -> Ty {
         ),
         HType::Never => Ty::Never,
         HType::Infer => Ty::Var(0),
+    }
+}
+
+/// 解析为 `Ty::Con` 的内建类型名（与 `resolve_hty` 的名单一致）。
+fn is_builtin_con_name(name: &str) -> bool {
+    matches!(
+        name,
+        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" | "bool"
+            | "char" | "String"
+    )
+}
+
+/// 构造 impl 的 `Self` 类型：内建类型为 `Ty::Con`，其余为带 impl 泛型变量的 `Ty::App`。
+fn impl_self_ty(im: &ImplInfo, base_var: TyVar) -> Ty {
+    if is_builtin_con_name(&im.target) {
+        Ty::Con(im.target.clone())
+    } else {
+        let args = (0..im.generics.len())
+            .map(|i| Ty::Var(base_var + i as TyVar))
+            .collect();
+        Ty::App(im.target.clone(), args)
     }
 }
 

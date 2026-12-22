@@ -1,0 +1,58 @@
+# Konlina trait 机制修复清单
+
+> 基于 2026-12-22 实测盘点。基线 129 项测试，修复后 133 项全过。
+> 本机跑测试用 `RUSTFLAGS="-C linker=F:/softhdd/pl/konlina/target/lldshim/lld-link.exe"` 绕过 MSVC link.exe I/O 错误。
+
+## P0 正确性/核心能力
+
+- [x] **F1 Self 替换丢泛型实参 / 不认内建类型**
+  - 根因：`typeck/src/infer.rs` 里 `check_method_conformance` / `trait_default_method` 把 `Self` 写成 `Ty::App(target, [])`，与带实参的 `App("Wrap",[P])` 元数不一致；内建类型是 `Ty::Con`。
+  - 修复：`ImplInfo` 保留 impl 泛型列表；新增 `impl_self_ty`（内建 `Ty::Con`，具名 `Ty::App(target, fresh vars)`）；`lower.rs` 中 `Self` 展开为目标类型并带上 impl 泛型实参（`impl<T> Wrap<T>` 里的 `Self` 是 `Wrap<T>`）。
+  - 验收：泛型 trait impl（`impl<T: Show> Show for Wrap<T>`）、泛型固有 impl 的 `&Self` 接收者、`impl Clone for String/i32` 均可编译运行。
+
+- [x] **F2 默认方法没有代码生成**
+  - 修复：`lower_program` 预收集所有模块的 trait AST 定义（`collect_trait_defs`）；lower impl 时为未覆盖的默认方法合成 `Target::method` 函数（`Self` 替换为 impl 目标，impl 泛型并入方法泛型），加入 `HirImpl.methods` 与函数项。
+  - 验收：默认方法直接调用、经 `T: Greet` 边界调用、默认方法内部调用必需方法均运行正确；覆盖默认方法仍优先。
+
+- [x] **F3 `&复合类型` 解引用段错误 + match 不自动解引用**
+  - 修复：MIR `UnOp::Deref` 对 `&复合类型` 降级为恒等（不再按对象头 8 字节加载）；typeck `match` 对 `&T` scrutinee 自动解引用一层（`match self` 可直接匹配 `&E`）。
+  - 验收：`match *self`、`match self`、`let q = *p` 均运行正确。
+
+## P1 语义完整性
+
+- [x] **F4 关联类型投影进 MIR**
+  - 修复：typeck `resolve_hty` 把泛型参数上的投影 `T::Item` 编码为 `App("__proj__Item", [T])`，函数末尾 `normalize_ty` 按 impl 关联类型绑定归约；MIR `resolve_projections` 在单态化时按 `f.generics/bounds` 解析 `__proj__` 与旧的 `T::Item` 形式（含 impl 泛型实参替换）。
+  - 验收：`fn get<T: It>(x: &T) -> T::Item { x.next() }` 编译运行输出 8。
+
+- [x] **F5 trait 方法级泛型**
+  - 根因：MIR `Cast` 用 `resolve_htype` + 空泛型环境解析 `as U`，得到 `App("U")`；改为直接使用类型检查回填的表达式类型（已含 Rigid 替换）。
+  - 验收：`trait Conv { fn conv<U>(self: &Self) -> U; }` 通过返回类型反推 `U` 可运行。
+
+- [x] **F6 重复 impl / 方法名冲突检查**
+  - 修复：`validate_declarations` 在 typeck 阶段检查重复 `impl Trait for T` 与同目标方法重名（含固有 vs trait），带 span 报错；不再拖到 codegen 撞符号。
+  - 验收：`重复实现 trait` / `类型 P 上重复定义方法` 在 `--check` 即报错。
+
+- [x] **F7 运算符 trait 接后端**
+  - 约定：用户类型运算符分派到 impl 方法——算术 `add/sub/mul/div/rem`（返回 Self），相等 `eq/ne`（返回 bool，`!=` 可只实现 `eq` 后取反），排序 `lt/le/gt/ge`（返回 bool）；支持泛型函数内经 `T: Ord/Num/Eq` 单态化后派发。
+  - 验收：`impl Eq/Ord/Num for Pt` 的 `==`/`!=`/`<`/`+` 及 `fn less<T: Ord>` 均运行正确。
+
+## P2 后续（本轮只记录）
+
+- [ ] 标量类型的 `&Self` trait 方法：`impl T for i32 { fn f(self: &Self) }` 的 `&i32` 在 MIR 仍是 I64 槽，调用点传 I32 会触发 Cranelift verifier 错误；需补标量引用表示（或约定标量 trait 方法用 `self: Self` 按值接收者）。
+- [ ] trait object：`dyn Trait` 语法、`Ty::Dyn`、vtable 与动态派发（改动大，单独立项）。
+- [ ] overlap / orphan 完整一致性规则。
+- [ ] 关联类型默认值 + 默认方法体中 `Self::Item` 的合成（当前默认方法体若引用 `Self::Item` 尚未替换为 impl 绑定）。
+
+## 测试补强
+
+- [x] **F8 补 trait 的 e2e / 语义回归测试**
+  - `semantic_tests::trait_impl_consistency_and_generic_self`（重复 impl/重名、泛型 trait impl + 默认方法、内建类型 impl）
+  - `e2e::trait_default_methods_generic_impls_and_builtin_impls`
+  - `e2e::trait_method_generics_assoc_projection_and_operator_overloading`
+  - `e2e::trait_ref_receiver_deref_and_match_auto_deref`
+  - 更新 `infer_tests::infers_len_method_on_list_and_string`（去掉与 std 重复的 `impl String { len }`，改由 std 提供）
+  - 全量：`cargo test --workspace --offline` 133 项全过，`cargo check --workspace --all-targets` 无警告。
+
+## 修复顺序
+
+F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。

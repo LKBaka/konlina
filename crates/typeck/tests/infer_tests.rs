@@ -76,9 +76,8 @@ fn infers_identity_and_polymorphic_let() {
 fn infers_len_method_on_list_and_string() {
     let t = body("fn f() { [1, 2, 3].len() }");
     assert_eq!(t, Ty::int(), "List.len() 应推导为 i32");
-    let t2 = body(
-        "fn f() { \"abc\".len() }\nimpl String { pub fn len(self: &String) -> i32 { 0 } }",
-    );
+    // std::string 已提供 `impl String { fn len }`，直接派发即可（自定义重复 impl 会被一致性检查拒绝）。
+    let t2 = body("fn f() { \"abc\".len() }");
     assert_eq!(t2, Ty::int(), "String 的 impl 方法应可派发并推导为 i32");
 }
 

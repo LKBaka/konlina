@@ -20,7 +20,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 当前可编译的语言子集：`i32/i64/f64/bool/char/Unit`、String、struct、enum（含 Option/Result）、List、元组、`&T`（堆对象引用）；函数/方法（含递归、泛型函数按调用点单态化）、`let`/赋值、算术/比较/逻辑（含短路）、`if/else`、`while`/`loop`/`break`/`continue`、结构体/枚举/元组/List/字符串字面量模式 `match`（含嵌套模式、守卫、or-pattern）、`print(...)`（标量与 String）、`sqrt`、`len(List/String)`、`gc_collect`/`gc_live`、`extern "C"` 外部函数声明与调用、`return`。  
 `konlinac examples/demo.kon -o demo.exe` 产出可运行原生 exe（约 170KB，链接 Rust 运行时后单文件）。
 
-测试基线：`cargo test --workspace` 121 项全过（9 lexer + 16 parser + 8 module + 20 infer + 20 semantic + 15 mir + 25 e2e + 5 runtime GC + 2 runtime raw + 1 doc），`cargo check --workspace --all-targets` 无警告。
+测试基线：`cargo test --workspace` 129 项全过（9 lexer + 16 parser + 8 module + 20 infer + 20 semantic + 16 mir + 31 e2e + 8 runtime + 1 doc），`cargo check --workspace --all-targets` 无警告。
 
 标准库目录 `std/` 已建立骨架（`std/mod.kon` + math/string/fs/json/config），通过 `use std::...` 自动加载；`--std <dir>` 或 `KONLINA_STD` 可显式指定标准库根。
 
@@ -42,7 +42,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 
 ## 二、语义层（konlina-typeck）
 
-- [x] AST → HIR：唯一 BindId/ExprId、名字解析、let 折叠、if-let/while-let/for 降级
+- [~] AST → HIR：唯一 BindId/ExprId、名字解析、let 折叠、if-let/while-let 降级；`for` 降级目前只是占位（丢弃 iter，仅包一层 `Loop`，绑定未进 infer，通配形式会静默编译成死循环）
 - [x] 算法 W：字面量、变量实例化、let 泛化、闭包、调用、if/match、二元/一元、字段/方法链
 - [x] `Never` 底部类型；return/break/continue 建模；分支 join
 - [x] 模式类型检查：按 scrutinee 校验变体/字段/元数，绑定赋真实类型
@@ -66,8 +66,9 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - [x] 复合类型后端布局与指令：`MirTy::{Str,List,Struct,Enum}` 统一指针；Alloc（16 字节头 + 8 字节槽）/ FieldGet / ListGet / EnumTag / CowFieldSet 的 Cranelift 代码生成
 - [x] struct/enum/List/元组与 `&T` 引用语义的 MIR 降级：结构体/具名变体/元组/List 字面量构造、字段读、字段写（值语义 CoW / 引用直写、含嵌套字段逐级 CoW）、List 下标读写、枚举 tag 与嵌套模式解构、泛型结构体/枚举字段按表达式具体类型解析、元组模式解析
 - [x] 泛型函数单态化：调用点按实参/返回类型反推类型实参，按需生成 `name__mono__<类型>` 实例（签名 + 体递归降级，缓存签名防递归/互递归死循环）；泛型体类型标注按 `Rigid(i)` 替换具体类型；支持泛型结构体字段、泛型方法、跨实例调用（`twice<T>` 内部 `id(id(x))`）
-- [ ] 闭包与函数值（当前不支持）
-- [ ] `?` / `??` / `?.` 与 `Result`/`Option` 的代码生成
+- [x] 闭包与函数值：闭包降级为 `{owner}__closure__{exprId}`，env 走 `konlina_rt_raw_alloc_traced`；`MirTy::Fn` / `FuncAddr` / `CallIndirect`；支持按值捕获、按引用/可变捕获（GC 单槽 cell 共享）、闭包作参数/结构体字段/泛型闭包
+- [ ] 泛型函数直接作为值引用：`let f = max::<i32>;`。当前 parser 表达式层没有 turbofish，typeck 也不从期望类型反推实例；MIR 侧可复用闭包值（`ensure_instance` + `make_closure_value`）
+- [ ] `?` / `??` / `?.` 与 `Result`/`Option` 的代码生成。typeck 已有 `Try`/coalesce/安全字段形状，但 `infer_try` 不校验外层返回类型（`fn f() -> i32 { get()? }` 会通过检查）；`?.` 产出 `Ty::Nullable`，而 `T?` 在 MIR/codegen 未实现——落地前需定 `T?` 是否归一为 `Option<T>`
 - [ ] 调用约定与 GC 根报告：栈映射（stack map）让 GC 能找到活跃指针
 - [ ] 性能敏感模块预留 LLVM 后端接口（后续）
 
@@ -107,12 +108,24 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 
 ## 近期优先级建议
 
-1. **错误处理糖**：`?` / `??` / `?.` 在 MIR 层展开为分支与提前返回（Option/Result 布局已就绪）
-2. **闭包与函数值**：闭包转换 + 统一调用约定（与 GC 根报告一起设计）
-3. **精确 GC**：把保守栈扫描换成精确栈映射 + 分代 + 引用计数型 CoW（当前写点一律克隆）
-4. **独立链接**：`konlinac` 直接调用平台链接器（`rust-lld` / `link.exe`），不依赖宿主 rustc
-5. **运行时补全**：复合类型打印、`List.map/sum`、边界检查、格式化输出
+> 2026-12-22 更新：闭包/函数值、独立链接、裸指针/Bytes/Vec/String、Option/Result 迁 std 均已完成（见文末进度记录与 git log）。
+
+1. **修 `for-in`（正确性 bug 优先）**：当前 `for` 是占位降级，`for _ in 0..3 { ... }` 会静默编译成死循环，`for i in ...` 报 `unbound local`；同时 `0..n` 区间表达式被标成 `List<int>` 占位、MIR 拒绝。建议先按具体类型固有 `next()` 降级为 `let it = iter; loop { match it.next() { Some(pat) => body, None => break } }`，再上 `std::iter` 迭代器协议（trait + 关联类型）
+2. **`?` / `??` / `?.`**：先补 typeck 返回类型/错误类型校验（小而急），再定 `T?` 归一 `Option<T>`，最后在 MIR 展开分支与提前返回（`?` 失败可直接返回原枚举值，布局兼容）
+3. **泛型函数值 / turbofish**：parser 表达式层加类型实参，typeck 实例化，MIR 接 `make_closure_value`；顺带放开 `Ty::Fun` 作为泛型实参的 mangle 限制，为 std 高阶函数铺路
+4. **精确 GC**：把保守栈扫描换成精确栈映射 + 分代 + 引用计数型 CoW（当前写点一律克隆）——大工程，建议语言特性稳定后再动
+5. **运行时/std 补全**：复合类型打印、`List.map/sum`（按分层原则应在 std 实现）、边界检查、格式化输出
 6. 工具链：`konfmt`、LSP、CI
+
+## 2026-12-22 状态同步
+
+- 已完成并提交：裸指针 + `std::bytes::Bytes`（`9986556`）、`std::vec::Vec<T>`（`476989f`）、`std::string`（`3a64b09`，String 变为 GC 托管 NUL 结尾字节块，编译器只留字面量/`+`/`==`/`print` 最小特判）、独立链接（`10a2e42`）、Option/Result 迁 std（`b8ef32a`）、闭包（`3275983`）、按引用/可变捕获（`0672512`）。
+- 全量测试基线：e2e 31 项通过（总计见 `cargo test --workspace`）。
+- 已知缺口（实测确认）：
+  - `for-in` 占位降级，通配形式死循环、带绑定形式 `unbound local`；`..` 区间表达式未落地。
+  - `?` 在 `fn f() -> i32 { get()? }` 中未被类型检查拒绝；`??`/`?.`/`T?` 在 MIR/codegen 未落地，`Ty::Nullable` 是独立类型而非 `Option<T>`。
+  - 表达式层无 turbofish，泛型函数不能作为值；`Ty::Fun` 作为泛型实参在 MIR mangle 阶段被拒。
+  - 复合类型 `print` 报不支持；`std::json`/`std::config` 仍为占位。
 
 ## 实现要点（已落地，避免返工）
 
