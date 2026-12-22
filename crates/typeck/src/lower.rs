@@ -132,6 +132,8 @@ struct LowerCtx<'a> {
     module: Vec<String>,
     /// impl 方法降级时，`Self` 解析到该目标类型规范名及其泛型参数名。
     self_type: Option<(String, Vec<String>)>,
+    /// 当前 impl 的关联类型绑定：`Self::Item` 在方法签名/默认方法体中直接替换为绑定类型。
+    self_assoc_types: HashMap<String, HType>,
     /// 规范 trait 名 -> AST 定义（用于为未覆盖的默认方法合成 impl 函数）。
     trait_defs: HashMap<String, TraitDef>,
 }
@@ -144,6 +146,7 @@ impl<'a> LowerCtx<'a> {
             table,
             module: Vec::new(),
             self_type: None,
+            self_assoc_types: HashMap::new(),
             trait_defs: HashMap::new(),
         }
     }
@@ -458,6 +461,10 @@ impl<'a> LowerCtx<'a> {
                         assoc_types.push((n.clone(), h.substitute_self(&target_segs)));
                     }
                     self.self_type = Some((target.clone(), generics.clone()));
+                    self.self_assoc_types = assoc_types
+                        .iter()
+                        .map(|(n, h)| (n.clone(), h.clone()))
+                        .collect();
                     let mut methods = Vec::new();
                     for m in &im.methods {
                         let mname = format!("{}::{}", target, m.name);
@@ -496,6 +503,7 @@ impl<'a> LowerCtx<'a> {
                         }
                     }
                     self.self_type = None;
+                    self.self_assoc_types.clear();
                     out.push(HirItem::Impl(HirImpl {
                         trait_name,
                         target,
@@ -640,6 +648,14 @@ impl<'a> LowerCtx<'a> {
                     } else {
                         HType::Named { path: path.clone(), args: Vec::new() }
                     }
+                } else if path.len() == 2 && path[0] == "Self" && args.is_empty() {
+                    // `Self::Item` 在 impl 内（含合成的默认方法体/签名）替换为该 impl 的关联类型绑定。
+                    if self.self_type.is_some() {
+                        if let Some(bound) = self.self_assoc_types.get(&path[1]) {
+                            return Ok(bound.clone());
+                        }
+                    }
+                    HType::Named { path: path.clone(), args: Vec::new() }
                 } else {
                     let canonical = self.resolve_type_path(path, *span)?;
                     let lowered_args = args

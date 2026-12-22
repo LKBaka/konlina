@@ -1211,3 +1211,63 @@ fn main() -> i32 {
     assert_eq!(out, "5 0 5 7 9\n");
     assert_eq!(code, 0);
 }
+
+#[test]
+fn std_iter_trait_defaults_and_concrete_iterators() {
+    let src = r#"
+use std::iter::{Iterator, range, range_inclusive, iter, iter_list, bytes};
+use std::vec::Vec;
+use std::option::Option;
+
+fn is_even(x: i32) -> bool { x % 2 == 0 }
+fn gt_three(x: i32) -> bool { x > 3 }
+fn show(x: i32) { print(x); print(","); }
+fn add(a: i32, b: i32) -> i32 { a + b }
+
+fn count_all<I: Iterator>(it: &I) -> i32 { it.count() }
+fn any_even<I: Iterator>(it: &I) -> bool { it.any(is_even) }
+fn sum_it<I: Iterator>(it: &I) -> i32 { it.fold(0, add) }
+
+fn main() -> i32 {
+    let r = range(0, 5);
+    print(count_all(&r)); print(" ");
+    let r2 = range(0, 5);
+    match r2.last() { Some(v) => print(v), None => print(-1) };
+    print(" ");
+    let r3 = range(1, 4);
+    r3.for_each(show);
+    print(" ");
+    let r4 = range(1, 6);
+    print(r4.any(gt_three)); print(" ");
+    let r5 = range(1, 6);
+    print(r5.all(is_even)); print(" ");
+    let r6 = range(1, 5);
+    print(sum_it(&r6)); print(" ");
+    let ri = range_inclusive(2, 4);
+    print(ri.count()); print(" ");
+
+    let mut v: Vec<i32> = Vec::new();
+    v.push(10); v.push(20); v.push(30);
+    let vi = iter(&v);
+    print(vi.count()); print(" ");
+    let vi2 = iter(&v);
+    print(sum_it(&vi2)); print(" ");
+    let vi3 = iter(&v);
+    match vi3.next() { Some(x) => print(x), None => print(-1) };
+    print(" ");
+
+    let sb = bytes("abc");
+    sb.for_each(show);
+    print(" ");
+    let li = iter_list([10, 20, 30]);
+    print(li.count()); print(" ");
+    let li2 = iter_list([4, 5, 6]);
+    match li2.next() { Some(v) => print(v), None => print(-1) };
+    print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("stditer", src);
+    assert_eq!(out, "5 4 1,2,3, true false 10 3 3 60 10 97,98,99, 3 4\n");
+    assert_eq!(code, 0);
+}

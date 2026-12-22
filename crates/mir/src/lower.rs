@@ -1177,7 +1177,7 @@ impl<'a> FnLower<'a> {
                             span,
                         ));
                     }
-                    return self.make_closure_value(&key, &[]);
+                    return self.make_named_fn_value(&key, path, span);
                 }
                 Err(err(
                     format!("代码生成暂不支持把全局符号 `{}` 当作值使用", key),
@@ -2340,6 +2340,74 @@ impl<'a> FnLower<'a> {
         let (inst_name, _sig) = self.ctx.ensure_instance(&base_name, type_args, span)?;
 
         self.make_closure_value(&inst_name, &caps)
+    }
+
+    /// 具名函数作为函数值：生成与闭包统一调用约定（首位 env 指针）的转发 thunk，
+    /// 忽略 env，直接调用原函数。这样 `r.for_each(show)` 与传闭包行为一致。
+    fn make_named_fn_value(
+        &mut self,
+        key: &str,
+        path: &[String],
+        span: Span,
+    ) -> MResult<MirOperand> {
+        let sig = self.ctx.lookup_sig(key).ok_or_else(|| {
+            err(format!("具名函数 `{}` 缺少调用签名", key), span)
+        })?;
+        let orig = self.ctx.checked_by_name.get(key).copied().ok_or_else(|| {
+            err(format!("具名函数 `{}` 缺少类型检查结果", key), span)
+        })?;
+        let ret_ty = orig.ret.clone();
+        let thunk = format!("__fnval__{}", key);
+        if !self.ctx.extra_hir.borrow().contains_key(&thunk) {
+            let mut hir_params = vec![Bind::new(0, "__env".to_string(), span)];
+            let mut args = Vec::new();
+            for (i, _) in sig.param_tys.iter().enumerate() {
+                let bid = (i + 1) as u32;
+                hir_params.push(Bind::new(bid, format!("a{}", i), span));
+                args.push(HirExpr {
+                    id: 0,
+                    span,
+                    ty: None,
+                    kind: HirExprKind::Var(Resolved::Local(bid)),
+                });
+            }
+            let callee = HirExpr {
+                id: 0,
+                span,
+                ty: None,
+                kind: HirExprKind::Var(Resolved::Global(path.to_vec())),
+            };
+            let body = HirExpr {
+                id: 0,
+                span,
+                ty: None,
+                kind: HirExprKind::Call { callee: Box::new(callee), args },
+            };
+            let env_ty = Ty::Ptr(Box::new(Ty::Con("u8".into())), true);
+            let mut params = vec![env_ty];
+            params.extend(sig.param_tys.iter().cloned());
+            let cf = CheckedFunction {
+                name: thunk.clone(),
+                scheme: Scheme::mono(Ty::Fun(sig.param_tys.clone(), Box::new(ret_ty.clone()))),
+                body_ty: ret_ty.clone(),
+                params,
+                ret: ret_ty.clone(),
+            };
+            let hirf = HirFunction {
+                name: thunk.clone(),
+                generics: Vec::new(),
+                bounds: Vec::new(),
+                params: hir_params,
+                param_types: vec![HType::Infer; sig.param_tys.len() + 1],
+                ret: None,
+                body,
+                span,
+            };
+            self.ctx.extra_hir.borrow_mut().insert(thunk.clone(), hirf);
+            self.ctx.extra_checked.borrow_mut().insert(thunk.clone(), cf);
+        }
+        let (inst_name, _) = self.ctx.ensure_instance(&thunk, Vec::new(), span)?;
+        self.make_closure_value(&inst_name, &[])
     }
 
     /// 创建闭包对象：`env = raw_alloc_traced(8*(n+1))`；槽 0 存代码地址，

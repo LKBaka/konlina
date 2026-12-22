@@ -41,7 +41,8 @@
 - [ ] 标量类型的 `&Self` trait 方法：`impl T for i32 { fn f(self: &Self) }` 的 `&i32` 在 MIR 仍是 I64 槽，调用点传 I32 会触发 Cranelift verifier 错误；需补标量引用表示（或约定标量 trait 方法用 `self: Self` 按值接收者）。
 - [ ] trait object：`dyn Trait` 语法、`Ty::Dyn`、vtable 与动态派发（改动大，单独立项）。
 - [ ] overlap / orphan 完整一致性规则。
-- [ ] 关联类型默认值 + 默认方法体中 `Self::Item` 的合成（当前默认方法体若引用 `Self::Item` 尚未替换为 impl 绑定）。
+- [x] 默认方法签名/体中的 `Self::Item` 展开：`typeck/lower.rs` 在 impl 内记录 `self_assoc_types`，`lower_type` 直接把 `Self::Item` 替换为该 impl 的关联类型绑定；`std::iter` 的默认方法（`any`/`all`/`fold` 等）已大量使用。
+- [ ] 关联类型默认值（trait 侧 `type Item = ...;` 的默认绑定）尚未支持，impl 必须显式写 `type Item`。
 
 ## 测试补强
 
@@ -56,3 +57,14 @@
 ## 修复顺序
 
 F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
+
+## 2026-12-22 续：`std::iter` 落地（for-in 前置）
+
+- 新增 `std/iter.kon` 并在 `std/mod.kon` 注册 `pub mod iter;`：
+  - `pub trait Iterator { type Item; fn next(self: &Self) -> Option<Self::Item>; ... }`，默认方法 `count` / `last` / `for_each` / `any` / `all` / `fold`（含方法级泛型 `fold<B>`）。
+  - 具体迭代器（全部在 std 实现，编译器没有加任何迭代器内建类型/方法）：`Range` + `range`、`RangeInclusive` + `range_inclusive`、`VecIter<T>` + `iter`、`ListIter<T>` + `iter_list`、`StringBytes` + `bytes`。
+- 为支撑 std::iter 修了两个通用编译器问题：
+  1. `typeck/lower.rs`：`Self::Item` 在 impl 方法签名/合成默认方法体中展开为 impl 关联类型绑定（见 P2）。
+  2. `mir/lower.rs`：具名函数作为函数值传递时生成统一调用约定（首位 env 指针）的转发 thunk，修复 `r.for_each(show)` / `apply(show, x)` 把 env 指针当成第一个实参导致打印垃圾值的问题。
+- 测试：`e2e::std_iter_trait_defaults_and_concrete_iterators`、`semantic::std_iter_is_a_plain_trait_with_assoc_types`；全量 135 项过，无警告。
+- 下一步：`for-in` 降级即可基于 `Iterator::next` 展开（按被迭代表达式类型调用 `range`/`iter`/`iter_list`/`bytes` 或统一的 `IntoIterator`），`0..n` 区间表达式可产出 `std::iter::Range`。

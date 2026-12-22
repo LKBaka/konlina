@@ -494,3 +494,25 @@ fn trait_impl_consistency_and_generic_self() {
          fn g(s: &String, n: &i32) -> i32 { s.f() + n.f() }",
     );
 }
+
+#[test]
+fn std_iter_is_a_plain_trait_with_assoc_types() {
+    // std::iter::Iterator 是普通 trait（关联类型 + 默认方法），不是编译器内建。
+    checked_ok(
+        "use std::iter::{Iterator, range};\n\
+         fn f() -> i32 { let r = range(0, 3); r.count() }",
+    );
+    // 默认方法签名中的 Self::Item 应展开为 impl 的关联类型绑定
+    checked_ok(
+        "use std::iter::{Iterator, range};\n\
+         fn g() -> bool { let r = range(0, 3); r.any(|x| x > 1) }\n\
+         fn h() -> i32 { let r = range(0, 3); r.fold(0, |a, b| a + b) }",
+    );
+    // impl 的 next 返回类型与关联类型不一致应报错
+    let msg = check_err(
+        "use std::iter::Iterator;\n\
+         struct Bad { x: i32 }\n\
+         impl Iterator for Bad { type Item = i32; fn next(self: &Self) -> bool { true } }",
+    );
+    assert!(msg.contains("返回类型与 trait"), "{}", msg);
+}
