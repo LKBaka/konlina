@@ -151,8 +151,8 @@ pub struct HirTrait {
     pub generics: Vec<String>,
     /// 超 trait 规范名（内建 trait 保留简单名，如 `Ord`）。
     pub supertraits: Vec<String>,
-    /// 关联类型名与可选默认类型。
-    pub assoc_types: Vec<(String, Option<HType>)>,
+    /// 关联类型名、可选默认类型与 trait 约束名（规范名）。
+    pub assoc_types: Vec<(String, Option<HType>, Vec<String>)>,
     pub methods: Vec<HirTraitMethod>,
     pub span: Span,
 }

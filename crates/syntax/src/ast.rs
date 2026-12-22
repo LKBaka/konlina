@@ -74,6 +74,8 @@ pub struct TraitDef {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AssocTypeDecl {
     pub name: String,
+    /// `type Iter: Iterator;` 中的 trait 约束。
+    pub bounds: Vec<Type>,
     /// `type Item = i32;` 的默认值。
     pub default: Option<Type>,
     pub span: Span,

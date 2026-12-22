@@ -447,6 +447,15 @@ impl Parser {
             if self.check(TokenKind::Type) {
                 let ts = self.advance().span;
                 let tname = self.expect_ident()?;
+                let mut bounds = Vec::new();
+                if self.eat(TokenKind::Colon) {
+                    loop {
+                        bounds.push(self.parse_type()?);
+                        if !self.eat(TokenKind::Plus) {
+                            break;
+                        }
+                    }
+                }
                 let default = if self.eat(TokenKind::Eq) {
                     Some(self.parse_type()?)
                 } else {
@@ -455,6 +464,7 @@ impl Parser {
                 self.eat(TokenKind::Semicolon);
                 assoc_types.push(AssocTypeDecl {
                     name: tname,
+                    bounds,
                     default,
                     span: Span::join(ts, self.prev_span()),
                 });

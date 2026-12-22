@@ -1272,3 +1272,35 @@ fn main() -> i32 {
     assert_eq!(out, "5 4 1,2,3, true false 10 3 3 60 10 97,98,99, 3 4\n");
     assert_eq!(code, 0);
 }
+
+#[test]
+fn generic_to_iter_bound_enables_iterator_methods() {
+    let src = r#"
+use std::iter::{ToIter, Iterator, range};
+use std::vec::Vec;
+use std::option::Option;
+
+fn count_of<T: ToIter>(x: T) -> i32 {
+    let it = x.to_iter();
+    it.count()
+}
+fn first_of<T: ToIter>(x: T) -> i32 {
+    let it = x.to_iter();
+    match it.next() { Some(v) => v, None => -1 }
+}
+
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(10); v.push(20); v.push(30);
+    print(count_of(v)); print(" ");
+    print(count_of(range(2, 7))); print(" ");
+    print(first_of(v)); print(" ");
+    print(first_of(range(9, 12)));
+    print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("iterbound", src);
+    assert_eq!(out, "3 5 10 9\n");
+    assert_eq!(code, 0);
+}

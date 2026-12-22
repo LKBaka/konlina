@@ -537,7 +537,12 @@ impl<'a> LowerCtx<'a> {
                     Some(d) => Some(self.lower_type(d, &set)?),
                     None => None,
                 };
-                Ok((a.name.clone(), def))
+                let bounds = a
+                    .bounds
+                    .iter()
+                    .map(|b| self.resolve_trait_name(b))
+                    .collect::<LResult<Vec<_>>>()?;
+                Ok((a.name.clone(), def, bounds))
             })
             .collect::<LResult<Vec<_>>>()?;
         let mut methods = Vec::new();

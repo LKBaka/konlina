@@ -525,11 +525,35 @@ fn std_to_iter_trait_on_vec() {
          use std::vec::Vec;\n\
          fn f() -> i32 { let v: Vec<i32> = Vec::new(); let it = v.to_iter(); it.count() }",
     );
-    // to_iter 返回类型与关联类型 Iter 不一致应报错
+    // `type Iter: Iterator;` 约束：impl 的 Iter 不满足 Iterator 应报错
     let msg = check_err(
         "use std::iter::ToIter;\n\
          struct Bad { x: i32 }\n\
-         impl ToIter for Bad { type Iter = i32; fn to_iter(self: Self) -> bool { true } }",
+         impl ToIter for Bad { type Iter = i32; fn to_iter(self: Self) -> i32 { 0 } }",
+    );
+    assert!(msg.contains("不满足约束"), "{}", msg);
+    // 关联类型满足约束但 to_iter 返回类型不一致应报错
+    let msg = check_err(
+        "use std::iter::{ToIter, range, Range};\n\
+         struct Bad { x: i32 }\n\
+         impl ToIter for Bad { type Iter = Range; fn to_iter(self: Self) -> bool { true } }",
     );
     assert!(msg.contains("返回类型与 trait"), "{}", msg);
+}
+
+#[test]
+fn generic_to_iter_associates_iterator_bound() {
+    // 泛型体里 `T::Iter` 由 `type Iter: Iterator;` 约束，能直接调 Iterator 方法
+    checked_ok(
+        "use std::iter::{ToIter, Iterator};\n\
+         fn count_of<T: ToIter>(x: T) -> i32 { let it = x.to_iter(); it.count() }",
+    );
+    // 带 Iterator bound 的关联类型约束能校验 impl：Iter 不是 Iterator 时报错
+    let msg = check_err(
+        "use std::iter::{ToIter, Iterator};\n\
+         struct Weird { x: i32 }\n\
+         impl ToIter for Weird { type Iter = i32; fn to_iter(self: Self) -> i32 { 0 } }\n\
+         fn main() -> i32 { 0 }",
+    );
+    assert!(msg.contains("不满足约束"), "{}", msg);
 }

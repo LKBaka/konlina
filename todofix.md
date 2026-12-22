@@ -69,3 +69,14 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
   2. `mir/lower.rs`：具名函数作为函数值传递时生成统一调用约定（首位 env 指针）的转发 thunk，修复 `r.for_each(show)` / `apply(show, x)` 把 env 指针当成第一个实参导致打印垃圾值的问题。
 - 测试：`e2e::std_iter_to_iter_trait_and_defaults`、`semantic::std_iter_is_a_plain_trait_with_assoc_types`、`semantic::std_to_iter_trait_on_vec`；全量 136 项过，无警告。
 - 下一步：`for-in` 降级即可基于 `Iterator::next` 展开（按被迭代表达式类型调用 `range`/`iter`/`iter_list`/`bytes` 或统一的 `IntoIterator`），`0..n` 区间表达式可产出 `std::iter::Range`。
+
+## 2026-12-22 续：关联类型 trait bound（`type Iter: Iterator;`）
+
+- 需求：`ToIter` 写 `type Iter: Iterator;`，让泛型体 `fn f<T: ToIter>(x: T) { x.to_iter().next(); }` 知道 `T::Iter` 实现 `Iterator`（Rust 靠 `type IntoIter: Iterator` 解决）。
+- 全链路改动：
+  - `syntax/ast.rs` + `syntax/parser.rs`：`AssocTypeDecl` 增加 `bounds: Vec<Type>`，解析 `type Name: Bound + ... [= Default];`。
+  - `typeck/hir.rs` + `typeck/lower.rs`：`HirTrait.assoc_types` 携带规范 trait 名 bounds；`lower_trait` 用 `resolve_trait_name` 解析。
+  - `typeck/infer.rs`：`TraitInfo.assoc_types` 带 bounds；`validate_declarations` 校验 impl 的关联类型绑定满足每个 bound；`bounds_method`（从 `generic_bound_method` 抽出）对带 bounds 的 `Self::Assoc` 产出 `Constrained(__proj__Assoc(self_ty), bounds)`，`lookup_field` 对 `Ty::Constrained` 按 bounds 派发 trait 方法。无 bound 的关联类型保持原推导变量行为（避免破坏既有 `I: Iterator` 泛型辅助函数）。
+  - `mir/lower.rs`：`concrete_ty` 单态化后递归剥掉 `Constrained` 外壳（`strip_constrained`），避免干扰泛型方法实参推导。
+- `std/iter.kon`：`ToIter` 改为 `type Iter: Iterator;`。
+- 验证：`generic_to_iter_bound_enables_iterator_methods`（e2e）、`generic_to_iter_associates_iterator_bound`（semantic）、更新 `std_to_iter_trait_on_vec` 覆盖约束违背报错；全量 138 项过，无警告。for-in 暂未动。

@@ -125,6 +125,26 @@ struct ModuleCtx<'a> {
     impl_assocs: HashMap<String, Vec<ImplAssocEntry>>,
 }
 
+/// 递归剥掉类型检查期的 `Constrained(...)` 约束外壳（单态化后约束已满足）。
+fn strip_constrained(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Constrained(inner, _) => strip_constrained(inner),
+        Ty::App(n, args) => Ty::App(
+            n.clone(),
+            args.iter().map(strip_constrained).collect(),
+        ),
+        Ty::Tuple(es) => Ty::Tuple(es.iter().map(strip_constrained).collect()),
+        Ty::Fun(ps, r) => Ty::Fun(
+            ps.iter().map(strip_constrained).collect(),
+            Box::new(strip_constrained(r)),
+        ),
+        Ty::Ref(inner) => Ty::Ref(Box::new(strip_constrained(inner))),
+        Ty::Ptr(inner, m) => Ty::Ptr(Box::new(strip_constrained(inner)), *m),
+        Ty::Nullable(inner) => Ty::Nullable(Box::new(strip_constrained(inner))),
+        other => other.clone(),
+    }
+}
+
 /// 去掉 `&` / `T?` / 约束外壳。
 fn strip_refs_ty(ty: &Ty) -> &Ty {
     match ty {
@@ -905,8 +925,10 @@ impl<'a> FnLower<'a> {
     fn concrete_ty(&self, raw: &Ty) -> Ty {
         let t = subst_opt(raw, &self.generic_args);
         let args = self.generic_args.clone().unwrap_or_default();
-        self.ctx
-            .resolve_projections(&t, &self.owner_generics, &args, &self.owner_bounds)
+        let t = self
+            .ctx
+            .resolve_projections(&t, &self.owner_generics, &args, &self.owner_bounds);
+        strip_constrained(&t)
     }
 
     fn expr_ty(&self, e: &HirExpr) -> MResult<Ty> {

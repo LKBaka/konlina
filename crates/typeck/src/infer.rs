@@ -154,7 +154,7 @@ struct TraitMethodInfo {
 struct TraitInfo {
     supertraits: Vec<String>,
     generics: Vec<String>,
-    assoc_types: Vec<(String, Option<HType>)>,
+    assoc_types: Vec<(String, Option<HType>, Vec<String>)>,
     methods: HashMap<String, TraitMethodInfo>,
 }
 
@@ -497,10 +497,21 @@ impl Inferencer {
                     }
                 }
 
-                // 3) 关联类型
-                for (an, default) in &tinfo.assoc_types {
-                    let provided = im.assoc_types.iter().any(|(n, _)| n == an);
-                    if !provided && default.is_none() {
+                // 3) 关联类型（含 trait 声明的 bounds 校验）
+                let im_vars: HashMap<String, Ty> = im
+                    .generics
+                    .iter()
+                    .enumerate()
+                    .map(|(i, g)| (g.clone(), Ty::Var(i as TyVar)))
+                    .collect();
+                for (an, default, bounds) in &tinfo.assoc_types {
+                    let bound_ht = im
+                        .assoc_types
+                        .iter()
+                        .find(|(n, _)| n == an)
+                        .map(|(_, h)| h.clone())
+                        .or_else(|| default.clone());
+                    let Some(h) = bound_ht else {
                         return Err(InferError::Custom(
                             format!(
                                 "`impl {} for {}` 缺少关联类型 `{}`",
@@ -508,10 +519,22 @@ impl Inferencer {
                             ),
                             im.span,
                         ));
+                    };
+                    let bound_ty = resolve_hty(&h, &im_vars);
+                    for btr in bounds {
+                        if !self.satisfies(&bound_ty, btr) {
+                            return Err(InferError::Custom(
+                                format!(
+                                    "`impl {} for {}` 的关联类型 `{} = {:?}` 不满足约束 `{}`",
+                                    tn, im.target, an, bound_ty, btr
+                                ),
+                                im.span,
+                            ));
+                        }
                     }
                 }
                 for (an, _) in &im.assoc_types {
-                    if !tinfo.assoc_types.iter().any(|(n, _)| n == an) {
+                    if !tinfo.assoc_types.iter().any(|(n, ..)| n == an) {
                         return Err(InferError::Custom(
                             format!("关联类型 `{}` 不在 trait `{}` 的声明中", an, tn),
                             im.span,
@@ -585,7 +608,7 @@ impl Inferencer {
             tvars.insert(g.clone(), Ty::Var(8000 + i as TyVar));
         }
         tvars.insert("Self".into(), impl_self_ty(im, 7000));
-        for (an, default) in &tinfo.assoc_types {
+        for (an, default, _bounds) in &tinfo.assoc_types {
             let bound = im
                 .assoc_types
                 .iter()
@@ -1939,6 +1962,12 @@ impl Inferencer {
                 }
                 Ok(self.fresh_ty())
             }
+            Ty::Constrained(inner, bounds) => {
+                if let Some(ty) = self.bounds_method(inner, bounds, name)? {
+                    return Ok(ty);
+                }
+                return self.lookup_field(inner, name, span);
+            }
             _ => Ok(self.fresh_ty()),
         }
     }
@@ -1949,8 +1978,19 @@ impl Inferencer {
         let Some(bounds) = self.current_generics.get(idx).cloned() else {
             return Ok(None);
         };
-        let self_ty = Ty::Rigid(v);
-        for b in &bounds {
+        self.bounds_method(&Ty::Rigid(v), &bounds, name)
+    }
+
+    /// 在已知 `self_ty` 满足 `bounds` 的前提下查 trait 方法（含超 trait 闭包）。
+    /// 关联类型 `Self::Assoc` 编码为 `Constrained(__proj__Assoc(self_ty), assoc_bounds)`，
+    /// 从而让 `T::Iter` 在泛型体内继承 `type Iter: Iterator;` 声明的约束。
+    fn bounds_method(
+        &mut self,
+        self_ty: &Ty,
+        bounds: &[String],
+        name: &str,
+    ) -> IResult<Option<Ty>> {
+        for b in bounds {
             let mut candidates = vec![b.clone()];
             let mut closure: Vec<String> = self.trait_closure(b).into_iter().collect();
             closure.sort();
@@ -1967,8 +2007,16 @@ impl Inferencer {
                     vars.insert(g.clone(), self.fresh_ty());
                 }
                 vars.insert("Self".into(), self_ty.clone());
-                for (an, _) in &tinfo.assoc_types {
-                    vars.insert(format!("Self::{}", an), self.fresh_ty());
+                for (an, _, abounds) in &tinfo.assoc_types {
+                    // 只有声明了 trait 约束的关联类型（如 `type Iter: Iterator;`）才产带约束的
+                    // 投影，让泛型体继承约束；无 bound 的关联类型保持原有推导变量行为。
+                    let ty = if abounds.is_empty() {
+                        self.fresh_ty()
+                    } else {
+                        let proj = Ty::App(format!("__proj__{}", an), vec![self_ty.clone()]);
+                        Ty::Constrained(Box::new(proj), abounds.clone())
+                    };
+                    vars.insert(format!("Self::{}", an), ty);
                 }
                 let params: Vec<Ty> = mi.params.iter().map(|h| resolve_hty(h, &vars)).collect();
                 let ret = mi
@@ -2041,7 +2089,7 @@ impl Inferencer {
                 vars.insert(g.clone(), self.fresh_ty());
             }
             vars.insert("Self".into(), impl_self_ty(im, 7000));
-            for (an, default) in &tinfo.assoc_types {
+            for (an, default, _bounds) in &tinfo.assoc_types {
                 let bound = im
                     .assoc_types
                     .iter()

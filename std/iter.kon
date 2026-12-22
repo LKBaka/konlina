@@ -13,7 +13,7 @@ use std::vec::Vec;
 
 /// 把 `Self` 转换成迭代器 `Iter`（`Iter` 应实现 `Iterator`）。
 pub trait ToIter {
-    type Iter;
+    type Iter: Iterator;
     fn to_iter(self: Self) -> Self::Iter;
 }
 
