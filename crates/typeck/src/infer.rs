@@ -1538,9 +1538,7 @@ impl Inferencer {
             }
             Ty::Ref(inner) | Ty::Nullable(inner) => self.satisfies(inner, tr),
             Ty::App(name, args) => {
-                if name == "List" || self.enum_defs.contains_key(name) {
-                    return args.iter().all(|a| self.satisfies(a, tr));
-                }
+                // 先看显式 impl（如 std::iter 为 List<T> 实现的 ToIter），再退回元素级判断
                 if self
                     .user_impls
                     .get(name)
@@ -1548,6 +1546,9 @@ impl Inferencer {
                     .unwrap_or(false)
                 {
                     return true;
+                }
+                if name == "List" || self.enum_defs.contains_key(name) {
+                    return args.iter().all(|a| self.satisfies(a, tr));
                 }
                 is_builtin_impl(name, tr)
             }

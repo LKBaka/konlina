@@ -793,10 +793,28 @@ impl<'a> LowerCtx<'a> {
                 op: op.clone(),
                 expr: Box::new(self.lower_expr(expr)?),
             },
-            ExprKind::Binary { op, lhs, rhs } => HirExprKind::Binary {
-                op: op.clone(),
-                lhs: Box::new(self.lower_expr(lhs)?),
-                rhs: Box::new(self.lower_expr(rhs)?),
+            ExprKind::Binary { op, lhs, rhs } => match op {
+                // `a..b` / `a..=b` 产出标准库迭代器（std::iter::Range / RangeInclusive）
+                BinOp::Range | BinOp::RangeInclusive => {
+                    let func = if matches!(op, BinOp::Range) { "range" } else { "range_inclusive" };
+                    let callee = self.expr(
+                        HirExprKind::Var(Resolved::Global(vec![
+                            "std".to_string(),
+                            "iter".to_string(),
+                            func.to_string(),
+                        ])),
+                        span,
+                    );
+                    HirExprKind::Call {
+                        callee: Box::new(callee),
+                        args: vec![self.lower_expr(lhs)?, self.lower_expr(rhs)?],
+                    }
+                }
+                _ => HirExprKind::Binary {
+                    op: op.clone(),
+                    lhs: Box::new(self.lower_expr(lhs)?),
+                    rhs: Box::new(self.lower_expr(rhs)?),
+                },
             },
             ExprKind::Call { callee, args } => HirExprKind::Call {
                 callee: Box::new(self.lower_expr(callee)?),
@@ -909,7 +927,16 @@ impl<'a> LowerCtx<'a> {
                 HirExprKind::Loop(Box::new(if_e))
             }
             ExprKind::For { pat, iter, body } => {
-                let iter = self.lower_expr(iter)?;
+                // `for pat in expr { body }` 降级为：
+                //   let __iter_{id}_it = expr.to_iter();
+                //   loop {
+                //       match __iter_{id}_it.next() {
+                //           Some(pat) => body,
+                //           None => break,
+                //       }
+                //   }
+                // 临时迭代器绑定用新分配的 BindId；名字仅作调试标签，引用一律按 ID。
+                let iter_expr = self.lower_expr(iter)?;
                 let pat = self.lower_pattern(pat)?;
                 let mut binds = Vec::new();
                 pat.binds(&mut binds);
@@ -919,8 +946,78 @@ impl<'a> LowerCtx<'a> {
                 }
                 let body = self.lower_block(body)?;
                 self.pop_scope();
-                let _ = iter;
-                HirExprKind::Loop(Box::new(body))
+
+                let it_id = self.ids.bind();
+                let it_bind = Bind::new(it_id, format!("__iter_{}_it", it_id), span);
+
+                let to_iter_callee = self.expr(
+                    HirExprKind::Field {
+                        base: Box::new(iter_expr),
+                        name: "to_iter".to_string(),
+                        safe: false,
+                    },
+                    span,
+                );
+                let to_iter_call = self.expr(
+                    HirExprKind::Call { callee: Box::new(to_iter_callee), args: Vec::new() },
+                    span,
+                );
+
+                let it_var = self.expr(HirExprKind::Var(Resolved::Local(it_id)), span);
+                let next_callee = self.expr(
+                    HirExprKind::Field {
+                        base: Box::new(it_var),
+                        name: "next".to_string(),
+                        safe: false,
+                    },
+                    span,
+                );
+                let next_call = self.expr(
+                    HirExprKind::Call { callee: Box::new(next_callee), args: Vec::new() },
+                    span,
+                );
+
+                let some_pat = HirPat {
+                    kind: HirPatKind::Variant {
+                        path: vec![
+                            "std".to_string(),
+                            "option".to_string(),
+                            "Option".to_string(),
+                            "Some".to_string(),
+                        ],
+                        args: vec![pat],
+                    },
+                    span,
+                };
+                let none_pat = HirPat {
+                    kind: HirPatKind::Variant {
+                        path: vec![
+                            "std".to_string(),
+                            "option".to_string(),
+                            "Option".to_string(),
+                            "None".to_string(),
+                        ],
+                        args: Vec::new(),
+                    },
+                    span,
+                };
+                let break_e = self.expr(HirExprKind::Break, span);
+                let some_arm = HirArm { pat: some_pat, guard: None, body, span };
+                let none_arm = HirArm { pat: none_pat, guard: None, body: break_e, span };
+                let match_e = self.expr(
+                    HirExprKind::Match {
+                        scrutinee: Box::new(next_call),
+                        arms: vec![some_arm, none_arm],
+                    },
+                    span,
+                );
+                let loop_e = self.expr(HirExprKind::Loop(Box::new(match_e)), span);
+                HirExprKind::Let {
+                    bind: it_bind,
+                    ty: None,
+                    value: Box::new(to_iter_call),
+                    body: Box::new(loop_e),
+                }
             }
             ExprKind::StructLit { path, fields, spread } => {
                 let canonical = self.resolve_type_path(path, span)?;

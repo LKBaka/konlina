@@ -80,3 +80,23 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
   - `mir/lower.rs`：`concrete_ty` 单态化后递归剥掉 `Constrained` 外壳（`strip_constrained`），避免干扰泛型方法实参推导。
 - `std/iter.kon`：`ToIter` 改为 `type Iter: Iterator;`。
 - 验证：`generic_to_iter_bound_enables_iterator_methods`（e2e）、`generic_to_iter_associates_iterator_bound`（semantic）、更新 `std_to_iter_trait_on_vec` 覆盖约束违背报错；全量 138 项过，无警告。for-in 暂未动。
+
+## 2026-12-22 续：`for-in` 降级 + 区间表达式
+
+- `for pat in expr { body }` 在 typeck lowering 阶段脱糖为：
+  ```
+  let __iter_{id}_it = expr.to_iter();
+  loop {
+      match __iter_{id}_it.next() {
+          Some(pat) => body,
+          None => break,
+      }
+  }
+  ```
+  - 临时迭代器绑定使用 `BindId` 作为名字后缀（`__iter_{id}_it`），身份是 `BindId` 不是字符串，天然不会与用户变量冲突，也不会被同名变量遮蔽。
+  - 不依赖内建迭代器类型：完全基于 `std::iter::ToIter::to_iter` + `Iterator::next`；由于 GC + 句柄语义，不需要像 Rust 那样用 `match` 延长临时迭代器生命周期，`let` 折叠绑定即可。
+  - 支持 `Some(pat)` 任意模式解构、嵌套 `break`/`continue`、空迭代、提前 `return`、循环变量遮蔽、泛型函数 `T: ToIter` 内 `for`。
+- 区间表达式：`a..b` / `a..=b` 降级为 `std::iter::range(a, b)` / `std::iter::range_inclusive(a, b)`。
+- `syntax/module.rs`：`tokens_need_std` 对 `For` / `..` / `..=` 触发自动注入 std（for-in 与区间依赖 `std::iter`）。
+- `typeck/infer.rs`：`satisfies` 的 `Ty::App` 分支先查显式 `user_impls`（如 `impl<T> ToIter for List<T>`），再退回 `List`/enum 的元素级判断，修复泛型 `for-in` 中 `List<T>` 不满足 `ToIter` 约束的问题。
+- 测试：`e2e::for_in_desugars_via_to_iter_and_next`、`e2e::for_in_over_vec_and_generic_to_iter`；全量回归通过，无警告。

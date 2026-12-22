@@ -1304,3 +1304,127 @@ fn main() -> i32 {
     assert_eq!(out, "3 5 10 9\n");
     assert_eq!(code, 0);
 }
+
+#[test]
+fn for_in_desugars_via_to_iter_and_next() {
+    // 注意：源码不含任何 `std::` 引用，验证 `for` / `..` 会自动触发标准库注入
+    let src = r#"
+fn find_first_over(limit: i32) -> i32 {
+    for x in 0..10 {
+        if x > limit { return x; };
+    };
+    -1
+}
+
+fn main() -> i32 {
+    let s = 0;
+    for i in 0..5 { s = s + i; };
+    print(s); print(" ");
+
+    for x in 1..=3 { print(x); };
+    print(" ");
+
+    for _ in 0..3 { print("x"); };
+    print(" ");
+
+    // 空区间
+    let c = 0;
+    for _ in 0..0 { c = c + 1; };
+    for _ in 5..2 { c = c + 1; };
+    print(c); print(" ");
+
+    // 嵌套 + break/continue
+    for a in [1, 2, 3] {
+        if a == 2 { continue; };
+        for b in 0..2 {
+            if b == 1 { break; };
+            print(a * 10 + b); print(",");
+        };
+    };
+    print(" ");
+
+    // String 字节迭代
+    for ch in "hi" { print(ch); print(","); };
+    print(" ");
+
+    // 用户变量与编译器临时迭代器同名也不冲突（身份是 BindId）
+    let __iter_0_it = 7;
+    let __iter_1_it = 8;
+    let total = 0;
+    for k in 0..3 { total = total + k; };
+    print(total); print(" "); print(__iter_0_it); print(" "); print(__iter_1_it); print(" ");
+
+    // 遮蔽外部同名变量
+    let x = 100;
+    let inner = 0;
+    for x in 0..3 { inner = inner + x; };
+    print(x); print(" "); print(inner); print(" ");
+
+    print(find_first_over(4)); print(" ");
+
+    // 变量区间作为迭代源
+    let r = 2..5;
+    for n in r { print(n); print(","); };
+    print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run("forin", src);
+    assert_eq!(out, "10 123 xxx 0 10,30, 104,105, 3 7 8 100 3 5 2,3,4,\n");
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn for_in_over_vec_and_generic_to_iter() {
+    let src = r#"
+use std::iter::{ToIter, Iterator, range};
+use std::vec::Vec;
+use std::option::Option;
+
+fn count_loop<T: ToIter>(x: T) -> i32 {
+    let n = 0;
+    for _ in x { n = n + 1; };
+    n
+}
+
+struct Pair { a: i32, b: i32 }
+struct PairIter { idx: i32 }
+impl Iterator for PairIter {
+    type Item = (i32, i32);
+    fn next(self: &Self) -> Option<(i32, i32)> {
+        if self.idx >= 2 { return None; };
+        let v = (self.idx, self.idx * 10);
+        self.idx = self.idx + 1;
+        Some(v)
+    }
+}
+impl ToIter for Pair {
+    type Iter = PairIter;
+    fn to_iter(self: Self) -> PairIter { PairIter { idx: 0 } }
+}
+
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(10); v.push(20); v.push(30);
+    let vs = 0;
+    for e in v { vs = vs + e; };
+    print(vs); print(" ");
+    print(v.len()); print(" ");
+
+    print(count_loop(v)); print(" ");
+    print(count_loop(range(0, 7))); print(" ");
+    print(count_loop([5, 6])); print(" ");
+    print(count_loop("abcd")); print(" ");
+
+    let p = Pair { a: 0, b: 0 };
+    for (a, b) in p {
+        print(a); print(":"); print(b); print(" ");
+    };
+    print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("forinvec", src);
+    assert_eq!(out, "60 3 3 7 2 4 0:0 1:10 \n");
+    assert_eq!(code, 0);
+}
