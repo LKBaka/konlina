@@ -292,6 +292,8 @@ pub enum ExprKind {
     Literal(Literal),
     Ident(String),
     Path(Vec<String>),
+    /// 带显式类型实参的路径：`max::<i32>`、`std::math::abs::<f64>`。
+    GenericPath { path: Vec<String>, args: Vec<Type> },
     Unary { op: UnOp, expr: Box<Expr> },
     Binary { op: BinOp, lhs: Box<Expr>, rhs: Box<Expr> },
     Call { callee: Box<Expr>, args: Vec<Expr> },

@@ -1210,11 +1210,21 @@ impl Parser {
         let start = self.cur().span;
         let first = self.advance().lexeme;
         let mut path = vec![first];
+        let mut type_args: Vec<Type> = Vec::new();
+        let mut has_generic = false;
         while self.eat(TokenKind::ColonColon) {
+            // turbofish：`path::<T, U>`
+            if self.check(TokenKind::Lt) {
+                type_args = self.parse_type_args()?;
+                has_generic = true;
+                break;
+            }
             path.push(self.expect_ident()?);
         }
         let span = Span::join(start, self.prev_span());
-        let kind = if path.len() == 1 {
+        let kind = if has_generic {
+            ExprKind::GenericPath { path, args: type_args }
+        } else if path.len() == 1 {
             ExprKind::Ident(path.pop().unwrap())
         } else {
             ExprKind::Path(path)

@@ -114,8 +114,15 @@ pub fn check_detailed(program: &HirProgram) -> IResult<CheckedProgram> {
 
 /// 类型检查并把最终类型回填到 HIR 节点（`HirExpr.ty` / `Bind.ty`）。
 pub fn check_annotated(program: &mut HirProgram) -> IResult<CheckedProgram> {
-    let checked = check_detailed(program)?;
+    let mut checked = check_detailed(program)?;
     crate::annotate::annotate_program(program, &checked.expr_types, &checked.bind_types);
+    // 类型已知后把 `?` / `??` / `?.` 脱糖为基于 std Option/Result 的 match/return。
+    crate::desugar::desugar_program(
+        program,
+        &checked.functions,
+        &mut checked.expr_types,
+        &mut checked.bind_types,
+    );
     Ok(checked)
 }
 
@@ -720,7 +727,6 @@ impl Inferencer {
             ),
             Ty::Ref(inner) => Ty::Ref(Box::new(self.normalize_ty(inner))),
             Ty::Ptr(inner, m) => Ty::Ptr(Box::new(self.normalize_ty(inner)), *m),
-            Ty::Nullable(inner) => Ty::Nullable(Box::new(self.normalize_ty(inner))),
             Ty::Constrained(inner, b) => {
                 Ty::Constrained(Box::new(self.normalize_ty(inner)), b.clone())
             }
@@ -961,7 +967,7 @@ impl Inferencer {
     /// 某类型在模式匹配中的构造子签名；`None` 表示无限/不可枚举类型。
     fn constructors_of(&self, ty: &Ty) -> Option<Vec<CtorInfo>> {
         match ty {
-            Ty::Ref(inner) | Ty::Nullable(inner) => self.constructors_of(inner),
+            Ty::Ref(inner) => self.constructors_of(inner),
             Ty::Con(name) if name == "bool" => Some(vec![
                 CtorInfo {
                     key: "true".into(),
@@ -1102,6 +1108,65 @@ impl Inferencer {
                 Ok((Subst::new(), self.fresh_ty()))
             }
 
+            HirExprKind::GenericFn { target, type_args } => {
+                // 带显式类型实参的函数引用：`max::<i32>`。
+                let path = match target {
+                    Resolved::Global(p) => p.clone(),
+                    Resolved::External(p) => return Err(InferError::Unbound(p.join("::"), span)),
+                    Resolved::Local(_) => {
+                        return Err(InferError::Custom(
+                            "本地绑定不能带类型实参".into(),
+                            span,
+                        ))
+                    }
+                };
+                let name = path.join("::");
+                let Some(s) = self.globals.get(&name).cloned() else {
+                    return Err(InferError::Unbound(name, span));
+                };
+                let Some(fh) = self.fn_htypes.get(&name).cloned() else {
+                    return Err(InferError::Custom(
+                        format!("`{}` 不是泛型函数，不能带类型实参", name),
+                        span,
+                    ));
+                };
+                let n = fh.generics.len();
+                if type_args.len() != n {
+                    let msg = if n == 0 {
+                        format!("`{}` 不是泛型函数，不能带类型实参", name)
+                    } else {
+                        format!(
+                            "泛型函数 `{}` 需要 {} 个类型实参，实际 {}",
+                            name,
+                            n,
+                            type_args.len()
+                        )
+                    };
+                    return Err(InferError::Custom(msg, span));
+                }
+                let mut sub = Subst::new();
+                for (i, ht) in type_args.iter().enumerate() {
+                    let t = self.resolve_current_ht(ht);
+                    sub.insert(i as TyVar, t);
+                }
+                // 签名里由 `_` 引入的其余推导变量仍按普通实例化给 fresh。
+                for &v in &s.vars {
+                    if !sub.contains_key(&v) {
+                        let fv = self.fresh_ty();
+                        sub.insert(v, fv);
+                    }
+                }
+                let bounds = self.fn_bounds.get(&name).cloned().unwrap_or_default();
+                for (qv, traits) in bounds {
+                    if let Some(t) = sub.get(&qv).cloned() {
+                        for tr in traits {
+                            self.pending_preds.push((tr, t.clone(), span));
+                        }
+                    }
+                }
+                Ok((Subst::new(), s.ty.apply(&sub)))
+            }
+
             HirExprKind::Closure { params, body } => {
                 let mut env2 = env.clone();
                 let mut param_tys = Vec::new();
@@ -1145,6 +1210,47 @@ impl Inferencer {
             }
 
             HirExprKind::Call { callee, args } => {
+                // 可选链方法调用：`base?.method(args)`，base 为 Option<T>，结果包一层 Option。
+                if let HirExprKind::Field { base, name, safe: true } = &callee.kind {
+                    let (s0, t_base) = self.infer(env, base)?;
+                    let inner = self.fresh_ty();
+                    let base_ty = t_base.apply(&s0);
+                    let option_ty = Ty::App("std::option::Option".into(), vec![inner.clone()]);
+                    let su = unify(&base_ty, &option_ty).map_err(|_| {
+                        InferError::Custom(
+                            format!("`?.` 左侧必须是 Option<T>，实际为 {:?}", base_ty),
+                            span,
+                        )
+                    })?;
+                    let mut sub = compose(&s0, &su);
+                    let inner_ty = inner.apply(&su);
+                    let mut arg_tys = Vec::new();
+                    let mut cur_env = apply_env(env, &sub);
+                    for arg in args {
+                        let (s, t) = self.infer(&cur_env, arg)?;
+                        sub = compose(&sub, &s);
+                        cur_env = apply_env(&cur_env, &s);
+                        arg_tys.push(t.apply(&sub));
+                    }
+                    let receiver_ty = inner_ty.apply(&sub);
+                    let method_ty = self.lookup_field(&receiver_ty, name, span).map_err(|_| {
+                        InferError::BadField {
+                            ty: receiver_ty.clone(),
+                            field: name.clone(),
+                            span,
+                        }
+                    })?;
+                    let result = self.fresh_ty();
+                    let expected = Ty::Fun(arg_tys, Box::new(result.clone()));
+                    let s_fn = unify(&method_ty.apply(&sub), &expected)
+                        .map_err(|e| InferError::Unify(e, span))?;
+                    let total = compose(&sub, &s_fn);
+                    let u = result.apply(&total);
+                    return Ok((
+                        total,
+                        Ty::App("std::option::Option".into(), vec![u]),
+                    ));
+                }
                 let (s1, t_callee) = self.infer(env, callee)?;
                 let env1 = apply_env(env, &s1);
 
@@ -1284,6 +1390,29 @@ impl Inferencer {
             HirExprKind::Field { base, name, safe } => {
                 let (s, t) = self.infer(env, base)?;
                 let base_ty = t.apply(&s);
+                if *safe {
+                    // 可选链字段访问：`base?.field`，base 为 Option<T>，结果 `Option<FieldTy>`。
+                    let inner = self.fresh_ty();
+                    let option_ty = Ty::App("std::option::Option".into(), vec![inner.clone()]);
+                    let su = unify(&base_ty, &option_ty).map_err(|_| {
+                        InferError::Custom(
+                            format!("`?.` 左侧必须是 Option<T>，实际为 {:?}", base_ty),
+                            span,
+                        )
+                    })?;
+                    let inner_ty = inner.apply(&su);
+                    let field_ty = self.lookup_field(&inner_ty, name, span).map_err(|_| {
+                        InferError::BadField {
+                            ty: inner_ty.clone(),
+                            field: name.clone(),
+                            span,
+                        }
+                    })?;
+                    return Ok((
+                        compose(&s, &su),
+                        Ty::App("std::option::Option".into(), vec![field_ty]),
+                    ));
+                }
                 let field_ty = self
                     .lookup_field(&base_ty, name, span)
                     .map_err(|_| InferError::BadField {
@@ -1291,8 +1420,7 @@ impl Inferencer {
                         field: name.clone(),
                         span,
                     })?;
-                let ty = if *safe { Ty::Nullable(Box::new(field_ty)) } else { field_ty };
-                Ok((s, ty))
+                Ok((s, field_ty))
             }
 
             HirExprKind::Index { base, index } => {
@@ -1536,7 +1664,7 @@ impl Inferencer {
             Ty::Constrained(inner, bounds) => {
                 bounds.iter().any(|b| self.trait_implies(b, tr)) || self.satisfies(inner, tr)
             }
-            Ty::Ref(inner) | Ty::Nullable(inner) => self.satisfies(inner, tr),
+            Ty::Ref(inner) => self.satisfies(inner, tr),
             Ty::App(name, args) => {
                 // 先看显式 impl（如 std::iter 为 List<T> 实现的 ToIter），再退回元素级判断
                 if self
@@ -1592,7 +1720,7 @@ impl Inferencer {
                 bounds.iter().any(|b| self.trait_implies(b, "Ord") || self.trait_implies(b, "Num"))
                     || self.satisfies_cmp(inner)
             }
-            Ty::Ref(inner) | Ty::Nullable(inner) => self.satisfies_cmp(inner),
+            Ty::Ref(inner) => self.satisfies_cmp(inner),
             Ty::Con(name) => is_numeric_name(name) || name == "char",
             Ty::App(name, _) => self
                 .user_impls
@@ -1822,6 +1950,12 @@ impl Inferencer {
 
         match op {
             BinOp::Assign => {
+                if let HirExprKind::Field { safe: true, .. } = &lhs.kind {
+                    return Err(InferError::Custom(
+                        "不能给 `?.` 可选链结果赋值".into(),
+                        span,
+                    ));
+                }
                 let su = unify(&a, &b).map_err(|e| InferError::Unify(e, span))?;
                 Ok((compose(&sub, &su), Ty::unit()))
             }
@@ -1860,10 +1994,15 @@ impl Inferencer {
                 Ok((compose(&sub, &compose(&su1, &su2)), Ty::int()))
             }
             BinOp::Coalesce => {
+                // `a ?? b`：a 必须是 Option<T>，b 为 T，结果 T（None 时取 b）。
                 let t = self.fresh_ty();
-                let su1 = unify(&a, &Ty::Nullable(Box::new(t.clone())))
-                    .or_else(|_| unify(&a, &Ty::App("std::option::Option".into(), vec![t.clone()])))
-                    .map_err(|e| InferError::Unify(e, span))?;
+                let opt = Ty::App("std::option::Option".into(), vec![t.clone()]);
+                let su1 = unify(&a, &opt).map_err(|_| {
+                    InferError::Custom(
+                        format!("`??` 左侧必须是 Option<T>，实际为 {:?}", a),
+                        span,
+                    )
+                })?;
                 let su2 = unify(&b.apply(&su1), &t.apply(&su1))
                     .map_err(|e| InferError::Unify(e, span))?;
                 Ok((compose(&sub, &compose(&su1, &su2)), t.apply(&su2)))
@@ -1877,16 +2016,62 @@ impl Inferencer {
         }
     }
 
-    /// `expr?`：从 `Result<T, E>` / `Option<T>` 中取出 T。
+    /// `expr?`：从 `Result<T, E>` / `Option<T>` 中取出 T，并校验外层函数返回类型：
+    /// - Option 上的 `?` 要求外层返回 `Option<_>`；
+    /// - Result 上的 `?` 要求外层返回 `Result<_, E>`（错误类型必须一致）。
     fn infer_try(&mut self, sub: Subst, t: Ty, span: Span) -> IResult<(Subst, Ty)> {
         let a = self.fresh_ty();
         let e = self.fresh_ty();
-        let result = Ty::App("std::result::Result".into(), vec![a.clone(), e]);
+        let result = Ty::App("std::result::Result".into(), vec![a.clone(), e.clone()]);
         let option = Ty::App("std::option::Option".into(), vec![a.clone()]);
-        let su = unify(&t, &result)
-            .or_else(|_| unify(&t, &option))
-            .map_err(|err| InferError::Unify(err, span))?;
-        Ok((compose(&sub, &su), a.apply(&su)))
+        let t_sub = t.apply(&sub);
+        let (su, is_result) = match unify(&t_sub, &result) {
+            Ok(su) => (su, true),
+            Err(_) => match unify(&t_sub, &option) {
+                Ok(su) => (su, false),
+                Err(_) => {
+                    return Err(InferError::Custom(
+                        format!(
+                            "`?` 只能用于 Result<T, E> 或 Option<T>，实际类型为 {:?}",
+                            t_sub
+                        ),
+                        span,
+                    ))
+                }
+            },
+        };
+        let total = compose(&sub, &su);
+        let ret = self
+            .current_ret
+            .clone()
+            .ok_or_else(|| InferError::Custom("`?` 只能出现在函数体内".into(), span))?;
+        let ret_sub = ret.apply(&total);
+        let ret_ok = self.fresh_ty();
+        let (expected, kind_name, detail) = if is_result {
+            let err_ty = e.apply(&total);
+            (
+                Ty::App("std::result::Result".into(), vec![ret_ok, err_ty.clone()]),
+                "Result",
+                format!("错误类型 {:?}", err_ty),
+            )
+        } else {
+            (
+                Ty::App("std::option::Option".into(), vec![ret_ok]),
+                "Option",
+                "Option".to_string(),
+            )
+        };
+        let s_ret = unify(&ret_sub, &expected).map_err(|_| {
+            InferError::Custom(
+                format!(
+                    "`?` 用于 {} 时要求外层函数返回 {}（{}），实际返回 {:?}",
+                    kind_name, kind_name, detail, ret_sub
+                ),
+                span,
+            )
+        })?;
+        let final_sub = compose(&total, &s_ret);
+        Ok((final_sub.clone(), a.apply(&final_sub)))
     }
 
     /// 查找字段/方法类型：结构体字段、impl 方法派发、trait 默认方法、内建方法。
@@ -2132,10 +2317,10 @@ impl Inferencer {
     }
 }
 
-/// 去掉 `&` / `T?` 外壳。
+/// 去掉 `&` 外壳。
 fn strip_refs(ty: &Ty) -> Ty {
     match ty {
-        Ty::Ref(inner) | Ty::Nullable(inner) => strip_refs(inner),
+        Ty::Ref(inner) => strip_refs(inner),
         other => other.clone(),
     }
 }
@@ -2259,7 +2444,6 @@ fn resolve_hty(t: &HType, vars: &HashMap<String, Ty>) -> Ty {
         HType::Ptr { mutable, inner } => {
             Ty::Ptr(Box::new(resolve_hty(inner, vars)), *mutable)
         }
-        HType::Nullable(inner) => Ty::Nullable(Box::new(resolve_hty(inner, vars))),
         HType::Tuple(elems) => Ty::Tuple(elems.iter().map(|e| resolve_hty(e, vars)).collect()),
         HType::Slice(inner) => Ty::App("List".into(), vec![resolve_hty(inner, vars)]),
         HType::Array(inner) => Ty::App("List".into(), vec![resolve_hty(inner, vars)]),

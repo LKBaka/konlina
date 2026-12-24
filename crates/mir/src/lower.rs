@@ -140,7 +140,6 @@ fn strip_constrained(ty: &Ty) -> Ty {
         ),
         Ty::Ref(inner) => Ty::Ref(Box::new(strip_constrained(inner))),
         Ty::Ptr(inner, m) => Ty::Ptr(Box::new(strip_constrained(inner)), *m),
-        Ty::Nullable(inner) => Ty::Nullable(Box::new(strip_constrained(inner))),
         other => other.clone(),
     }
 }
@@ -148,7 +147,7 @@ fn strip_constrained(ty: &Ty) -> Ty {
 /// 去掉 `&` / `T?` / 约束外壳。
 fn strip_refs_ty(ty: &Ty) -> &Ty {
     match ty {
-        Ty::Ref(inner) | Ty::Nullable(inner) | Ty::Constrained(inner, _) => strip_refs_ty(inner),
+        Ty::Ref(inner) | Ty::Constrained(inner, _) => strip_refs_ty(inner),
         other => other,
     }
 }
@@ -538,7 +537,6 @@ impl<'a> ModuleCtx<'a> {
                 // 复合引用就是对象指针本身；标量引用（目前仅来自按引用捕获的 cell）为机器指针。
                 if is_composite_mir(m) { Ok(m) } else { Ok(MirTy::I64) }
             }
-            Ty::Nullable(_) => Err(err("代码生成暂不支持可空类型 `T?`", span)),
             Ty::Con(name) => self.con_mir_ty(name, span),
             Ty::App(name, _args) => match name.as_str() {
                 "List" => Ok(MirTy::List),
@@ -595,7 +593,6 @@ impl<'a> ModuleCtx<'a> {
                 Box::new(self.resolve_htype(inner, vars)),
                 *mutable,
             ),
-            HType::Nullable(inner) => Ty::Nullable(Box::new(self.resolve_htype(inner, vars))),
             HType::Tuple(elems) => {
                 Ty::Tuple(elems.iter().map(|e| self.resolve_htype(e, vars)).collect())
             }
@@ -684,9 +681,6 @@ impl<'a> ModuleCtx<'a> {
                 Box::new(self.resolve_projections(inner, gen_names, gen_args, bounds)),
                 *m,
             ),
-            Ty::Nullable(inner) => Ty::Nullable(Box::new(
-                self.resolve_projections(inner, gen_names, gen_args, bounds),
-            )),
             Ty::Constrained(inner, b) => Ty::Constrained(
                 Box::new(self.resolve_projections(inner, gen_names, gen_args, bounds)),
                 b.clone(),
@@ -1199,12 +1193,62 @@ impl<'a> FnLower<'a> {
                             span,
                         ));
                     }
-                    return self.make_named_fn_value(&key, path, span);
+                    let orig = self
+                        .ctx
+                        .checked_by_name
+                        .get(&key)
+                        .copied()
+                        .ok_or_else(|| err(format!("具名函数 `{}` 缺少类型检查结果", key), span))?;
+                    let ret_ty = orig.ret.clone();
+                    return self.make_named_fn_value(&key, path, ret_ty, span);
                 }
                 Err(err(
                     format!("代码生成暂不支持把全局符号 `{}` 当作值使用", key),
                     span,
                 ))
+            }
+
+            HirExprKind::GenericFn { target, type_args } => {
+                // 显式类型实参的泛型函数值：`max::<i32>`。先按当前实例解析实参并单态化，
+                // 再把生成的实例包装成与闭包统一调用约定的函数值。
+                let path = match target {
+                    Resolved::Global(p) => p.clone(),
+                    _ => {
+                        return Err(err("代码生成暂不支持该形式的泛型函数引用", span))
+                    }
+                };
+                let name = path.join("::");
+                let vars: HashMap<String, Ty> = self
+                    .owner_generics
+                    .iter()
+                    .enumerate()
+                    .map(|(i, g)| {
+                        let t = match &self.generic_args {
+                            Some(args) => {
+                                args.get(i).cloned().unwrap_or(Ty::Rigid(i as u32))
+                            }
+                            None => Ty::Rigid(i as u32),
+                        };
+                        (g.clone(), t)
+                    })
+                    .collect();
+                let targs: Vec<Ty> = type_args
+                    .iter()
+                    .map(|ht| self.ctx.resolve_htype(ht, &vars))
+                    .collect();
+                let (inst_name, _sig) = self.ctx.ensure_instance(&name, targs, span)?;
+                let fty = self.expr_ty(e)?;
+                let ret_ty = match strip_refs_ty(&fty) {
+                    Ty::Fun(_, r) => (**r).clone(),
+                    other => {
+                        return Err(err(
+                            format!("内部错误：泛型函数值类型不是函数类型：{:?}", other),
+                            span,
+                        ))
+                    }
+                };
+                let inst_path = vec![inst_name.clone()];
+                self.make_named_fn_value(&inst_name, &inst_path, ret_ty, span)
             }
 
             HirExprKind::Var(Resolved::External(path)) => Err(err(
@@ -1871,7 +1915,7 @@ impl<'a> FnLower<'a> {
                 let ptr_ty = self.expr_ty(inner)?;
                 // 只剥 `T?` / 约束外壳；不能剥 `&`（解引用赋值需区分引用与值）。
                 let mut bare = &ptr_ty;
-                while let Ty::Nullable(inner) | Ty::Constrained(inner, _) = bare {
+                while let Ty::Constrained(inner, _) = bare {
                     bare = inner;
                 }
                 let bare = bare.clone();
@@ -2075,7 +2119,7 @@ impl<'a> FnLower<'a> {
                 // 复合类型的 `&T` 机器层就是对象指针本身，解引用是恒等操作（不能按头字段加载）。
                 let ity = self.expr_ty(inner)?;
                 let mut bare = &ity;
-                while let Ty::Nullable(inner) | Ty::Constrained(inner, _) = bare {
+                while let Ty::Constrained(inner, _) = bare {
                     bare = inner;
                 }
                 match bare.clone() {
@@ -2370,15 +2414,12 @@ impl<'a> FnLower<'a> {
         &mut self,
         key: &str,
         path: &[String],
+        ret_ty: Ty,
         span: Span,
     ) -> MResult<MirOperand> {
         let sig = self.ctx.lookup_sig(key).ok_or_else(|| {
             err(format!("具名函数 `{}` 缺少调用签名", key), span)
         })?;
-        let orig = self.ctx.checked_by_name.get(key).copied().ok_or_else(|| {
-            err(format!("具名函数 `{}` 缺少类型检查结果", key), span)
-        })?;
-        let ret_ty = orig.ret.clone();
         let thunk = format!("__fnval__{}", key);
         if !self.ctx.extra_hir.borrow().contains_key(&thunk) {
             let mut hir_params = vec![Bind::new(0, "__env".to_string(), span)];
@@ -3194,6 +3235,7 @@ fn scan_boxed_in(e: &HirExpr, bound: &mut HashSet<u32>, out: &mut HashSet<u32>) 
     match &e.kind {
         HirExprKind::Lit(_)
         | HirExprKind::Var(_)
+        | HirExprKind::GenericFn { .. }
         | HirExprKind::Break
         | HirExprKind::Continue
         | HirExprKind::Error => {}
@@ -3282,6 +3324,7 @@ fn collect_written_binds(e: &HirExpr, out: &mut HashSet<u32>) {
     match &e.kind {
         HirExprKind::Lit(_)
         | HirExprKind::Var(_)
+        | HirExprKind::GenericFn { .. }
         | HirExprKind::Break
         | HirExprKind::Continue
         | HirExprKind::Error => {}
@@ -3372,6 +3415,7 @@ fn collect_assign_root(e: &HirExpr, out: &mut HashSet<u32>) {
 fn collect_free_binds(body: &HirExpr, bound: &mut HashSet<u32>, out: &mut Vec<u32>) {
     match &body.kind {
         HirExprKind::Lit(_)
+        | HirExprKind::GenericFn { .. }
         | HirExprKind::Break
         | HirExprKind::Continue
         | HirExprKind::Error => {}
@@ -3461,6 +3505,7 @@ fn collect_borrowed(e: &HirExpr, out: &mut HashSet<u32>) {
     match &e.kind {
         HirExprKind::Lit(_)
         | HirExprKind::Var(_)
+        | HirExprKind::GenericFn { .. }
         | HirExprKind::Break
         | HirExprKind::Continue
         | HirExprKind::Error => {}
@@ -3668,7 +3713,6 @@ fn subst_rigid(ty: &Ty, args: &[Ty]) -> Ty {
         ),
         Ty::Ref(inner) => Ty::Ref(Box::new(subst_rigid(inner, args))),
         Ty::Ptr(inner, m) => Ty::Ptr(Box::new(subst_rigid(inner, args)), *m),
-        Ty::Nullable(inner) => Ty::Nullable(Box::new(subst_rigid(inner, args))),
         Ty::Constrained(inner, bounds) => {
             Ty::Constrained(Box::new(subst_rigid(inner, args)), bounds.clone())
         }
@@ -3714,14 +3758,20 @@ fn mangle_ty(ty: &Ty, span: Span) -> MResult<String> {
         }
         Ty::Ref(inner) => format!("ref_{}", mangle_ty(inner, span)?),
         Ty::Ptr(inner, m) => format!("ptr{}_{}", if *m { "m" } else { "c" }, mangle_ty(inner, span)?),
-        Ty::Nullable(inner) => format!("opt_{}", mangle_ty(inner, span)?),
         Ty::Constrained(inner, _) => mangle_ty(inner, span)?,
         Ty::Never => "never".to_string(),
         Ty::Rigid(_) | Ty::Var(_) => {
             return Err(err("无法单态化：存在未具体化的类型变量或泛型参数", span))
         }
-        Ty::Fun(..) => {
-            return Err(err("代码生成暂不支持以函数类型作为泛型实参", span))
+        Ty::Fun(ps, r) => {
+            let mut out = "fn".to_string();
+            for p in ps {
+                out.push('_');
+                out.push_str(&mangle_ty(p, span)?);
+            }
+            out.push_str("_to_");
+            out.push_str(&mangle_ty(r, span)?);
+            out
         }
         Ty::Error => return Err(err("无法单态化：类型推导失败的类型", span)),
     })
@@ -3825,10 +3875,6 @@ fn bind_htype(
         },
         HType::Ptr { inner, .. } => match actual {
             Ty::Ptr(t, _) => bind_htype(inner, t, generics, out),
-            other => bind_htype(inner, other, generics, out),
-        },
-        HType::Nullable(inner) => match actual {
-            Ty::Nullable(t) => bind_htype(inner, t, generics, out),
             other => bind_htype(inner, other, generics, out),
         },
         HType::Tuple(es) => {

@@ -36,8 +36,8 @@ fn annotate_expr(
         e.ty = Some(t.clone());
     }
     match &mut e.kind {
-        HirExprKind::Lit(_) | HirExprKind::Var(_) | HirExprKind::Break | HirExprKind::Continue
-        | HirExprKind::Error => {}
+        HirExprKind::Lit(_) | HirExprKind::Var(_) | HirExprKind::GenericFn { .. }
+        | HirExprKind::Break | HirExprKind::Continue | HirExprKind::Error => {}
         HirExprKind::Call { callee, args } => {
             annotate_expr(callee, expr_types, bind_types);
             for a in args {

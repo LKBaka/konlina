@@ -42,7 +42,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 
 ## 二、语义层（konlina-typeck）
 
-- [~] AST → HIR：唯一 BindId/ExprId、名字解析、let 折叠、if-let/while-let 降级；`for` 降级目前只是占位（丢弃 iter，仅包一层 `Loop`，绑定未进 infer，通配形式会静默编译成死循环）
+- [x] AST → HIR：唯一 BindId/ExprId、名字解析、let 折叠、if-let/while-let 降级；`for` 降级为基于 `ToIter::to_iter` + `Iterator::next` 的 `let __iter_n_it` 折叠绑定 + `loop { match ... }`；`a..b`/`a..=b` 降级为 `std::iter::range`/`range_inclusive`
 - [x] 算法 W：字面量、变量实例化、let 泛化、闭包、调用、if/match、二元/一元、字段/方法链
 - [x] `Never` 底部类型；return/break/continue 建模；分支 join
 - [x] 模式类型检查：按 scrutinee 校验变体/字段/元数，绑定赋真实类型
@@ -52,6 +52,12 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - [x] 未绑定全局符号由宽容改严格：降级期用 `ModuleTable` 解析；单段未绑定报错、已知模块成员缺失报错、未知根多段路径归为 `Resolved::External`
 - [x] 模式穷尽性检查（exhaustiveness）与不可达臂警告（Maranget 矩阵算法；缺失模式见证、守卫不覆盖、警告随 `CheckedProgram.warnings` 输出）
 - [x] trait 进阶：supertrait 校验与边界蕴含、关联类型声明/绑定/投影、where 子句、方法签名一致性、默认方法、impl/默认方法派发（含泛型边界方法）
+- [ ] trait 一致性补齐（P2）：
+  - [ ] overlap 规则：泛型 impl 重叠检测（如 `impl<T> Foo for T` 与 `impl Foo for i32`）及关联类型绑定冲突检测（当前只拦同目标重复 impl）
+  - [ ] orphan 规则：禁止为外部类型实现外部 trait（当前仅按程序内声明校验）
+  - [ ] 关联类型默认值：trait 侧 `type Item = ...;` 默认绑定，impl 可省略 `type Item`
+  - [ ] 标量类型的 `&Self` 接收者（当前标量 trait 方法需写成按值 `self: Self`）
+  - [ ] trait object：`dyn Trait` 语法、`Ty::Dyn`、vtable 与动态派发（改动大，单独立项）
 - [x] 数值运算约束：算术要求 `Num`、排序比较要求可比较（数值/char 或 `Ord/Num` 边界）、相等要求 `Eq`；未约束泛型运算报错
 - [x] 类型注解回填到 HIR/ExprId：`check_annotated` 写入 `HirExpr.ty` / `Bind.ty`；`CheckedProgram` 保留 `expr_types`/`bind_types` 映射
 - [x] 泛型函数体的签名推导校验：`Ty::Rigid`（skolem）检查泛型体，禁止把类型参数特化为具体类型
@@ -67,8 +73,8 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - [x] struct/enum/List/元组与 `&T` 引用语义的 MIR 降级：结构体/具名变体/元组/List 字面量构造、字段读、字段写（值语义 CoW / 引用直写、含嵌套字段逐级 CoW）、List 下标读写、枚举 tag 与嵌套模式解构、泛型结构体/枚举字段按表达式具体类型解析、元组模式解析
 - [x] 泛型函数单态化：调用点按实参/返回类型反推类型实参，按需生成 `name__mono__<类型>` 实例（签名 + 体递归降级，缓存签名防递归/互递归死循环）；泛型体类型标注按 `Rigid(i)` 替换具体类型；支持泛型结构体字段、泛型方法、跨实例调用（`twice<T>` 内部 `id(id(x))`）
 - [x] 闭包与函数值：闭包降级为 `{owner}__closure__{exprId}`，env 走 `konlina_rt_raw_alloc_traced`；`MirTy::Fn` / `FuncAddr` / `CallIndirect`；支持按值捕获、按引用/可变捕获（GC 单槽 cell 共享）、闭包作参数/结构体字段/泛型闭包
-- [ ] 泛型函数直接作为值引用：`let f = max::<i32>;`。当前 parser 表达式层没有 turbofish，typeck 也不从期望类型反推实例；MIR 侧可复用闭包值（`ensure_instance` + `make_closure_value`）
-- [ ] `?` / `??` / `?.` 与 `Result`/`Option` 的代码生成。typeck 已有 `Try`/coalesce/安全字段形状，但 `infer_try` 不校验外层返回类型（`fn f() -> i32 { get()? }` 会通过检查）；`?.` 产出 `Ty::Nullable`，而 `T?` 在 MIR/codegen 未实现——落地前需定 `T?` 是否归一为 `Option<T>`
+- [x] 泛型函数直接作为值引用与 turbofish：`let f = max::<i32>;`、`m::pick2::<i32>`、`id::<fn(i32,i32)->i32>(max::<i32>)`。parser 表达式路径支持 `::<T, ...>`；HIR `GenericFn`；typeck 按显式实参实例化并校验数量/约束；MIR 走 `ensure_instance` + 命名函数值 thunk；`mangle_ty` 支持 `Ty::Fun`
+- [x] `?` / `??` / `?.` 与 `Result`/`Option` 的代码生成：`T?` 归一为 `std::option::Option<T>`（移除 `Ty::Nullable`）；`?.` 为 Option 可选链（字段/方法，结果包 `Option`）；`??` 仅接受 `Option<T>`；`infer_try` 校验外层返回类型与 Result 错误类型（`fn f() -> i32 { get()? }` 已拒绝）；类型检查后 HIR 脱糖为 `match`/`return`/枚举构造
 - [ ] 调用约定与 GC 根报告：栈映射（stack map）让 GC 能找到活跃指针
 - [ ] 性能敏感模块预留 LLVM 后端接口（后续）
 
@@ -110,12 +116,13 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 
 > 2026-12-22 更新：闭包/函数值、独立链接、裸指针/Bytes/Vec/String、Option/Result 迁 std 均已完成（见文末进度记录与 git log）。
 
-1. **修 `for-in`（正确性 bug 优先）**：当前 `for` 是占位降级，`for _ in 0..3 { ... }` 会静默编译成死循环，`for i in ...` 报 `unbound local`；同时 `0..n` 区间表达式被标成 `List<int>` 占位、MIR 拒绝。建议先按具体类型固有 `next()` 降级为 `let it = iter; loop { match it.next() { Some(pat) => body, None => break } }`，再上 `std::iter` 迭代器协议（trait + 关联类型）
-2. **`?` / `??` / `?.`**：先补 typeck 返回类型/错误类型校验（小而急），再定 `T?` 归一 `Option<T>`，最后在 MIR 展开分支与提前返回（`?` 失败可直接返回原枚举值，布局兼容）
-3. **泛型函数值 / turbofish**：parser 表达式层加类型实参，typeck 实例化，MIR 接 `make_closure_value`；顺带放开 `Ty::Fun` 作为泛型实参的 mangle 限制，为 std 高阶函数铺路
-4. **精确 GC**：把保守栈扫描换成精确栈映射 + 分代 + 引用计数型 CoW（当前写点一律克隆）——大工程，建议语言特性稳定后再动
-5. **运行时/std 补全**：复合类型打印、`List.map/sum`（按分层原则应在 std 实现）、边界检查、格式化输出
-6. 工具链：`konfmt`、LSP、CI
+> 2026-12-24 更新：`for-in` + 区间表达式、`?`/`??`/`?.` 接通 std Option/Result、泛型函数值/turbofish 均已完成并提交（见文末进度记录）。
+
+1. **trait 一致性补齐（P2）**：overlap / orphan 规则、关联类型默认值、标量 `&Self` 接收者、`dyn Trait`（见语义层 todo 清单）
+2. **std 高阶函数与真实模块**：`std::iter` 的 `map/filter/take/zip` 等适配器（依赖闭包泛型 + turbofish 已就绪）、`std::json` / `std::config` 真实实现
+3. **精确 GC**：把保守栈扫描换成精确栈映射 + 分代 + 引用计数型 CoW（当前写点一律克隆）——大工程，建议语言特性稳定后再动
+4. **运行时/std 补全**：复合类型打印、`List.map/sum`（按分层原则应在 std 实现）、边界检查、格式化输出
+5. 工具链：`konfmt`、LSP、CI
 
 ## 2026-12-22 状态同步
 

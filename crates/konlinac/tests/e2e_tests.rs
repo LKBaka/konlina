@@ -1428,3 +1428,125 @@ fn main() -> i32 {
     assert_eq!(out, "60 3 3 7 2 4 0:0 1:10 \n");
     assert_eq!(code, 0);
 }
+
+#[test]
+fn try_coalesce_and_safe_chain_use_std_option_and_result() {
+    let src = r#"
+use std::error::{new as error, Error};
+
+fn get(x: i32) -> Option<i32> {
+    if x > 0 { Some(x) } else { None }
+}
+fn twice(x: i32) -> Option<i32> {
+    let v = get(x)?;
+    Some(v * 2)
+}
+fn maybe_neg(x: i32) -> Option<i32> {
+    let v = get(x)?;
+    if v > 2 { None } else { Some(v + 10) }
+}
+fn may_fail(x: i32) -> Result<i32, Error> {
+    if x > 0 { Ok(x) } else { Err(error("neg")) }
+}
+fn caller(x: i32) -> Result<i32, Error> {
+    let v = may_fail(x)?;
+    let w = may_fail(v + 1)?;
+    Ok(w * 10)
+}
+fn bump() -> i32 {
+    print("!");
+    9
+}
+struct Pt { x: i32 }
+impl Pt {
+    fn sum(self: &Pt, k: i32) -> i32 { self.x + k }
+}
+fn maybe_pt(b: bool) -> Option<Pt> {
+    if b { Some(Pt { x: 5 }) } else { None }
+}
+fn maybe_double(x: i32) -> i32? {
+    if x > 0 { Some(x * 2) } else { None }
+}
+fn main() -> i32 {
+    match twice(3) { Some(v) => print(v), None => print(0) }
+    print(" ");
+    match twice(-1) { Some(v) => print(v), None => print(-1) }
+    print(" ");
+    match maybe_neg(1) { Some(v) => print(v), None => print(-9) }
+    print(" ");
+    match maybe_neg(5) { Some(v) => print(v), None => print(-9) }
+    print(" ");
+    match caller(2) { Ok(v) => print(v), Err(e) => print(e.message) }
+    print(" ");
+    match caller(-1) { Ok(v) => print(v), Err(e) => print(e.message) }
+    print(" ");
+    print(get(7) ?? 0); print(" ");
+    print(get(0) ?? 42); print(" ");
+    print(Some(1) ?? bump()); print(" ");
+    print(maybe_pt(true)?.x ?? 0); print(" ");
+    print(maybe_pt(false)?.x ?? 9); print(" ");
+    print(maybe_pt(true)?.sum(3) ?? -1); print(" ");
+    print(maybe_pt(false)?.sum(bump()) ?? -1); print(" ");
+    print(maybe_double(4) ?? -5); print(" ");
+    print(maybe_double(-4) ?? -5);
+    print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("tryopt", src);
+    assert_eq!(out, "6 -1 11 -9 30 neg 7 42 1 5 9 8 -1 8 -5\n");
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn question_mark_alone_injects_std() {
+    // 源码里没有 Option/Some/None 字样，仅靠 `?` / `??` / `?.` 也应自动引入 std。
+    let src = r#"
+struct Pt { x: i32 }
+fn pick(p: Pt?) -> i32 {
+    p?.x ?? 0
+}
+fn main() -> i32 {
+    print(pick(Some(Pt { x: 7 })));
+    print(" ");
+    print(pick(None));
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("qstd", src);
+    assert_eq!(out, "7 0");
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn generic_function_values_and_turbofish() {
+    let src = r#"
+fn max<T: Ord>(a: T, b: T) -> T {
+    if a >= b { return a; } else { return b; }
+}
+fn id<T>(x: T) -> T { x }
+fn pick<T: Ord>(a: T, b: T) -> T {
+    let f = max::<T>;
+    f(a, b)
+}
+mod m {
+    pub fn pick2<T: Ord>(a: T, b: T) -> T {
+        if a <= b { return a; } else { return b; }
+    }
+}
+fn main() -> i32 {
+    let f = max::<i32>;
+    print(f(3, 9)); print(" ");
+    print(pick(8, 3)); print(" ");
+    print(m::pick2::<i32>(9, 4)); print(" ");
+    // 函数类型作为泛型实参（`Ty::Fun` 单态化 mangle）
+    let g = id::<fn(i32, i32) -> i32>(max::<i32>);
+    print(g(2, 5)); print(" ");
+    print(max::<i32>(1, 2)); print(" ");
+    0
+}
+"#;
+    let (code, out) = build_and_run("genfnval", src);
+    assert_eq!(out, "9 8 4 5 2 ");
+    assert_eq!(code, 0);
+}

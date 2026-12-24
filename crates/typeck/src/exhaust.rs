@@ -77,7 +77,7 @@ fn convert_pat(pat: &HirPat, ty: &Ty, ctors_of: &dyn Fn(&Ty) -> Option<Vec<CtorI
         HirPatKind::Wildcard | HirPatKind::Bind(_) => vec![Pat::Wild],
         HirPatKind::Lit(lit) => vec![Pat::Ctor { key: lit_key(lit), args: Vec::new() }],
         HirPatKind::Ref(inner) => match ty {
-            Ty::Ref(elem) | Ty::Nullable(elem) => convert_pat(inner, elem, ctors_of),
+            Ty::Ref(elem) => convert_pat(inner, elem, ctors_of),
             _ => convert_pat(inner, ty, ctors_of),
         },
         HirPatKind::Or(ps) => ps.iter().flat_map(|p| convert_pat(p, ty, ctors_of)).collect(),

@@ -11,6 +11,7 @@
 //! - `annotate`：最终类型回填 HIR 节点
 
 mod annotate;
+mod desugar;
 mod exhaust;
 mod hir;
 mod infer;

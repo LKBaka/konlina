@@ -100,3 +100,25 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 - `syntax/module.rs`：`tokens_need_std` 对 `For` / `..` / `..=` 触发自动注入 std（for-in 与区间依赖 `std::iter`）。
 - `typeck/infer.rs`：`satisfies` 的 `Ty::App` 分支先查显式 `user_impls`（如 `impl<T> ToIter for List<T>`），再退回 `List`/enum 的元素级判断，修复泛型 `for-in` 中 `List<T>` 不满足 `ToIter` 约束的问题。
 - 测试：`e2e::for_in_desugars_via_to_iter_and_next`、`e2e::for_in_over_vec_and_generic_to_iter`；全量回归通过，无警告。
+
+## 2026-12-24 续：`?` / `??` / `?.` 接通 std Option/Result + 泛型函数值/turbofish
+
+### `?` / `??` / `?.`（移除 `Ty::Nullable`，`T?` 归一 `Option<T>`）
+- `syntax/module.rs`：`tokens_need_std` 对 `?` / `??` / `?.` 自动注入 std（仅用这些符号也无需显式 `std::`）。
+- 类型层：删除 `HType::Nullable` / `Ty::Nullable`；`Type::Nullable` 在 `typeck/lower.rs` 直接降级为 `HType::Named{path:["std","option","Option"], args:[inner]}`。
+- typeck 推导：
+  - `?.` 要求左侧为 `Option<T>`，字段访问结果为 `Option<FieldTy>`；`base?.method(args)` 结果为 `Option<Ret>`（参数在 Some 分支求值，None 时短路）；禁止对 `?.` 结果赋值。
+  - `??` 仅接受 `Option<T>`，结果为 `T`。
+  - `infer_try` 补校验（修复 `fn f() -> i32 { get()? }` 漏洞）：Option 的 `?` 要求外层返回 `Option<_>`；Result 的 `?` 要求外层返回 `Result<_, E>` 且错误类型一致。
+- 新增 `crates/typeck/src/desugar.rs`（`check_annotated` 类型检查后调用）：把 `?`/`??`/`?.` 展开为基于 std Option/Result 的 `match`/`return`/枚举构造，复用 MIR 现有 match 降级，MIR 无需为糖单独写分支。临时 BindId 全局递增，跨函数不冲突。
+- 同步修正：`examples/tour.kon` 原先在 `main() -> i32` 里用 `std::config::load()?`（正是被堵上的漏洞）；`semantic_tests::external_library_paths_are_accepted` 补 `use std::error::Error;`（原来错误类型实际是未解析的 `App("Error")`）。
+- 测试：e2e `try_coalesce_and_safe_chain_use_std_option_and_result`、`question_mark_alone_injects_std`；semantic `try_requires_matching_enclosing_return_type`、`safe_chain_and_coalesce_require_option_and_try_aliases_option`。
+
+### 泛型函数值 / turbofish
+- `syntax/ast.rs` + `parser.rs`：表达式路径支持 `path::<T, ...>`（`ExprKind::GenericPath`）。
+- `typeck/hir.rs` + `lower.rs`：`HirExprKind::GenericFn { target, type_args }`；`LowerCtx` 增加 `current_generics`，表达式中的 turbofish 与 `as` 类型注解按当前泛型环境解析（`T` → `HType::Var`）。
+- `typeck/infer.rs`：按显式类型实参实例化全局函数 scheme，校验类型实参个数（非泛型函数带实参报错）并登记 trait 约束（`max::<NoOrd>` 报不满足 `Ord`）；泛型体内 `max::<T>` 解析为 `Rigid(i)`。
+- `mir/lower.rs`：`GenericFn` 按当前实例替换泛型实参 → `ensure_instance` 单态化 → `make_named_fn_value` 包装为统一调用约定函数值；`make_named_fn_value` 改为接收返回类型（兼容实例名）；`mangle_ty` 支持 `Ty::Fun`（`fn_<p>_to_<r>`），函数类型可作泛型实参。
+- 测试：e2e `generic_function_values_and_turbofish`（含 `id::<fn(i32,i32)->i32>(max::<i32>)`、模块路径 turbofish、泛型体内 `max::<T>`）；semantic `turbofish_validates_generic_arity_and_bounds`。
+- 全量：146 项测试通过，`cargo check --workspace --all-targets` 无代码警告。
+- `todo.md`：已把 trait 一致性补齐（P2：overlap/orphan、关联类型默认值、标量 `&Self`、`dyn Trait`）列为 todo，并同步本轮完成项。

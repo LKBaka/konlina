@@ -77,6 +77,7 @@ fn std_capabilities_are_not_builtin_globals() {
 fn external_library_paths_are_accepted() {
     let src = r#"
 use std::json::Json;
+use std::error::Error;
 fn load(text: String) -> Result<Json, Error> {
     let parsed = Json::parse(text)?;
     Ok(parsed)
@@ -556,4 +557,86 @@ fn generic_to_iter_associates_iterator_bound() {
          fn main() -> i32 { 0 }",
     );
     assert!(msg.contains("不满足约束"), "{}", msg);
+}
+
+// ======================================================================
+// `?` / `??` / `?.` 与 std Option / Result
+// ======================================================================
+
+#[test]
+fn try_requires_matching_enclosing_return_type() {
+    // 曾经的漏洞：`fn f() -> i32 { get()? }` 能通过类型检查。
+    let msg = check_err("fn get() -> Option<i32> { Some(1) }\nfn f() -> i32 { get()? }");
+    assert!(msg.contains("`?` 用于 Option"), "{}", msg);
+
+    let msg = check_err(
+        "use std::error::Error;\nfn may() -> Result<i32, Error> { Ok(1) }\nfn f() -> Option<i32> { let v = may()?; Some(v) }",
+    );
+    assert!(msg.contains("`?` 用于 Result"), "{}", msg);
+
+    let msg = check_err(
+        "use std::error::Error;\nfn may() -> Result<i32, Error> { Ok(1) }\nfn f() -> Result<i32, String> { let v = may()?; Ok(v) }",
+    );
+    assert!(msg.contains("错误类型"), "{}", msg);
+
+    // 正确用法
+    checked_ok(
+        "use std::error::Error;\nfn may() -> Result<i32, Error> { Ok(1) }\nfn f() -> Result<i32, Error> { let v = may()?; Ok(v + 1) }",
+    );
+    checked_ok("fn get() -> Option<i32> { Some(1) }\nfn f() -> Option<i32> { let v = get()?; Some(v + 1) }");
+}
+
+#[test]
+fn safe_chain_and_coalesce_require_option_and_try_aliases_option() {
+    let msg = check_err("struct P { x: i32 }\nfn f(p: P) -> i32 { p?.x ?? 0 }");
+    assert!(msg.contains("`?.` 左侧必须是 Option<T>"), "{}", msg);
+
+    let msg = check_err("fn f(x: i32) -> i32 { x ?? 0 }");
+    assert!(msg.contains("`??` 左侧必须是 Option<T>"), "{}", msg);
+
+    let msg = check_err("struct P { x: i32 }\nfn f(p: Option<P>) -> i32 { p?.x = 1; 0 }");
+    assert!(msg.contains("不能给 `?.`"), "{}", msg);
+
+    // `T?` 在 HIR 层直接归一为 `std::option::Option<T>`，不存在独立的可空类型。
+    let hir = lower_ok("fn f(x: i32?) -> i32? { x }");
+    let f = hir
+        .items
+        .iter()
+        .find_map(|it| match it {
+            HirItem::Function(f) if f.name == "f" => Some(f),
+            _ => None,
+        })
+        .unwrap();
+    let expect = konlina_typeck::HType::Named {
+        path: vec!["std".into(), "option".into(), "Option".into()],
+        args: vec![konlina_typeck::HType::Named {
+            path: vec!["i32".into()],
+            args: vec![],
+        }],
+    };
+    assert_eq!(f.param_types[0], expect);
+    assert_eq!(f.ret.as_ref().unwrap(), &expect);
+}
+
+#[test]
+fn turbofish_validates_generic_arity_and_bounds() {
+    let msg = check_err("fn add(a: i32, b: i32) -> i32 { a + b }\nfn main() { let f = add::<i32>; }");
+    assert!(msg.contains("不是泛型函数"), "{}", msg);
+
+    let msg = check_err(
+        "fn max<T: Ord>(a: T, b: T) -> T { a }\nfn main() { let f = max::<i32, i32>; }",
+    );
+    assert!(msg.contains("需要 1 个类型实参"), "{}", msg);
+
+    let msg = check_err(
+        "struct NoOrd { x: i32 }\nfn max<T: Ord>(a: T, b: T) -> T { a }\nfn main() { let f = max::<NoOrd>; }",
+    );
+    assert!(msg.contains("不满足约束 `Ord`"), "{}", msg);
+
+    let msg = check_err("fn main() { let f = nope::<i32>; }");
+    assert!(msg.contains("未绑定标识符 `nope`"), "{}", msg);
+
+    checked_ok(
+        "fn max<T: Ord>(a: T, b: T) -> T { a }\nfn main() { let f = max::<i32>; let x = f(1, 2); }",
+    );
 }

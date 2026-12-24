@@ -31,7 +31,6 @@ pub enum HType {
     Ref(Box<HType>),
     /// 原始指针：`*T` / `*mut T` / `*const T`（`mutable` 区分 const/mut）。
     Ptr { mutable: bool, inner: Box<HType> },
-    Nullable(Box<HType>),
     Tuple(Vec<HType>),
     Slice(Box<HType>),
     Array(Box<HType>),
@@ -62,7 +61,6 @@ impl HType {
                 mutable: *mutable,
                 inner: Box::new(inner.substitute_self(target)),
             },
-            HType::Nullable(inner) => HType::Nullable(Box::new(inner.substitute_self(target))),
             HType::Tuple(elems) => {
                 HType::Tuple(elems.iter().map(|e| e.substitute_self(target)).collect())
             }
@@ -249,6 +247,8 @@ pub struct HirExpr {
 pub enum HirExprKind {
     Lit(Literal),
     Var(Resolved),
+    /// 带显式类型实参的函数引用：`max::<i32>`。
+    GenericFn { target: Resolved, type_args: Vec<HType> },
     /// 函数/闭包调用：callee(args...)。
     Call { callee: Box<HirExpr>, args: Vec<HirExpr> },
     /// 闭包，参数绑定分配了唯一 id。

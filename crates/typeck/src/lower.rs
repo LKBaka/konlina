@@ -136,6 +136,8 @@ struct LowerCtx<'a> {
     self_assoc_types: HashMap<String, HType>,
     /// 规范 trait 名 -> AST 定义（用于为未覆盖的默认方法合成 impl 函数）。
     trait_defs: HashMap<String, TraitDef>,
+    /// 当前函数（含闭包体）的泛型参数名，供表达式中的类型实参/类型转换解析 `T`。
+    current_generics: HashSet<String>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -148,6 +150,7 @@ impl<'a> LowerCtx<'a> {
             self_type: None,
             self_assoc_types: HashMap::new(),
             trait_defs: HashMap::new(),
+            current_generics: HashSet::new(),
         }
     }
 
@@ -620,7 +623,12 @@ impl<'a> LowerCtx<'a> {
             Some(t) => Some(self.lower_type(t, &generic_set)?),
             None => None,
         };
+        let prev_generics = std::mem::replace(
+            &mut self.current_generics,
+            generics.iter().cloned().collect(),
+        );
         let body = self.lower_block(&f.body)?;
+        self.current_generics = prev_generics;
 
         self.pop_scope();
         Ok(HirFunction {
@@ -676,7 +684,11 @@ impl<'a> LowerCtx<'a> {
                 inner: Box::new(self.lower_type(inner, generics)?),
             },
             Type::Nullable { inner, .. } => {
-                HType::Nullable(Box::new(self.lower_type(inner, generics)?))
+                // `T?` 归一为标准库 `Option<T>`（不再有独立的可空类型）。
+                HType::Named {
+                    path: vec!["std".into(), "option".into(), "Option".into()],
+                    args: vec![self.lower_type(inner, generics)?],
+                }
             }
             Type::Tuple { elems, .. } => HType::Tuple(
                 elems
@@ -789,6 +801,16 @@ impl<'a> LowerCtx<'a> {
                 }
             }
             ExprKind::Path(path) => HirExprKind::Var(self.resolve_value_path(path, span)?),
+            ExprKind::GenericPath { path, args } => {
+                let target = self.resolve_value_path(path, span)?;
+                let gset: HashSet<&str> =
+                    self.current_generics.iter().map(|s| s.as_str()).collect();
+                let type_args = args
+                    .iter()
+                    .map(|a| self.lower_type(a, &gset))
+                    .collect::<LResult<Vec<_>>>()?;
+                HirExprKind::GenericFn { target, type_args }
+            }
             ExprKind::Unary { op, expr } => HirExprKind::Unary {
                 op: op.clone(),
                 expr: Box::new(self.lower_expr(expr)?),
@@ -1048,10 +1070,15 @@ impl<'a> LowerCtx<'a> {
                 self.pop_scope();
                 HirExprKind::Closure { params: binds, body: Box::new(body) }
             }
-            ExprKind::Cast { expr, ty } => HirExprKind::Cast {
-                expr: Box::new(self.lower_expr(expr)?),
-                ty: self.lower_type(ty, &HashSet::new())?,
-            },
+            ExprKind::Cast { expr, ty } => {
+                let lowered = self.lower_expr(expr)?;
+                let gset: HashSet<&str> =
+                    self.current_generics.iter().map(|s| s.as_str()).collect();
+                HirExprKind::Cast {
+                    expr: Box::new(lowered),
+                    ty: self.lower_type(ty, &gset)?,
+                }
+            }
             ExprKind::Await(inner) => HirExprKind::Await(Box::new(self.lower_expr(inner)?)),
         };
         Ok(self.expr(kind, span))

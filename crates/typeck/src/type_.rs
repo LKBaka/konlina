@@ -26,8 +26,6 @@ pub enum Ty {
     Ref(Box<Ty>),
     /// 原始指针 `*T` / `*mut T` / `*const T`（bool = mutable）。
     Ptr(Box<Ty>, bool),
-    /// `T?`。
-    Nullable(Box<Ty>),
     /// `(A, B)`。
     Tuple(Vec<Ty>),
     /// 底部类型：`return` / `break` / `continue` 等不产生值的表达式。
@@ -92,7 +90,7 @@ impl Ty {
                 }
                 ret.ftv_into(out);
             }
-            Ty::Ref(inner) | Ty::Ptr(inner, _) | Ty::Nullable(inner) | Ty::Constrained(inner, _) => {
+            Ty::Ref(inner) | Ty::Ptr(inner, _) | Ty::Constrained(inner, _) => {
                 inner.ftv_into(out)
             }
         }
@@ -111,7 +109,6 @@ impl Ty {
             ),
             Ty::Ref(inner) => Ty::Ref(Box::new(inner.apply(sub))),
             Ty::Ptr(inner, mutable) => Ty::Ptr(Box::new(inner.apply(sub)), *mutable),
-            Ty::Nullable(inner) => Ty::Nullable(Box::new(inner.apply(sub))),
             Ty::Constrained(inner, bounds) => {
                 Ty::Constrained(Box::new(inner.apply(sub)), bounds.clone())
             }
@@ -190,7 +187,6 @@ pub fn apply_deep(ty: &Ty, sub: &Subst) -> Ty {
         ),
         Ty::Ref(inner) => Ty::Ref(Box::new(apply_deep(inner, sub))),
         Ty::Ptr(inner, mutable) => Ty::Ptr(Box::new(apply_deep(inner, sub)), *mutable),
-        Ty::Nullable(inner) => Ty::Nullable(Box::new(apply_deep(inner, sub))),
         Ty::Constrained(inner, bounds) => {
             Ty::Constrained(Box::new(apply_deep(inner, sub)), bounds.clone())
         }
