@@ -729,6 +729,48 @@ fn main() -> i32 {
 }
 
 #[test]
+fn integer_literals_follow_expected_type_and_stay_64bit() {
+    let src = r#"
+struct Big { v: i64, tag: i64 }
+
+fn take64(x: i64) -> i64 { x }
+
+fn main() -> i32 {
+    let a: i64 = 10;
+    print(a); print("\n");
+    let b: i64 = 2147483648;
+    print(b); print("\n");
+    let c: i64 = -2147483648;
+    print(c); print("\n");
+    print(take64(42)); print("\n");
+    print(take64(-7)); print("\n");
+    let x: i64 = 10;
+    if 10 == x { print("eq\n"); }
+    if 1 + x == 11 { print("add\n"); }
+    let s: Big = Big { v: 5000000000, tag: 7 };
+    print(s.v); print("\n");
+    print(s.tag); print("\n");
+    let f: fn(i64) -> i64 = |n| n + 1;
+    print(f(10)); print("\n");
+    print(2654435761 as i64); print("\n");
+    let o: Option<i64> = Some(5000000000);
+    print(o ?? 0); print("\n");
+    let mut y: i64 = 0;
+    y = 9000000000;
+    print(y); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run("lit_expect", src);
+    assert_eq!(
+        out,
+        "10\n2147483648\n-2147483648\n42\n-7\neq\nadd\n5000000000\n7\n11\n2654435761\n5000000000\n9000000000\n",
+        "期望类型字面量输出不符"
+    );
+    assert_eq!(code, 0);
+}
+
+#[test]
 fn cli_std_flag_checks_program_using_stdlib() {
     let dir = unique_dir("stdcli");
     let main_path = dir.join("main.kon");

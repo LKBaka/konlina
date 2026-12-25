@@ -809,3 +809,76 @@ fn ordmap_generic_methods_typecheck() {
          }",
     );
 }
+
+// ======================================================================
+// 整数字面量按期望类型定型（双向检查）
+// ======================================================================
+
+#[test]
+fn integer_literals_follow_expected_type() {
+    // let 标注 / 返回类型 / 实参 / 结构体字段 / 闭包 / 数组 / 元组
+    checked_ok("fn f() -> i64 { let x: i64 = 10; x }");
+    checked_ok(
+        "fn take(x: i64) -> i64 { x }\n\
+         fn f() -> i64 { take(10) + take(-1) + take(2147483648) }",
+    );
+    checked_ok(
+        "struct B { v: i64, t: i64 }\n\
+         fn f() -> i64 { let b = B { v: 5000000000, t: 7 }; b.v + b.t }",
+    );
+    checked_ok("fn f() -> i64 { let g: fn(i64) -> i64 = |n| n + 1; g(10) }");
+    checked_ok("fn f() -> i64 { let xs: List<i64> = [1, 2, 3000000000]; xs[2] }");
+    checked_ok("fn f() -> (i64, i64) { (1, 2) }");
+
+    // 泛型构造器 / 泛型函数：期望类型先把类型变量定下来（`Some(10)` 的 10 按 i64）
+    checked_ok(
+        "fn f() -> i64 { let o: Option<i64> = Some(10); o ?? 0 }",
+    );
+    checked_ok(
+        "fn f() -> i64 { let x: Option<i64> = Some(10); match x { Some(v) => v, None => 0 } }",
+    );
+    checked_ok("fn id<T>(x: T) -> T { x }\nfn f() -> i64 { let z: i64 = id(10); z }");
+
+    // 二元运算两侧、if 分支、赋值：一侧为 i64 时字面量跟随
+    checked_ok(
+        "fn f() -> i64 {\n\
+             let x: i64 = 100;\n\
+             let a: i64 = if x == 10 { 1 } else { 2 };\n\
+             let b: i64 = if 10 == x { 1 } else { 2 };\n\
+             let c: i64 = if 1 + x == 101 { 1 } else { 2 };\n\
+             let d: i64 = if 10 < x { 1 } else { 2 };\n\
+             x + a + b + c + d\n\
+         }",
+    );
+    checked_ok("fn f() -> i64 { let mut x: i64 = 0; x = 10; x }");
+
+    // `as` 到数值类型时字面量按目标类型定型（大常量不按 i32 截断）
+    checked_ok("fn f() -> i64 { 2654435761 as i64 }");
+    checked_ok("fn f() -> i32 { (42 as i64) as i32 }");
+    checked_ok("fn f() -> f64 { (5 as f64) / (2 as f64) }");
+
+    // 未标注时仍默认 i32
+    checked_ok("fn f() -> i32 { let x = 10; x }");
+    let msg = check_err("fn f() -> i64 { let x = 10; x }");
+    assert!(msg.contains("mismatch") || msg.contains("Mismatch"), "{}", msg);
+
+    // 越界字面量按目标类型报错（默认 i32）
+    for (src, needle) in [
+        ("fn f() { let x: i8 = 200; }", "超出 i8 的范围"),
+        ("fn f() { let x: i8 = -129; }", "超出 i8 的范围"),
+        ("fn f() { let x: u8 = -1; }", "超出 u8 的范围"),
+        ("fn f() { let x = 2147483648; }", "超出 i32 的范围"),
+        ("fn take(x: i8) -> i8 { x }\nfn f() { take(200); }", "超出 i8 的范围"),
+    ] {
+        let msg = check_err(src);
+        assert!(msg.contains(needle), "{} => {}", src, msg);
+    }
+    // 边界值合法
+    checked_ok("fn f() -> i8 { let x: i8 = -128; x }");
+    checked_ok("fn f() -> i32 { let x: i32 = -2147483648; x }");
+    checked_ok("fn f() -> i64 { let x: i64 = 9223372036854775807; x }");
+
+    // i64 与 i32 仍不混用
+    let msg = check_err("fn f() { let x: i64 = 10; let y: i32 = x; }");
+    assert!(msg.contains("mismatch") || msg.contains("Mismatch"), "{}", msg);
+}

@@ -184,3 +184,9 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 
 - 删除 `std/config.kon` 与 `std/mod.kon` 的 `pub mod config;`；清理 `examples/std_demo.kon`、`examples/tour.kon` 中的 `std::config::load` 引用（tour 的 Option `?.`/`??` 示例改为本地 `Some(Point)`，`--check` 通过；std_demo 实测输出更新为不含 `localhost`）。
 - `std/` 当前无占位模块；全量回归通过。
+
+## 2026-12-25 续：整数字面量按期望类型定型
+
+- `crates/typeck/src/infer.rs`：`infer_inner` 增加 `expected: Option<&Ty>`，新增 `infer_expect` 上下文传播；`literal_ty_expected` 按期望整数类型定型并做范围检查（越界报「整数字面量 N 超出 T 的范围」），默认仍 `i32`/`f64`；`let` 标注/函数返回/调用实参/泛型调用结果（先合一返回类型再推实参，`Some(10)`、`id(10)` 生效）/闭包/if/match/块尾/结构体与变体字段/元组/数组/取负/模式字面量/`??`/二元运算换序/`as` 数值转换均传递期望类型。
+- 栈帧：移除 `Inferencer.expected` 字段，拆分 `infer_closure` / `infer_let` / `infer_call_args` / `infer_struct_lit`，避免 debug 下 `infer_inner` 帧膨胀导致 2MB 测试线程栈溢出。
+- 测试：semantic `integer_literals_follow_expected_type`、e2e `integer_literals_follow_expected_type_and_stay_64bit`；全量 165 项通过。

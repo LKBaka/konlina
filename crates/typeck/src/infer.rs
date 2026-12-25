@@ -919,7 +919,7 @@ impl Inferencer {
             std::mem::replace(&mut self.current_generic_names, f.generics.clone());
         let prev_preds = std::mem::take(&mut self.pending_preds);
 
-        let (sub, body_ty) = self.infer(&env, &f.body)?;
+        let (sub, body_ty) = self.infer_expect(&env, &f.body, Some(ret_ty.clone()))?;
         let body_ty = body_ty.apply(&sub);
         // 函数体类型与声明返回类型合一；注解为 `_` 时 ret_ty 本身是变量，自然接受。
         // 若函数体是 Never（全部分支 return/loop），仍以声明返回类型作为有效结果。
@@ -1129,19 +1129,50 @@ impl Inferencer {
     // ------------------------------------------------------------------
 
     fn infer(&mut self, env: &Env, expr: &HirExpr) -> IResult<(Subst, Ty)> {
-        let (sub, ty) = self.infer_inner(env, expr)?;
-        // 先应用本次替换并归约关联类型投影，避免具体化后的投影继续参与合一。
+        let (sub, ty) = self.infer_inner(env, expr, None)?;
+        self.finish_infer(expr, sub, ty)
+    }
+
+    /// 带期望类型推导表达式：期望类型只作用于 `expr` 这个节点本身
+    /// （如字面量按期望类型定型、`let`/实参/返回值上下文传播），不自动下渗到子表达式。
+    fn infer_expect(
+        &mut self,
+        env: &Env,
+        expr: &HirExpr,
+        expected: Option<Ty>,
+    ) -> IResult<(Subst, Ty)> {
+        let (sub, ty) = self.infer_inner(env, expr, expected.as_ref())?;
+        self.finish_infer(expr, sub, ty)
+    }
+
+    /// 收尾：先应用本次替换并归约关联类型投影，避免具体化后的投影继续参与合一；
+    /// 同时回填表达式类型。
+    #[inline(always)]
+    fn finish_infer(
+        &mut self,
+        expr: &HirExpr,
+        sub: Subst,
+        ty: Ty,
+    ) -> IResult<(Subst, Ty)> {
         let ty = self.normalize_ty(&ty.apply(&sub));
         self.expr_types.insert(expr.id, ty.clone());
         Ok((sub, ty))
     }
 
-    fn infer_inner(&mut self, env: &Env, expr: &HirExpr) -> IResult<(Subst, Ty)> {
+    fn infer_inner(
+        &mut self,
+        env: &Env,
+        expr: &HirExpr,
+        expected: Option<&Ty>,
+    ) -> IResult<(Subst, Ty)> {
         let span = expr.span;
         match &expr.kind {
             HirExprKind::Error => Ok((Subst::new(), Ty::Error)),
 
-            HirExprKind::Lit(lit) => Ok((Subst::new(), literal_ty(lit))),
+            HirExprKind::Lit(lit) => {
+                let ty = self.literal_ty_expected(lit, expected, span)?;
+                Ok((Subst::new(), ty))
+            }
 
             HirExprKind::Var(Resolved::Local(id)) => {
                 let scheme = env.get(id).cloned().ok_or_else(|| {
@@ -1254,45 +1285,11 @@ impl Inferencer {
             }
 
             HirExprKind::Closure { params, body } => {
-                let mut env2 = env.clone();
-                let mut param_tys = Vec::new();
-                for p in params {
-                    let tv = self.fresh_ty();
-                    param_tys.push(tv.clone());
-                    env2.insert(p.id, Scheme::mono(tv.clone()));
-                    self.bind_types.insert(p.id, tv);
-                }
-                let (sub, body_ty) = self.infer(&env2, body)?;
-                let tys: Vec<Ty> = param_tys.iter().map(|t| t.apply(&sub)).collect();
-                let ret = body_ty.apply(&sub);
-                Ok((sub, Ty::Fun(tys, Box::new(ret))))
+                self.infer_closure(env, params, body, expected)
             }
 
             HirExprKind::Let { bind, ty, value, body } => {
-                let (s1, t1) = self.infer(env, value)?;
-                let env1 = apply_env(env, &s1);
-
-                let mut sub_ann = Subst::new();
-                let (value_ty, env_ann) = match ty {
-                    Some(ht) => {
-                        let annotated = self.resolve_current_ht(ht);
-                        let s = unify(&t1.apply(&s1), &annotated)
-                            .map_err(|e| InferError::Unify(e, value.span))?;
-                        // 标注上的合一替换必须并回整体替换，否则初值表达式内部的类型变量
-                        // （如 `let v: Vec<i32> = Vec::new();` 中构造器返回的类型变量）不会被具体化。
-                        let env_ann = apply_env(&env1, &s);
-                        sub_ann = s;
-                        (annotated.apply(&sub_ann), env_ann)
-                    }
-                    None => (t1.apply(&s1), env1),
-                };
-
-                let scheme = Scheme::generalize(&env_ann, &value_ty);
-                self.bind_types.insert(bind.id, value_ty);
-                let mut env2 = env_ann;
-                env2.insert(bind.id, scheme);
-                let (s2, t2) = self.infer(&env2, body)?;
-                Ok((compose(&compose(&s1, &sub_ann), &s2), t2))
+                self.infer_let(env, bind, ty.as_ref(), value, body, expected)
             }
 
             HirExprKind::Call { callee, args } => {
@@ -1327,8 +1324,8 @@ impl Inferencer {
                         }
                     })?;
                     let result = self.fresh_ty();
-                    let expected = Ty::Fun(arg_tys, Box::new(result.clone()));
-                    let s_fn = unify(&method_ty.apply(&sub), &expected)
+                    let expected_fn = Ty::Fun(arg_tys, Box::new(result.clone()));
+                    let s_fn = unify(&method_ty.apply(&sub), &expected_fn)
                         .map_err(|e| InferError::Unify(e, span))?;
                     let total = compose(&sub, &s_fn);
                     let u = result.apply(&total);
@@ -1337,22 +1334,26 @@ impl Inferencer {
                         Ty::App("std::option::Option".into(), vec![u]),
                     ));
                 }
-                let (s1, t_callee) = self.infer(env, callee)?;
-                let env1 = apply_env(env, &s1);
-
-                let mut sub = s1;
-                let mut arg_tys = Vec::new();
-                let mut current_env = env1;
-                for arg in args {
-                    let (s, t) = self.infer(&current_env, arg)?;
-                    sub = compose(&sub, &s);
-                    current_env = apply_env(&current_env, &s);
-                    arg_tys.push(t.apply(&sub));
+                let (mut s1, t_callee) = self.infer(env, callee)?;
+                // 调用结果的期望类型先与返回类型合一，让泛型构造器/泛型函数的类型变量先确定
+                // （如 `let o: Option<i64> = Some(10);`、`let z: i64 = id(10);`）。
+                if let Some(exp) = expected {
+                    let ret = match &t_callee {
+                        Ty::Fun(_, r) => Some((**r).apply(&s1)),
+                        _ => None,
+                    };
+                    if let Some(ret) = ret {
+                        if let Ok(su) = unify(&ret, exp) {
+                            s1 = compose(&s1, &su);
+                        }
+                    }
                 }
+                let env1 = apply_env(env, &s1);
+                let (mut sub, arg_tys) = self.infer_call_args(env1, &t_callee, args, s1)?;
 
                 let result = self.fresh_ty();
-                let expected = Ty::Fun(arg_tys, Box::new(result.clone()));
-                let s_fn = unify(&t_callee.apply(&sub), &expected)
+                let expected_fn = Ty::Fun(arg_tys, Box::new(result.clone()));
+                let s_fn = unify(&t_callee.apply(&sub), &expected_fn)
                     .map_err(|e| InferError::Unify(e, span))?;
                 sub = compose(&sub, &s_fn);
                 let result_ty = result.apply(&sub);
@@ -1366,11 +1367,11 @@ impl Inferencer {
                 let sub = compose(&s1, &s_bool);
                 let env1 = apply_env(env, &sub);
 
-                let (s2, t_then) = self.infer(&env1, then)?;
+                let (s2, t_then) = self.infer_expect(&env1, then, expected.cloned())?;
                 let env2 = apply_env(&env1, &s2);
                 match els {
                     Some(e) => {
-                        let (s3, t_else) = self.infer(&env2, e)?;
+                        let (s3, t_else) = self.infer_expect(&env2, e, expected.cloned())?;
                         let then_ty = t_then.apply(&s3);
                         let else_ty = t_else.apply(&s3);
                         let (s_join, joined) = self.join_branches(&then_ty, &else_ty, span)?;
@@ -1406,7 +1407,7 @@ impl Inferencer {
                         sub = compose(&sub, &compose(&sg, &sb));
                         env_arm = apply_env(&env_arm, &sb);
                     }
-                    let (sa, ta) = self.infer(&env_arm, &arm.body)?;
+                    let (sa, ta) = self.infer_expect(&env_arm, &arm.body, expected.cloned())?;
                     sub = compose(&sub, &sa);
                     let ta = ta.apply(&sub);
                     match &result_ty {
@@ -1426,8 +1427,17 @@ impl Inferencer {
                 let mut sub = Subst::new();
                 let mut env1 = env.clone();
                 let mut ty = Ty::unit();
-                for e in exprs {
-                    let (s, t) = self.infer(&env1, e)?;
+                let n = exprs.len();
+                for (i, e) in exprs.iter().enumerate() {
+                    // 期望类型只作用于块尾表达式（块的求值结果）。
+                    let (s, t) = if i + 1 == n {
+                        match expected {
+                            Some(exp) => self.infer_expect(&env1, e, Some(exp.clone()))?,
+                            None => self.infer(&env1, e)?,
+                        }
+                    } else {
+                        self.infer(&env1, e)?
+                    };
                     sub = compose(&sub, &s);
                     env1 = apply_env(&env1, &s);
                     ty = t.apply(&sub);
@@ -1436,37 +1446,71 @@ impl Inferencer {
             }
 
             HirExprKind::Binary { op, lhs, rhs } => {
-                self.infer_binary(env, op, lhs, rhs, span)
+                self.infer_binary(env, op, lhs, rhs, span, expected)
             }
 
-            HirExprKind::Unary { op, expr: inner } => {
-                let (s, t) = self.infer(env, inner)?;
-                match op {
-                    UnOp::Neg => {
-                        let a = self.fresh_ty();
-                        let su = unify(&t, &a).map_err(|e| InferError::Unify(e, span))?;
-                        let ty = a.apply(&su);
-                        self.require_trait(&ty, "Num", span);
-                        Ok((compose(&s, &su), ty))
-                    }
-                    UnOp::Not => {
-                        let su = unify(&t, &Ty::bool())
-                            .map_err(|e| InferError::Unify(e, span))?;
-                        Ok((compose(&s, &su), Ty::bool()))
-                    }
-                    UnOp::Ref => Ok((s, Ty::Ref(Box::new(t)))),
-                    UnOp::Deref => {
-                        if let Ty::Ptr(inner, _) = &t {
-                            return Ok((s, (**inner).clone()));
+            HirExprKind::Unary { op, expr: inner } => match op {
+                UnOp::Neg => {
+                    // 整数字面量取负：按取负后的值做范围检查（`-2147483648` 可存入 i32），
+                    // 并直接记录内层字面量的目标类型（MIR 常量按目标槽位宽度落位）。
+                    if let HirExprKind::Lit(Literal::Int(v)) = &inner.kind {
+                        let target = expected.and_then(int_type_name).unwrap_or("i32");
+                        let neg_v = if *v == i64::MIN { i64::MIN } else { -*v };
+                        if !int_fits(neg_v, target) {
+                            return Err(InferError::Custom(
+                                format!("整数字面量 -{} 超出 {} 的范围", v, target),
+                                span,
+                            ));
                         }
-                        let a = self.fresh_ty();
-                        let su = unify(&t, &Ty::Ref(Box::new(a.clone())))
-                            .map_err(|e| InferError::Unify(e, span))?;
-                        Ok((compose(&s, &su), a.apply(&su)))
+                        let ty = Ty::Con(target.to_string());
+                        self.expr_types.insert(inner.id, ty.clone());
+                        self.require_trait(&ty, "Num", span);
+                        return Ok((Subst::new(), ty));
                     }
-                    UnOp::Try => self.infer_try(s, t, span),
+                    let inner_exp =
+                        expected.and_then(num_type_name).map(|n| Ty::Con(n.to_string()));
+                    let (s, t) = match inner_exp {
+                        Some(e) => self.infer_expect(env, inner, Some(e))?,
+                        None => self.infer(env, inner)?,
+                    };
+                    let a = self.fresh_ty();
+                    let su = unify(&t, &a).map_err(|e| InferError::Unify(e, span))?;
+                    let ty = a.apply(&su);
+                    self.require_trait(&ty, "Num", span);
+                    Ok((compose(&s, &su), ty))
                 }
-            }
+                UnOp::Not => {
+                    let (s, t) = self.infer(env, inner)?;
+                    let su = unify(&t, &Ty::bool())
+                        .map_err(|e| InferError::Unify(e, span))?;
+                    Ok((compose(&s, &su), Ty::bool()))
+                }
+                UnOp::Ref => {
+                    let inner_exp = match expected {
+                        Some(Ty::Ref(t)) => Some((**t).clone()),
+                        _ => None,
+                    };
+                    let (s, t) = match inner_exp {
+                        Some(e) => self.infer_expect(env, inner, Some(e))?,
+                        None => self.infer(env, inner)?,
+                    };
+                    Ok((s, Ty::Ref(Box::new(t))))
+                }
+                UnOp::Deref => {
+                    let (s, t) = self.infer(env, inner)?;
+                    if let Ty::Ptr(inner, _) = &t {
+                        return Ok((s, (**inner).clone()));
+                    }
+                    let a = self.fresh_ty();
+                    let su = unify(&t, &Ty::Ref(Box::new(a.clone())))
+                        .map_err(|e| InferError::Unify(e, span))?;
+                    Ok((compose(&s, &su), a.apply(&su)))
+                }
+                UnOp::Try => {
+                    let (s, t) = self.infer(env, inner)?;
+                    self.infer_try(s, t, span)
+                }
+            },
 
             HirExprKind::Try(inner) => {
                 let (s, t) = self.infer(env, inner)?;
@@ -1523,105 +1567,23 @@ impl Inferencer {
             }
 
             HirExprKind::StructLit { path, fields } => {
-                let mut sub = Subst::new();
-                let mut value_tys = Vec::new();
-                for (_, e) in fields {
-                    let (s, t) = self.infer(env, e)?;
-                    sub = compose(&sub, &s);
-                    value_tys.push(t.apply(&sub));
-                }
-                let name = path.join("::");
-
-                // 具名结构体字面量
-                if let Some((generics, decls)) = self.struct_decls.get(&name).cloned() {
-                    let gargs: Vec<Ty> = (0..generics.len()).map(|_| self.fresh_ty()).collect();
-                    let vars: HashMap<String, Ty> =
-                        generics.iter().cloned().zip(gargs.iter().cloned()).collect();
-                    if fields.len() != decls.len() {
-                        return Err(InferError::Custom(
-                            format!(
-                                "struct {} expects {} fields, got {}",
-                                name,
-                                decls.len(),
-                                fields.len()
-                            ),
-                            span,
-                        ));
-                    }
-                    for ((fname, _), vty) in fields.iter().zip(value_tys.iter()) {
-                        let (_, ht) = decls.iter().find(|(n, _)| n == fname).ok_or_else(|| {
-                            InferError::BadField {
-                                ty: Ty::App(name.clone(), gargs.clone()),
-                                field: fname.clone(),
-                                span,
-                            }
-                        })?;
-                        let declared = self.normalize_ty(&resolve_hty(ht, &vars).apply(&sub));
-                        let su = unify(vty, &declared).map_err(|e| InferError::Unify(e, span))?;
-                        sub = compose(&sub, &su);
-                    }
-                    let ty = Ty::App(name, gargs.iter().map(|t| t.apply(&sub)).collect());
-                    return Ok((sub, ty));
-                }
-
-                // 枚举具名变体构造：`Shape::Rect { w: 1.0, h: 2.0 }`
-                if let Some(info) = self.variant_info.get(&name).cloned() {
-                    if info.named_fields.is_empty() {
-                        return Err(InferError::BadField {
-                            ty: Ty::App(info.enum_name.clone(), vec![]),
-                            field: name.clone(),
-                            span,
-                        });
-                    }
-                    let gargs: Vec<Ty> = (0..info.generics.len()).map(|_| self.fresh_ty()).collect();
-                    let vars: HashMap<String, Ty> = info
-                        .generics
-                        .iter()
-                        .cloned()
-                        .zip(gargs.iter().cloned())
-                        .collect();
-                    if fields.len() != info.named_fields.len() {
-                        return Err(InferError::Custom(
-                            format!(
-                                "变体 {} 期待 {} 个字段，实际 {}",
-                                name,
-                                info.named_fields.len(),
-                                fields.len()
-                            ),
-                            span,
-                        ));
-                    }
-                    for ((fname, _), vty) in fields.iter().zip(value_tys.iter()) {
-                        let (_, ht) = info
-                            .named_fields
-                            .iter()
-                            .find(|(n, _)| n == fname)
-                            .ok_or_else(|| InferError::BadField {
-                                ty: Ty::App(info.enum_name.clone(), gargs.clone()),
-                                field: fname.clone(),
-                                span,
-                            })?;
-                        let declared = self.normalize_ty(&resolve_hty(ht, &vars).apply(&sub));
-                        let su = unify(vty, &declared).map_err(|e| InferError::Unify(e, span))?;
-                        sub = compose(&sub, &su);
-                    }
-                    let ty = Ty::App(
-                        info.enum_name.clone(),
-                        gargs.iter().map(|t| t.apply(&sub)).collect(),
-                    );
-                    return Ok((sub, ty));
-                }
-
-                // 外部未知类型：按具名类型宽容构造
-                Ok((sub, Ty::App(name, Vec::new())))
+                self.infer_struct_lit(env, path, fields, span)
             }
 
             HirExprKind::Tuple(items) => {
                 let mut sub = Subst::new();
                 let mut tys = Vec::new();
                 let mut env1 = env.clone();
-                for item in items {
-                    let (s, t) = self.infer(&env1, item)?;
+                let exp_elems: Option<Vec<Ty>> = match expected {
+                    Some(Ty::Tuple(es)) if es.len() == items.len() => Some(es.clone()),
+                    _ => None,
+                };
+                for (i, item) in items.iter().enumerate() {
+                    let exp = exp_elems.as_ref().map(|es| es[i].clone());
+                    let (s, t) = match exp {
+                        Some(e) => self.infer_expect(&env1, item, Some(e))?,
+                        None => self.infer(&env1, item)?,
+                    };
                     sub = compose(&sub, &s);
                     env1 = apply_env(&env1, &s);
                     tys.push(t.apply(&sub));
@@ -1631,10 +1593,26 @@ impl Inferencer {
 
             HirExprKind::Array(items) => {
                 let mut sub = Subst::new();
-                let mut elem: Option<Ty> = None;
+                // 期望为 List<T> / Vec<T> 时，用元素类型作为各元素的期望类型。
+                let exp_elem: Option<Ty> = match expected {
+                    Some(Ty::App(n, args))
+                        if args.len() == 1
+                            && (n == "List" || n == "Vec" || n.ends_with("::Vec")) =>
+                    {
+                        Some(args[0].clone())
+                    }
+                    _ => None,
+                };
+                let mut elem: Option<Ty> = exp_elem.clone();
                 let mut env1 = env.clone();
                 for item in items {
-                    let (s, t) = self.infer(&env1, item)?;
+                    let (s, t) = match &elem {
+                        Some(e) => {
+                            let e = self.normalize_ty(&e.apply(&sub));
+                            self.infer_expect(&env1, item, Some(e))?
+                        }
+                        None => self.infer(&env1, item)?,
+                    };
                     sub = compose(&sub, &s);
                     env1 = apply_env(&env1, &s);
                     let t = t.apply(&sub);
@@ -1652,8 +1630,15 @@ impl Inferencer {
             }
 
             HirExprKind::Cast { expr: inner, ty } => {
-                let (s, _) = self.infer(env, inner)?;
-                Ok((s, self.resolve_current_ht(ty)))
+                let target = self.resolve_current_ht(ty);
+                // 数值字面量直接 `as` 到目标数值类型时，按目标类型定型字面量
+                // （如 `2654435761 as i64`；超出目标范围仍报错）。
+                let (s, _) = if is_numeric_literal_expr(inner) && num_type_name(&target).is_some() {
+                    self.infer_expect(env, inner, Some(target.clone()))?
+                } else {
+                    self.infer(env, inner)?
+                };
+                Ok((s, target))
             }
 
             HirExprKind::Await(inner) => {
@@ -1665,16 +1650,17 @@ impl Inferencer {
             }
 
             HirExprKind::Return(value) => {
-                let expected = self.current_ret.clone().unwrap_or_else(Ty::unit);
+                let expected_ret = self.current_ret.clone().unwrap_or_else(Ty::unit);
                 match value {
                     Some(v) => {
-                        let (s, t) = self.infer(env, v)?;
-                        let su = unify(&t.apply(&s), &expected)
+                        let (s, t) =
+                            self.infer_expect(env, v, Some(expected_ret.clone()))?;
+                        let su = unify(&t.apply(&s), &expected_ret)
                             .map_err(|e| InferError::Unify(e, span))?;
                         Ok((compose(&s, &su), Ty::Never))
                     }
                     None => {
-                        let su = unify(&Ty::unit(), &expected)
+                        let su = unify(&Ty::unit(), &expected_ret)
                             .map_err(|e| InferError::Unify(e, span))?;
                         Ok((su, Ty::Never))
                     }
@@ -1848,7 +1834,8 @@ impl Inferencer {
             }
 
             HirPatKind::Lit(lit) => {
-                let s = unify(scrut, &literal_ty(lit))
+                let lt = self.literal_ty_expected(lit, Some(scrut), span)?;
+                let s = unify(scrut, &lt)
                     .map_err(|e| InferError::Unify(e, span))?;
                 Ok((s.clone(), Vec::new()))
             }
@@ -2019,6 +2006,219 @@ impl Inferencer {
         Ok((s.clone(), a.apply(&s)))
     }
 
+    /// 闭包：期望为函数类型时（如 `let f: fn(i64) -> i64 = |x| x + 1;`），形参/返回类型取期望。
+    fn infer_closure(
+        &mut self,
+        env: &Env,
+        params: &[Bind],
+        body: &HirExpr,
+        expected: Option<&Ty>,
+    ) -> IResult<(Subst, Ty)> {
+        let mut env2 = env.clone();
+        let mut param_tys = Vec::new();
+        let exp_fun: Option<(Vec<Ty>, Ty)> = match expected {
+            Some(Ty::Fun(ps, r)) if ps.len() == params.len() => Some((ps.clone(), (**r).clone())),
+            _ => None,
+        };
+        for (i, p) in params.iter().enumerate() {
+            let tv = match &exp_fun {
+                Some((ps, _)) => ps[i].clone(),
+                None => self.fresh_ty(),
+            };
+            param_tys.push(tv.clone());
+            env2.insert(p.id, Scheme::mono(tv.clone()));
+            self.bind_types.insert(p.id, tv);
+        }
+        let (sub, body_ty) = match &exp_fun {
+            Some((_, r)) => self.infer_expect(&env2, body, Some(r.clone()))?,
+            None => self.infer(&env2, body)?,
+        };
+        let tys: Vec<Ty> = param_tys.iter().map(|t| t.apply(&sub)).collect();
+        let ret = body_ty.apply(&sub);
+        Ok((sub, Ty::Fun(tys, Box::new(ret))))
+    }
+
+    /// `let`：先解析标注，把标注类型作为初值表达式的期望类型（如 `let x: i64 = 10;`）。
+    fn infer_let(
+        &mut self,
+        env: &Env,
+        bind: &Bind,
+        ty: Option<&HType>,
+        value: &HirExpr,
+        body: &HirExpr,
+        expected: Option<&Ty>,
+    ) -> IResult<(Subst, Ty)> {
+        let annotated = ty.map(|ht| self.resolve_current_ht(ht));
+        let (s1, t1) = match &annotated {
+            Some(ann) => self.infer_expect(env, value, Some(ann.clone()))?,
+            None => self.infer(env, value)?,
+        };
+        let env1 = apply_env(env, &s1);
+
+        let mut sub_ann = Subst::new();
+        let (value_ty, env_ann) = match annotated {
+            Some(annotated) => {
+                let s = unify(&t1.apply(&s1), &annotated)
+                    .map_err(|e| InferError::Unify(e, value.span))?;
+                // 标注上的合一替换必须并回整体替换，否则初值表达式内部的类型变量
+                // （如 `let v: Vec<i32> = Vec::new();` 中构造器返回的类型变量）不会被具体化。
+                let env_ann = apply_env(&env1, &s);
+                sub_ann = s;
+                (annotated.apply(&sub_ann), env_ann)
+            }
+            None => (t1.apply(&s1), env1),
+        };
+
+        let scheme = Scheme::generalize(&env_ann, &value_ty);
+        self.bind_types.insert(bind.id, value_ty);
+        let mut env2 = env_ann;
+        env2.insert(bind.id, scheme);
+        // let 表达式的结果就是 body 的结果，期望类型继续传给 body（如函数返回 `let x = ...; match ...`）。
+        let (s2, t2) = self.infer_expect(&env2, body, expected.cloned())?;
+        Ok((compose(&compose(&s1, &sub_ann), &s2), t2))
+    }
+
+    /// 调用实参：已具形的被调类型（具体函数/方法）用形参类型作为实参的期望类型；
+    /// 泛型函数的形参可能是未定变量，此时字面量按默认 i32 推导。
+    fn infer_call_args(
+        &mut self,
+        env: Env,
+        callee_ty: &Ty,
+        args: &[HirExpr],
+        mut sub: Subst,
+    ) -> IResult<(Subst, Vec<Ty>)> {
+        let mut arg_tys = Vec::new();
+        let mut current_env = env;
+        let callee_cur = callee_ty.apply(&sub);
+        let param_expects: Option<Vec<Ty>> = match &callee_cur {
+            Ty::Fun(ps, _) if ps.len() == args.len() => Some(ps.clone()),
+            _ => None,
+        };
+        for (i, arg) in args.iter().enumerate() {
+            let exp = param_expects.as_ref().map(|ps| ps[i].apply(&sub));
+            let (s, t) = match exp {
+                Some(e) => self.infer_expect(&current_env, arg, Some(e))?,
+                None => self.infer(&current_env, arg)?,
+            };
+            sub = compose(&sub, &s);
+            current_env = apply_env(&current_env, &s);
+            arg_tys.push(t.apply(&sub));
+        }
+        Ok((sub, arg_tys))
+    }
+
+    /// 结构体/具名变体字面量：先按声明算出字段期望类型，再据此推导字段值
+    /// （字面量按字段类型定型）。
+    fn infer_struct_lit(
+        &mut self,
+        env: &Env,
+        path: &[String],
+        fields: &[(String, HirExpr)],
+        span: Span,
+    ) -> IResult<(Subst, Ty)> {
+        let name = path.join("::");
+
+        // 具名结构体字面量
+        if let Some((generics, decls)) = self.struct_decls.get(&name).cloned() {
+            let gargs: Vec<Ty> = (0..generics.len()).map(|_| self.fresh_ty()).collect();
+            let vars: HashMap<String, Ty> =
+                generics.iter().cloned().zip(gargs.iter().cloned()).collect();
+            if fields.len() != decls.len() {
+                return Err(InferError::Custom(
+                    format!(
+                        "struct {} expects {} fields, got {}",
+                        name,
+                        decls.len(),
+                        fields.len()
+                    ),
+                    span,
+                ));
+            }
+            let mut sub = Subst::new();
+            for (fname, e) in fields {
+                let (_, ht) = decls.iter().find(|(n, _)| n == fname).ok_or_else(|| {
+                    InferError::BadField {
+                        ty: Ty::App(name.clone(), gargs.clone()),
+                        field: fname.clone(),
+                        span,
+                    }
+                })?;
+                let declared = self.normalize_ty(&resolve_hty(ht, &vars).apply(&sub));
+                let (s, t) =
+                    self.infer_expect(&apply_env(env, &sub), e, Some(declared.clone()))?;
+                sub = compose(&sub, &s);
+                let vty = t.apply(&sub);
+                let declared = self.normalize_ty(&declared.apply(&sub));
+                let su = unify(&vty, &declared).map_err(|e| InferError::Unify(e, span))?;
+                sub = compose(&sub, &su);
+            }
+            let ty = Ty::App(name, gargs.iter().map(|t| t.apply(&sub)).collect());
+            return Ok((sub, ty));
+        }
+
+        // 枚举具名变体构造：`Shape::Rect { w: 1.0, h: 2.0 }`
+        if let Some(info) = self.variant_info.get(&name).cloned() {
+            if info.named_fields.is_empty() {
+                return Err(InferError::BadField {
+                    ty: Ty::App(info.enum_name.clone(), vec![]),
+                    field: name.clone(),
+                    span,
+                });
+            }
+            let gargs: Vec<Ty> = (0..info.generics.len()).map(|_| self.fresh_ty()).collect();
+            let vars: HashMap<String, Ty> = info
+                .generics
+                .iter()
+                .cloned()
+                .zip(gargs.iter().cloned())
+                .collect();
+            if fields.len() != info.named_fields.len() {
+                return Err(InferError::Custom(
+                    format!(
+                        "变体 {} 期待 {} 个字段，实际 {}",
+                        name,
+                        info.named_fields.len(),
+                        fields.len()
+                    ),
+                    span,
+                ));
+            }
+            let mut sub = Subst::new();
+            for (fname, e) in fields {
+                let (_, ht) = info
+                    .named_fields
+                    .iter()
+                    .find(|(n, _)| n == fname)
+                    .ok_or_else(|| InferError::BadField {
+                        ty: Ty::App(info.enum_name.clone(), gargs.clone()),
+                        field: fname.clone(),
+                        span,
+                    })?;
+                let declared = self.normalize_ty(&resolve_hty(ht, &vars).apply(&sub));
+                let (s, t) =
+                    self.infer_expect(&apply_env(env, &sub), e, Some(declared.clone()))?;
+                sub = compose(&sub, &s);
+                let vty = t.apply(&sub);
+                let declared = self.normalize_ty(&declared.apply(&sub));
+                let su = unify(&vty, &declared).map_err(|e| InferError::Unify(e, span))?;
+                sub = compose(&sub, &su);
+            }
+            let ty = Ty::App(
+                info.enum_name.clone(),
+                gargs.iter().map(|t| t.apply(&sub)).collect(),
+            );
+            return Ok((sub, ty));
+        }
+
+        // 外部未知类型：按具名类型宽容构造
+        let mut sub = Subst::new();
+        for (_, e) in fields {
+            let (s, _t) = self.infer(&apply_env(env, &sub), e)?;
+            sub = compose(&sub, &s);
+        }
+        Ok((sub, Ty::App(name, Vec::new())))
+    }
+
     fn infer_binary(
         &mut self,
         env: &Env,
@@ -2026,11 +2226,73 @@ impl Inferencer {
         lhs: &HirExpr,
         rhs: &HirExpr,
         span: Span,
+        expected: Option<&Ty>,
     ) -> IResult<(Subst, Ty)> {
-        let (s1, t1) = self.infer(env, lhs)?;
-        let env1 = apply_env(env, &s1);
-        let (s2, t2) = self.infer(&env1, rhs)?;
-        let sub = compose(&s1, &s2);
+        let is_arith = matches!(
+            op,
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+        );
+        // 算术运算在期望为数值类型时，把期望传给首个操作数（如 `let x: i64 = 1 + 2;`）。
+        let first_exp: Option<Ty> = if is_arith {
+            expected.and_then(num_type_name).map(|n| Ty::Con(n.to_string()))
+        } else {
+            None
+        };
+        // 右侧是比较/算术/赋值对象且左侧只是数值字面量时，先推右侧，
+        // 再用右侧类型定型左侧字面量（如 `10 == x` / `1 + x`，x: i64）。
+        let cmp_or_arith = is_arith
+            || matches!(
+                op,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            );
+        let swap = cmp_or_arith
+            && is_numeric_literal_expr(lhs)
+            && !is_numeric_literal_expr(rhs);
+        let (first, second) = if swap { (rhs, lhs) } else { (lhs, rhs) };
+
+        let (sf, tf) = match &first_exp {
+            Some(e) if !swap => self.infer_expect(env, first, Some(e.clone()))?,
+            _ => self.infer(env, first)?,
+        };
+        let envf = apply_env(env, &sf);
+        let tf0 = tf.apply(&sf);
+
+        // `a ?? b`：先约束 a 为 Option<T>，再用 T 作为 b 的期望类型（字面量按 T 定型）。
+        if matches!(op, BinOp::Coalesce) {
+            let t = match expected {
+                Some(e) if matches!(e, Ty::Con(_) | Ty::App(..) | Ty::Tuple(_)) => e.clone(),
+                _ => self.fresh_ty(),
+            };
+            let opt = Ty::App("std::option::Option".into(), vec![t.clone()]);
+            let su1 = unify(&tf0, &opt).map_err(|_| {
+                InferError::Custom(
+                    format!("`??` 左侧必须是 Option<T>，实际为 {:?}", tf0),
+                    span,
+                )
+            })?;
+            let env2 = apply_env(&envf, &su1);
+            let t_res = t.apply(&su1);
+            let (s2, t2) = self.infer_expect(&env2, rhs, Some(t_res.clone()))?;
+            let sub = compose(&compose(&sf, &su1), &s2);
+            let t_final = t_res.apply(&sub);
+            let su2 = unify(&t2.apply(&sub), &t_final)
+                .map_err(|e| InferError::Unify(e, span))?;
+            return Ok((compose(&sub, &su2), t_final.apply(&su2)));
+        }
+
+        // 其余二元运算：用首个操作数的类型作为第二个操作数的期望类型
+        // （如 `x == 10`、`x + 1`、`x = 10` 中 x: i64）。
+        let second_exp: Option<Ty> = if matches!(op, BinOp::Assign) || cmp_or_arith {
+            Some(tf0.clone())
+        } else {
+            None
+        };
+        let (ss, ts) = match &second_exp {
+            Some(e) => self.infer_expect(&envf, second, Some(e.clone()))?,
+            None => self.infer(&envf, second)?,
+        };
+        let sub = compose(&sf, &ss);
+        let (t1, t2) = if swap { (ts, tf) } else { (tf, ts) };
         let a = t1.apply(&sub);
         let b = t2.apply(&sub);
 
@@ -2079,20 +2341,7 @@ impl Inferencer {
                     .map_err(|e| InferError::Unify(e, span))?;
                 Ok((compose(&sub, &compose(&su1, &su2)), Ty::int()))
             }
-            BinOp::Coalesce => {
-                // `a ?? b`：a 必须是 Option<T>，b 为 T，结果 T（None 时取 b）。
-                let t = self.fresh_ty();
-                let opt = Ty::App("std::option::Option".into(), vec![t.clone()]);
-                let su1 = unify(&a, &opt).map_err(|_| {
-                    InferError::Custom(
-                        format!("`??` 左侧必须是 Option<T>，实际为 {:?}", a),
-                        span,
-                    )
-                })?;
-                let su2 = unify(&b.apply(&su1), &t.apply(&su1))
-                    .map_err(|e| InferError::Unify(e, span))?;
-                Ok((compose(&sub, &compose(&su1, &su2)), t.apply(&su2)))
-            }
+            BinOp::Coalesce => unreachable!("handled above"),
             BinOp::Range | BinOp::RangeInclusive => {
                 let su1 = unify(&a, &Ty::int()).map_err(|e| InferError::Unify(e, span))?;
                 let su2 = unify(&b.apply(&su1), &Ty::int())
@@ -2604,6 +2853,18 @@ fn is_builtin_impl(type_name: &str, tr: &str) -> bool {
     }
 }
 
+/// 表达式是否为数值字面量（含 `-1` 形式），用于二元运算的双向定型换序。
+fn is_numeric_literal_expr(e: &HirExpr) -> bool {
+    match &e.kind {
+        HirExprKind::Lit(Literal::Int(_)) | HirExprKind::Lit(Literal::Float(_)) => true,
+        HirExprKind::Unary { op: UnOp::Neg, expr } => matches!(
+            expr.kind,
+            HirExprKind::Lit(Literal::Int(_)) | HirExprKind::Lit(Literal::Float(_))
+        ),
+        _ => false,
+    }
+}
+
 fn literal_ty(lit: &Literal) -> Ty {
     match lit {
         Literal::Int(_) => Ty::int(),
@@ -2611,5 +2872,80 @@ fn literal_ty(lit: &Literal) -> Ty {
         Literal::Str(_) => Ty::string(),
         Literal::Char(_) => Ty::Con("char".into()),
         Literal::Bool(_) => Ty::bool(),
+    }
+}
+
+/// 从期望类型中取出整数类型名（去掉约束外壳；引用/推导变量/其它类型不算）。
+fn int_type_name(ty: &Ty) -> Option<&'static str> {
+    match ty {
+        Ty::Constrained(inner, _) => int_type_name(inner),
+        Ty::Con(name) => match name.as_str() {
+            "i8" => Some("i8"),
+            "i16" => Some("i16"),
+            "i32" => Some("i32"),
+            "i64" => Some("i64"),
+            "u8" => Some("u8"),
+            "u16" => Some("u16"),
+            "u32" => Some("u32"),
+            "u64" => Some("u64"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// 从期望类型中取出浮点类型名。
+fn float_type_name(ty: &Ty) -> Option<&'static str> {
+    match ty {
+        Ty::Constrained(inner, _) => float_type_name(inner),
+        Ty::Con(name) => match name.as_str() {
+            "f32" => Some("f32"),
+            "f64" => Some("f64"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// 从期望类型中取出数值类型名（整数或浮点）。
+fn num_type_name(ty: &Ty) -> Option<&'static str> {
+    int_type_name(ty).or_else(|| float_type_name(ty))
+}
+
+/// 整数字面量值是否落在目标整数类型范围内。
+fn int_fits(v: i64, target: &str) -> bool {
+    match target {
+        "i8" => v >= -128 && v <= 127,
+        "i16" => v >= -32768 && v <= 32767,
+        "i32" => v >= -2147483648 && v <= 2147483647,
+        "i64" => true,
+        "u8" => v >= 0 && v <= 255,
+        "u16" => v >= 0 && v <= 65535,
+        "u32" => v >= 0 && v <= 4294967295,
+        "u64" => v >= 0,
+        _ => false,
+    }
+}
+
+impl Inferencer {
+    /// 字面量按期望类型定型：整数默认 i32、浮点默认 f64；期望为整数/浮点类型时采用期望类型并做范围检查。
+    fn literal_ty_expected(&self, lit: &Literal, expected: Option<&Ty>, span: Span) -> IResult<Ty> {
+        match lit {
+            Literal::Int(v) => {
+                let target = expected.and_then(int_type_name).unwrap_or("i32");
+                if !int_fits(*v, target) {
+                    return Err(InferError::Custom(
+                        format!("整数字面量 {} 超出 {} 的范围", v, target),
+                        span,
+                    ));
+                }
+                Ok(Ty::Con(target.to_string()))
+            }
+            Literal::Float(_) => {
+                let target = expected.and_then(float_type_name).unwrap_or("f64");
+                Ok(Ty::Con(target.to_string()))
+            }
+            _ => Ok(literal_ty(lit)),
+        }
     }
 }

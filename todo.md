@@ -118,7 +118,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 
 > 2026-12-24 更新：`for-in` + 区间表达式、`?`/`??`/`?.` 接通 std Option/Result、泛型函数值/turbofish 均已完成并提交（见文末进度记录）。
 
-> 2026-12-25 更新：`std::iter` 适配器（map/filter/take/skip/enumerate/zip）与 Option/Result 便捷方法、trait 一致性 P2（overlap/orphan/关联类型默认值/标量 `&Self`）、`std::json`、`std::hash`/`std::hashmap`、`std::ord`/`std::ordmap`（插入顺序，IndexMap 语义）已完成；`std::config` 已移除；`dyn Trait` 仅保留设计草案（见文末）。
+> 2026-12-25 更新：`std::iter` 适配器（map/filter/take/skip/enumerate/zip）与 Option/Result 便捷方法、trait 一致性 P2（overlap/orphan/关联类型默认值/标量 `&Self`）、`std::json`、`std::hash`/`std::hashmap`、`std::ord`/`std::ordmap`（插入顺序，IndexMap 语义）、整数字面量按期望类型定型已完成；`std::config` 已移除；`dyn Trait` 仅保留设计草案（见文末）。
 
 1. **`dyn Trait`（trait object）**：按文末设计草案单独立项实现（语法、`Ty::Dyn`、vtable 与动态派发）
 2. **std 模块补全**：`std::iter` 继续补 `flat_map/chain/rev/filter_map/sum`（`sum` 需关联类型约束）；`std::string` 补 `split/trim/contains/starts_with/parse_i32`；`HashSet`（薄封装 `HashMap`）；`std::math` 浮点/取整辅助
@@ -433,10 +433,10 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
   - `crates/codegen/src/lib.rs`：`MirConst::Int` 生成 i32 `iconst` 时负值按 u32 位模式零扩展（原来 `*v as i32 as i64` 符号扩展会被 Cranelift verifier 判越界）；`define_function` 失败时错误信息带函数名；`me()` 拼上 source 的 Debug 细节（Verifier 违例定位）。
   - 元组 GC 扫描：MIR 元组 `Alloc` 原来 kind=5 与运行时 `KIND_RAW` 撞号，GC 不扫描元组字段（`Vec<(String, Json)>` 在 `gc_collect` 后被回收损坏）；运行时新增 `KIND_TUPLE = 7`，MIR 元组改 kind=7。
   - `crates/mir/tests/lower_tests.rs`：`mir()` 辅助改用 `check_annotated`（std 里用了 `?`，需脱糖）；元组分配 kind 断言改 7。
-- **已知缺口（未改编译器，已绕过/记录）**：
-  - 整数字面量固定按 i32，`let x: i64 = 10;` 不通过（std 内一律 `as i64`）；字面量 `2147483648` 会溢出成 i32 负数（JSON 里用 `2147483647 + 1`）。
-  - `Error::message()` 被字段 `message` 遮蔽，调用方需写 `e.message`。
-  - debug 构建下 `infer_inner` 单帧栈占用大（约 50KB），深嵌套函数（原 `parse_string` 的 else-if 链深度 38）会撑爆 2MB 测试线程栈；已拆 `parse_escape`/`parse_unicode_escape` 把最大深度降到 30。
+- **已知缺口（其中前两条已在后续修复，见文末 2026-12-25 续）**：
+  - ~~整数字面量固定按 i32，`let x: i64 = 10;` 不通过（std 内一律 `as i64`）；字面量 `2147483648` 会溢出成 i32 负数（JSON 里用 `2147483647 + 1`）。~~ → 已支持按期望类型定型（`let x: i64 = 10;`、`2147483648` 作为 i64 合法、越界报错；std 里的 `as i64` 保留兼容）。
+  - `Error::message()` 被字段 `message` 遮蔽，调用方需写 `e.message`（待修）。
+  - debug 构建下 `infer_inner` 单帧栈占用大（约 50KB），深嵌套函数（原 `parse_string` 的 else-if 链深度 38）会撑爆 2MB 测试线程栈；已拆 `parse_escape`/`parse_unicode_escape` 把最大深度降到 30（后续又把闭包/`let`/调用实参/结构体字面量分支拆出 `infer_inner`，缓解帧膨胀）。
   - JSON 暂不支持浮点/指数数字与 `\u` 代理对（明确报错）；`Json::Num` 为 `i32`。
 - **测试**：e2e `std_json_parse_access_and_stringify`（含 `gc_collect` 后访问、转义、`\u`、`to_string` 往返）、`std_json_rejects_invalid_input`（17 种非法输入）、`tuple_fields_survive_gc`；更新 `stdlib_modules_compile_and_run` 与 `examples/std_demo.kon` 用 `j.to_string()`。全量 156 项通过。
 
@@ -469,3 +469,13 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 
 - 按用户决定砍掉占位模块 `std::config`：删除 `std/config.kon`、`std/mod.kon` 去掉 `pub mod config;`；`examples/std_demo.kon` 与 `examples/tour.kon` 去除对 `std::config::load` 的引用（tour 的 `?.`/`??` 示例改为本地 `Option<Point>`），示例输出与 `--check` 仍通过。
 - 至此 `std/` 无占位模块：`math/string/fs/json/bytes/vec/iter/hash/hashmap/ordmap/ord/option/result/error/gc/io` 全部真实实现；网络/时间/正则尚未开始。
+
+## 2026-12-25 续：整数字面量按期望类型定型（双向检查）
+
+- **typeck `crates/typeck/src/infer.rs`**：
+  - `infer_inner(env, expr, expected: Option<&Ty>)` 增加期望类型参数；`infer_expect(env, expr, expected)` 供上下文传播（期望只作用于当前节点，不自动下渗到子表达式）。
+  - 整数字面量按期望整数类型定型（`i8/i16/i32/i64/u8/u16/u32/u64`，带范围检查，越界报 `整数字面量 N 超出 T 的范围`）；无期望时仍默认 `i32`；浮点默认 `f64`、期望 `f32/f64` 时跟随。
+  - 期望传播点：`let` 标注（含 let 的 body 延续）、函数返回（`check_function` / `return`）、调用实参（被调类型已具形时用形参类型）、调用结果先与期望合一（`Some(10)` / `id(10)` 等泛型构造器/函数）、闭包形参/体、`if`/`match` 分支、块尾表达式、结构体/具名变体字段、元组/数组（List/Vec）元素、一元取负（`-2147483648` 合法）、模式字面量、`??` 右侧、二元运算（算术期望下传首操作数；比较/算术/赋值用一侧类型定型另一侧，左侧为字面量时换序）、`as` 到数值类型时按目标类型定型字面量（`2654435761 as i64`）。
+  - 帧瘦身：去掉 `Inferencer.expected` 字段，`infer`/`infer_expect` 直接调 `infer_inner`；闭包、`let`、调用实参、结构体字面量分支拆为 `infer_closure` / `infer_let` / `infer_call_args` / `infer_struct_lit` 辅助方法，恢复 debug 2MB 测试线程栈余量。
+- **MIR/codegen 无需改动**：`MirConst::Int(i64)` 已存全值，codegen 按目标槽位 `MirTy` 落位（i64 走 I64）；同类型 `as` 直接透传。
+- **测试**：semantic `integer_literals_follow_expected_type`；e2e `integer_literals_follow_expected_type_and_stay_64bit`（运行期验证 `2147483648`、`-2147483648`、`5000000000` 在 let/实参/字段/闭包/`as`/Option/赋值中不被截断）。全量 165 项通过。
