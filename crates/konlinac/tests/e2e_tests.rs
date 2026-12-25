@@ -1678,3 +1678,55 @@ fn main() -> i32 {
     assert_eq!(out, "5 10 1 2 6 4\n");
     assert_eq!(code, 0);
 }
+
+#[test]
+fn iter_collect_gathers_elements_into_vec() {
+    let src = r#"
+use std::iter::{Iterator, ToIter, range};
+use std::vec::Vec;
+
+struct PairIter { idx: i32 }
+impl Iterator for PairIter {
+    type Item = i32;
+    fn next(self: &Self) -> Option<i32> {
+        if self.idx >= 3 { return None; };
+        let v = self.idx * 10;
+        self.idx = self.idx + 1;
+        Some(v)
+    }
+}
+
+fn main() -> i32 {
+    let v: Vec<i32> = Vec::new();
+    v.push(1); v.push(2); v.push(3); v.push(4); v.push(5);
+    let evens: Vec<i32> = v.to_iter().filter(|x| x % 2 == 0).collect();
+    print(evens.len()); print(" ");
+    let i = 0;
+    while i < evens.len() { print(evens.get(i).unwrap_or(-1)); print(" "); i = i + 1; };
+    print("\n");
+
+    let sq = range(0, 4).map(|x| x * x).collect();
+    print(sq.len()); print(" "); print(sq.get(3).unwrap_or(-1)); print("\n");
+
+    let empty: Vec<i32> = range(5, 5).collect();
+    print(empty.len()); print(" "); print(empty.is_empty()); print("\n");
+
+    let pairs: Vec<(i32, i32)> = range(0, 3).zip(range(10, 13)).collect();
+    print(pairs.len()); print(" ");
+    match pairs.get(0) { Some((a, b)) => { print(a); print(":"); print(b); }, None => print("none") };
+    print(" ");
+    match pairs.get(2) { Some((a, b)) => { print(a); print(":"); print(b); }, None => print("none") };
+    print("\n");
+
+    let en: Vec<(i32, i32)> = range(0, 3).enumerate().collect();
+    print(en.len()); print(" ");
+
+    let custom: Vec<i32> = PairIter { idx: 0 }.collect();
+    print(custom.len()); print(" "); print(custom.get(2).unwrap_or(-1)); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("itercollect", src);
+    assert_eq!(out, "2 2 4 \n4 9\n0 true\n3 0:10 2:12\n3 3 20\n");
+    assert_eq!(code, 0);
+}

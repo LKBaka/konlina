@@ -732,3 +732,20 @@ fn trait_assoc_type_defaults_and_duplicate_binding() {
     );
     assert!(msg.contains("重复绑定关联类型"), "{}", msg);
 }
+
+#[test]
+fn iter_collect_returns_vec_of_item() {
+    // 默认方法 `collect` 的返回类型为 `Vec<Self::Item>`，随迭代器单态化解析
+    checked_ok(
+        "use std::iter::{Iterator, range};\n\
+         use std::vec::Vec;\n\
+         fn f() -> Vec<i32> { range(0, 3).map(|x| x * 2).collect() }\n\
+         fn g(v: Vec<i32>) -> i32 { v.to_iter().filter(|x| x > 1).collect().len() }",
+    );
+    // 返回类型不匹配应报错
+    let msg = check_err(
+        "use std::iter::{Iterator, range};\n\
+         fn f() -> i32 { range(0, 3).collect() }",
+    );
+    assert!(msg.contains("type mismatch") || msg.contains("不匹配") || msg.contains("类型"), "{}", msg);
+}

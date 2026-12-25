@@ -372,7 +372,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 
 - **`std/option.kon`**：新增 `impl<T> Option<T>`：`is_some/is_none/unwrap_or/map/and_then`。
 - **`std/result.kon`**：新增 `impl<T, E> Result<T, E>`：`is_ok/is_err/unwrap_or/map/map_err`。
-- **`std/iter.kon`**：`Iterator` trait 新增默认方法 `map/filter/take/skip/enumerate/zip/sum`，并新增泛型适配器结构体 `MapIter/FilterIter/TakeIter/SkipIter/EnumerateIter/ZipIter` 及各自的 `impl ... Iterator`。适配器字段形如 `inner: I`、`f: fn(I::Item) -> B`，完全用 Konlina 在 `std/` 实现（编译器只留最小原语）。
+- **`std/iter.kon`**：`Iterator` trait 新增默认方法 `map/filter/take/skip/enumerate/zip/collect`（`collect` 收集到 `Vec<Self::Item>`；`sum` 需要 `Self::Item: Num` 的关联类型约束，暂缓），并新增泛型适配器结构体 `MapIter/FilterIter/TakeIter/SkipIter/EnumerateIter/ZipIter` 及各自的 `impl ... Iterator`。适配器字段形如 `inner: I`、`f: fn(I::Item) -> B`，完全用 Konlina 在 `std/` 实现（编译器只留最小原语）。
 - **typeck/MIR 支撑改动**：
   - 关联类型投影统一编码为 `__proj__Assoc(T)`（带 bound 包 `Constrained`）；`unify` 对根未具体化的开放投影宽松合一；`infer` 包装层对结果先 `apply(sub)` 再 `normalize_ty`；结构体/变体/模式字段及 `lookup_field` 的字段类型归一。
   - MIR `resolve_htype` 对泛型参数上的关联类型路径 `I::Item` 编码为投影，由 `resolve_projections` 单态化后归约；`lookup_assoc` 支持 trait 侧关联类型默认值（`Self` 映射到具体目标类型）。

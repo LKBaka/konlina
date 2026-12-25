@@ -135,6 +135,19 @@ pub trait Iterator {
     fn zip<U>(self: Self, other: U) -> ZipIter<Self, U> {
         ZipIter { inner: self, other: other }
     }
+
+    /// 消耗迭代器，把所有元素收集进 `Vec<Self::Item>`。
+    fn collect(self: &Self) -> Vec<Self::Item> {
+        let out: Vec<Self::Item> = Vec::new();
+        let done = false;
+        while !done {
+            match self.next() {
+                Some(v) => { out.push(v); },
+                None => { done = true; }
+            }
+        };
+        out
+    }
 }
 
 /// `map` 适配器：`Item = B`。

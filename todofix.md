@@ -130,7 +130,7 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
   - `typeck/infer.rs`：`bounds_method` 所有 `Self::Assoc` 统一编码为投影 `__proj__Assoc(self_ty)`（带 bound 时包 `Constrained`）；`infer` 包装层对结果先 `apply(sub)` 再 `normalize_ty`；结构体字面量/变体/模式字段类型与 `lookup_field` 结果 `normalize_ty`；`validate_declarations` 方法返回类型校验用完整关联类型映射并输出实际/声明类型。
   - `typeck/unify.rs`：新增 `is_open_projection`，根未具体化的投影与任意类型宽松合一（同形投影继续统一根）。
   - `mir/lower.rs`：`resolve_htype` 对泛型参数上的 `I::Item` 编码为投影，单态化后由 `resolve_projections` 归约。
-- `std/iter.kon`：`Iterator` 新增默认方法 `map<B>/filter/take/skip/enumerate/zip<U>/sum`；新增 `MapIter/FilterIter/TakeIter/SkipIter/EnumerateIter/ZipIter` 及各自 `impl ... Iterator`。
+- `std/iter.kon`：`Iterator` 新增默认方法 `map<B>/filter/take/skip/enumerate/zip<U>/collect`；新增 `MapIter/FilterIter/TakeIter/SkipIter/EnumerateIter/ZipIter` 及各自 `impl ... Iterator`。`collect` 直接返回 `Vec<Self::Item>`（默认方法体内 `Vec::new()` + `push`，依赖 `Self::Item` 投影在单态化时归约），`sum` 因缺 `Self::Item: Num` 关联类型约束暂未加。
 - `std/option.kon`：`is_some/is_none/unwrap_or/map/and_then`；`std/result.kon`：`is_ok/is_err/unwrap_or/map/map_err`。
 - 用户自定义 `impl Iterator for MyIter` 省略默认方法时，lowering 合成默认方法临时切到 trait 所在模块解析类型（否则 `MapIter` 等按用户模块解析失败）。
 
@@ -142,3 +142,10 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 - 标量 `&Self` 接收者：`&局部标量` 改为装箱成 GC cell（`box_value` 写 `PtrSet`）；`collect_boxed_binds` 扫描 `&x` 的标量绑定使其按 cell 存储；方法调用新增 `lower_receiver`，标量 `&Self` 接收者先装箱再传指针。
 - 测试：semantic `trait_coherence_orphan_and_overlap_rules`、`trait_assoc_type_defaults_and_duplicate_binding`；e2e `iter_adapters_map_filter_take_skip_enumerate_zip`、`option_and_result_convenience_methods`、`scalar_ref_self_receivers_and_assoc_type_defaults`；mir `scalar_references_lower_to_boxed_cells`（原 `rejects_scalar_reference_with_span` 改为验证装箱降级）。
 - `todo.md`：P2 四项勾选完成；`dyn Trait` 保留为设计草案（对象安全、`Ty::Dyn`、胖指针/vtable 表示、`DynCoerce`、`CallIndirect`、分阶段落地）。
+
+## 2026-12-25 续：`std::iter::collect`
+
+- `std/iter.kon`：`Iterator` 新增默认方法 `fn collect(self: &Self) -> Vec<Self::Item>`，方法体内 `let out: Vec<Self::Item> = Vec::new();` 循环 `next()` + `out.push(v)`。
+- 无需编译器改动：`Self::Item` 投影在默认方法合成到各 impl 时替换，MIR 单态化后归约为具体元素类型（`Vec<i32>` / `Vec<(i32,i32)>` 等）；调用点 `let v: Vec<i32> = it.collect();` 或直接 `let v = it.collect();` 均可推导。
+- 暂不做 Rust 式泛型 `FromIter`（`collect<C: FromIter<Self::Item>>` 需支持泛型参数限定的关联函数调用 `C::from_iter`，且当前 trait bound 仅存 trait 名、不带泛型实参），留待需要多容器收集时再立项；`sum` 仍需 `Self::Item: Num` 关联类型约束。
+- 测试：e2e `iter_collect_gathers_elements_into_vec`（filter/map/zip/enumerate/空迭代/用户自定义 `Iterator` 收集）；semantic `iter_collect_returns_vec_of_item`（返回 `Vec<i32>` 通过、返回 `i32` 报错）。
