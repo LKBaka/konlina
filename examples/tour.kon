@@ -37,10 +37,8 @@ fn main() -> i32 {
     let d = distance(&p, q);
 
     // Option + ?. / ??
-    let host = match std::config::load() {
-        Ok(cfg) => cfg.server?.host ?? "localhost",
-        Err(e) => e.message,
-    };
+    let srv: Option<Point> = Some(Point { x: 1.0, y: 2.0 });
+    let host = srv?.x ?? 0.0;
 
     // 方法链
     let total = [1, 2, 3].len();

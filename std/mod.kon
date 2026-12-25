@@ -13,7 +13,6 @@ pub mod hash;
 pub mod hashmap;
 pub mod ord;
 pub mod ordmap;
-pub mod config;
 pub mod error;
 pub mod gc;
 pub mod io;

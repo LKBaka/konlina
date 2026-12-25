@@ -16,14 +16,12 @@
 //   write-ok
 //   hello std::fs
 //   {"x":1}
-//   localhost
 
 use std::math::abs_i32 as abs;
 use std::math::clamp_i32;
 use std::string::{concat3, length};
 use std::fs::{read, write};
 use std::json::Json;
-use std::config::load as load_config;
 
 fn main() -> i32 {
     print(abs(-42)); print("\n");
@@ -45,14 +43,5 @@ fn main() -> i32 {
         Err(_) => { print("json-err\n"); },
     }
 
-    match load_config() {
-        Ok(c) => {
-            match c.server {
-                Some(s) => { print(s.host); print("\n"); },
-                None => { print("no-server\n"); },
-            }
-        },
-        Err(_) => { print("cfg-err\n"); },
-    }
     0
 }

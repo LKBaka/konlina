@@ -178,3 +178,9 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 - `std/ord.kon` 保留为通用比较抽象（`Ordering` + `Ord::cmp`，i32/i64/bool/char/String），不再被 OrdMap 使用；与 typeck 内建 `Ord` 共存无冲突（未导入 `std::ord::Ord` 的 `impl Ord for Pt { fn lt }` 走内建路径）。
 - `std/vec.kon` 的 `Vec::insert(i,v)` / `Vec::remove(i)` 继续供 OrdMap 使用；无需编译器改动。
 - 测试：e2e 3 项（`std_ordmap_preserves_insertion_order_and_updates_in_place`、`std_ordmap_string_keys_gc_and_bulk_remove_rebuilds_index`、`std_ordmap_struct_keys_with_hash_eq_survive_gc`）、semantic `ordmap_generic_methods_typecheck`；全量 163 项通过。
+
+
+## 2026-12-25 续：移除 `std::config`
+
+- 删除 `std/config.kon` 与 `std/mod.kon` 的 `pub mod config;`；清理 `examples/std_demo.kon`、`examples/tour.kon` 中的 `std::config::load` 引用（tour 的 Option `?.`/`??` 示例改为本地 `Some(Point)`，`--check` 通过；std_demo 实测输出更新为不含 `localhost`）。
+- `std/` 当前无占位模块；全量回归通过。

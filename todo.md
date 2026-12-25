@@ -95,10 +95,10 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 
 ## 五、标准库与包管理
 
-- [x] `std/` 目录骨架与编译器标准库搜索路径：`std/mod.kon` 根与 `math/string/fs/json/config` 模块；搜索顺序 `--std` > `KONLINA_STD` > 入口文件祖先 `std/` > 当前目录 `std/` > 编译器可执行文件祖先 `std/`；源码出现 `std::` 路径时自动注入 `std` 模块树（未引用不注入），显式 `mod std;` 也可从搜索根定位；未找到时给明确诊断
+- [x] `std/` 目录骨架与编译器标准库搜索路径：`std/mod.kon` 根与各子模块（`math/string/fs/json/bytes/vec/iter/hash/hashmap/ordmap/ord/option/result/error/gc/io`；`std::config` 已移除）；搜索顺序 `--std` > `KONLINA_STD` > 入口文件祖先 `std/` > 当前目录 `std/` > 编译器可执行文件祖先 `std/`；源码出现 `std::` 路径时自动注入 `std` 模块树（未引用不注入），显式 `mod std;` 也可从搜索根定位；未找到时给明确诊断
 - [x] `std::math`（abs/min/max/clamp）、`std::string`（length/is_empty/concat/concat3）纯 Konlina 实现并可用于原生 exe
 - [x] `std::fs::read/write` 真实实现：通过 `extern "C"` 调 libc/CRT 的 `fopen/fseek/ftell/fread/fwrite/fclose/malloc/free` + `String.as_str_ptr()` + `konlina_rt_str_from_buf`；失败路径返回 `Err(error(msg))`
-- [x] 控制台输入：内建 `input() -> String`（读一行，去掉行尾 `\\n`/`\\r\\n`，EOF 返回空串）与 `read_all() -> String`（读到 EOF）；运行时 `konlina_rt_input_line` / `konlina_rt_read_all`；`std::io` 模块封装 `read_line/read_rest/prompt`\n- [ ] 标准库核心真实实现：网络、时间、正则；`std::json` 已真实实现（解析/序列化/访问器），`std::config` 仍为占位实现（`std::fs` 已真实实现）
+- [x] 控制台输入：内建 `input() -> String`（读一行，去掉行尾 `\\n`/`\\r\\n`，EOF 返回空串）与 `read_all() -> String`（读到 EOF）；运行时 `konlina_rt_input_line` / `konlina_rt_read_all`；`std::io` 模块封装 `read_line/read_rest/prompt`\n- [ ] 标准库核心真实实现：网络、时间、正则尚未实现；`std::json` 已真实实现（解析/序列化/访问器），`std::fs`/`std::io`/`std::bytes`/`std::vec`/`std::iter`/`std::hash`/`std::hashmap`/`std::ordmap`/`std::ord` 均已真实实现（`std::config` 已移除，无占位模块）
 - [ ] 包仓库：SQLite、HTTP server 等扩展包
 - [ ] `kongo`：类 cargo 的包管理器（`kongo.toml`、依赖解析、锁文件、中心仓库）
 
@@ -118,10 +118,10 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 
 > 2026-12-24 更新：`for-in` + 区间表达式、`?`/`??`/`?.` 接通 std Option/Result、泛型函数值/turbofish 均已完成并提交（见文末进度记录）。
 
-> 2026-12-25 更新：`std::iter` 适配器（map/filter/take/skip/enumerate/zip）与 Option/Result 便捷方法、trait 一致性 P2（overlap/orphan/关联类型默认值/标量 `&Self`）已完成；`dyn Trait` 仅保留设计草案（见文末）。
+> 2026-12-25 更新：`std::iter` 适配器（map/filter/take/skip/enumerate/zip）与 Option/Result 便捷方法、trait 一致性 P2（overlap/orphan/关联类型默认值/标量 `&Self`）、`std::json`、`std::hash`/`std::hashmap`、`std::ord`/`std::ordmap`（插入顺序，IndexMap 语义）已完成；`std::config` 已移除；`dyn Trait` 仅保留设计草案（见文末）。
 
 1. **`dyn Trait`（trait object）**：按文末设计草案单独立项实现（语法、`Ty::Dyn`、vtable 与动态派发）
-2. **std 模块补全**：`std::config` 基于真实 `std::json` 实现（读配置文件）；`std::iter` 继续补 `flat_map/chain/rev/sum` 等
+2. **std 模块补全**：`std::iter` 继续补 `flat_map/chain/rev/filter_map/sum`（`sum` 需关联类型约束）；`std::string` 补 `split/trim/contains/starts_with/parse_i32`；`HashSet`（薄封装 `HashMap`）；`std::math` 浮点/取整辅助
 3. **精确 GC**：把保守栈扫描换成精确栈映射 + 分代 + 引用计数型 CoW（当前写点一律克隆）——大工程，建议语言特性稳定后再动
 4. **运行时/std 补全**：复合类型打印、`List.map/sum`（按分层原则应在 std 实现）、边界检查、格式化输出
 5. 工具链：`konfmt`、LSP、CI
@@ -464,3 +464,8 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - **`std/ord.kon`**：保留通用比较抽象 `Ordering { Less, Equal, Greater }` + `pub trait Ord { fn cmp(self: &Self, other: Self) -> Ordering; }`（i32/i64/bool/char/String 实现）；不再被 OrdMap 使用。与 typeck 内建 trait 名 `Ord` 共存：未导入 `std::ord::Ord` 的 `impl Ord for Pt { fn lt }` 仍走内建运算符风格（o4 探针 + 原 e2e 通过）。
 - **已知边界**：`remove` 需重建后缀索引（O(n)）；无 `swap_remove` / `range` / `entry` API；无 `Clone`/`Eq` 实现；键需 `Eq + Hash`（自定义键实现 `Hash::hash` 与 `Eq::eq`）。
 - **测试**：e2e `std_ordmap_preserves_insertion_order_and_updates_in_place`（插入顺序/原位覆盖/删除保序/重插追加/for-in/clear）、`std_ordmap_string_keys_gc_and_bulk_remove_rebuilds_index`（String 键 GC 后存活 + 200 键删中间 50 个校验顺序与索引）、`std_ordmap_struct_keys_with_hash_eq_survive_gc`（自定义结构体键）；semantic `ordmap_generic_methods_typecheck`。全量 163 项通过。
+
+## 2026-12-25 续：移除 `std::config`
+
+- 按用户决定砍掉占位模块 `std::config`：删除 `std/config.kon`、`std/mod.kon` 去掉 `pub mod config;`；`examples/std_demo.kon` 与 `examples/tour.kon` 去除对 `std::config::load` 的引用（tour 的 `?.`/`??` 示例改为本地 `Option<Point>`），示例输出与 `--check` 仍通过。
+- 至此 `std/` 无占位模块：`math/string/fs/json/bytes/vec/iter/hash/hashmap/ordmap/ord/option/result/error/gc/io` 全部真实实现；网络/时间/正则尚未开始。
