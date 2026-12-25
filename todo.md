@@ -17,7 +17,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 | `crates/runtime`  | `konlina-runtime` | 静态内嵌运行时（首版：标量打印、sqrt）                                       |
 | `crates/konlinac` | `konlinac`        | 编译器驱动 + 流水线库：默认编译链接为 exe                                    |
 
-当前可编译的语言子集：`i32/i64/f64/bool/char/Unit`、String、struct、enum（含 Option/Result）、List、元组、`&T`（堆对象引用）；函数/方法（含递归、泛型函数按调用点单态化）、`let`/赋值、算术/比较/逻辑（含短路）、`if/else`、`while`/`loop`/`break`/`continue`、结构体/枚举/元组/List/字符串字面量模式 `match`（含嵌套模式、守卫、or-pattern）、`print(...)`（标量与 String）、`sqrt`、`len(List/String)`、`gc_collect`/`gc_live`、`extern "C"` 外部函数声明与调用、`return`。  
+当前可编译的语言子集：`i32/i64/f64/bool/char/Unit`、String、struct、enum（含 Option/Result）、List、元组、`&T`（堆对象引用；标量 `&T` 装箱成 GC cell）；函数/方法（含递归、泛型函数按调用点单态化）、`let`/赋值、算术/比较/逻辑（含短路）、`if/else`、`while`/`loop`/`break`/`continue`、结构体/枚举/元组/List/字符串字面量模式 `match`（含嵌套模式、守卫、or-pattern）、`print(...)`（标量与 String）、`sqrt`、`len(List/String)`、`gc_collect`/`gc_live`、`extern "C"` 外部函数声明与调用、`return`。  
 `konlinac examples/demo.kon -o demo.exe` 产出可运行原生 exe（约 170KB，链接 Rust 运行时后单文件）。
 
 测试基线：`cargo test --workspace` 129 项全过（9 lexer + 16 parser + 8 module + 20 infer + 20 semantic + 16 mir + 31 e2e + 8 runtime + 1 doc），`cargo check --workspace --all-targets` 无警告。
@@ -52,12 +52,12 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - [x] 未绑定全局符号由宽容改严格：降级期用 `ModuleTable` 解析；单段未绑定报错、已知模块成员缺失报错、未知根多段路径归为 `Resolved::External`
 - [x] 模式穷尽性检查（exhaustiveness）与不可达臂警告（Maranget 矩阵算法；缺失模式见证、守卫不覆盖、警告随 `CheckedProgram.warnings` 输出）
 - [x] trait 进阶：supertrait 校验与边界蕴含、关联类型声明/绑定/投影、where 子句、方法签名一致性、默认方法、impl/默认方法派发（含泛型边界方法）
-- [ ] trait 一致性补齐（P2）：
-  - [ ] overlap 规则：泛型 impl 重叠检测（如 `impl<T> Foo for T` 与 `impl Foo for i32`）及关联类型绑定冲突检测（当前只拦同目标重复 impl）
-  - [ ] orphan 规则：禁止为外部类型实现外部 trait（当前仅按程序内声明校验）
-  - [ ] 关联类型默认值：trait 侧 `type Item = ...;` 默认绑定，impl 可省略 `type Item`
-  - [ ] 标量类型的 `&Self` 接收者（当前标量 trait 方法需写成按值 `self: Self`）
-  - [ ] trait object：`dyn Trait` 语法、`Ty::Dyn`、vtable 与动态派发（改动大，单独立项）
+- [x] trait 一致性补齐（P2）：
+  - [x] overlap 规则：泛型 impl 重叠检测（目标类型实参模式可合一即报「泛型 impl 重叠」；同目标多个 impl 暂不支持特化，报「重复实现 trait」；blanket impl `impl<T> Trait for T` 明确拒绝；关联类型绑定重复报错）
+  - [x] orphan 规则：禁止用户代码为外部类型（内建/std）实现外部 trait（std/内建 trait），std 自身 impl 放行
+  - [x] 关联类型默认值：trait 侧 `type Item = ...;` 默认绑定（可引用 `Self`），impl 可省略 `type Item`；typeck 归一与 MIR 投影归约均回退默认值
+  - [x] 标量类型的 `&Self` 接收者：标量取引用装箱成 GC cell，`&i32` 参数与 `impl Show for i32 { fn show(self: &Self) }` 可编译运行
+  - [ ] trait object：`dyn Trait`（仅设计，见文末「dyn Trait 设计草案」，暂不实现）
 - [x] 数值运算约束：算术要求 `Num`、排序比较要求可比较（数值/char 或 `Ord/Num` 边界）、相等要求 `Eq`；未约束泛型运算报错
 - [x] 类型注解回填到 HIR/ExprId：`check_annotated` 写入 `HirExpr.ty` / `Bind.ty`；`CheckedProgram` 保留 `expr_types`/`bind_types` 映射
 - [x] 泛型函数体的签名推导校验：`Ty::Rigid`（skolem）检查泛型体，禁止把类型参数特化为具体类型
@@ -118,8 +118,10 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 
 > 2026-12-24 更新：`for-in` + 区间表达式、`?`/`??`/`?.` 接通 std Option/Result、泛型函数值/turbofish 均已完成并提交（见文末进度记录）。
 
-1. **trait 一致性补齐（P2）**：overlap / orphan 规则、关联类型默认值、标量 `&Self` 接收者、`dyn Trait`（见语义层 todo 清单）
-2. **std 高阶函数与真实模块**：`std::iter` 的 `map/filter/take/zip` 等适配器（依赖闭包泛型 + turbofish 已就绪）、`std::json` / `std::config` 真实实现
+> 2026-12-25 更新：`std::iter` 适配器（map/filter/take/skip/enumerate/zip）与 Option/Result 便捷方法、trait 一致性 P2（overlap/orphan/关联类型默认值/标量 `&Self`）已完成；`dyn Trait` 仅保留设计草案（见文末）。
+
+1. **`dyn Trait`（trait object）**：按文末设计草案单独立项实现（语法、`Ty::Dyn`、vtable 与动态派发）
+2. **std 高阶函数与真实模块**：`std::json` / `std::config` 真实实现；`std::iter` 继续补 `flat_map/chain/rev/collect` 等
 3. **精确 GC**：把保守栈扫描换成精确栈映射 + 分代 + 引用计数型 CoW（当前写点一律克隆）——大工程，建议语言特性稳定后再动
 4. **运行时/std 补全**：复合类型打印、`List.map/sum`（按分层原则应在 std 实现）、边界检查、格式化输出
 5. 工具链：`konfmt`、LSP、CI
@@ -363,3 +365,54 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
   - 删除运行时 `force_link()`：codegen 针对 `RUNTIME_FNS` 的导入声明会让静态库自动拉取所需成员，不再需要强制拉入全部符号。
   - codegen 新增 `emit_entry_stub()`（Windows 路径不使用，供 Linux CRT 启动用）。
 - **验证**：workspace 124 项测试全过（在 Windows 上直接 lld-link 链接并运行全部 e2e，包含 std::fs/std::io/std::gc/std::String/Vec/Bytes、extern C 默认系统库等）；`cargo check --workspace --all-targets` 无警告；`examples/demo.kon`、`examples/ffi.kon` 直接链接输出正常（debug exe 约 254KB）。
+
+---
+
+## 2026-12-25 状态同步：`std::iter` 适配器 + Option/Result 便捷方法 + trait 一致性 P2
+
+- **`std/option.kon`**：新增 `impl<T> Option<T>`：`is_some/is_none/unwrap_or/map/and_then`。
+- **`std/result.kon`**：新增 `impl<T, E> Result<T, E>`：`is_ok/is_err/unwrap_or/map/map_err`。
+- **`std/iter.kon`**：`Iterator` trait 新增默认方法 `map/filter/take/skip/enumerate/zip/sum`，并新增泛型适配器结构体 `MapIter/FilterIter/TakeIter/SkipIter/EnumerateIter/ZipIter` 及各自的 `impl ... Iterator`。适配器字段形如 `inner: I`、`f: fn(I::Item) -> B`，完全用 Konlina 在 `std/` 实现（编译器只留最小原语）。
+- **typeck/MIR 支撑改动**：
+  - 关联类型投影统一编码为 `__proj__Assoc(T)`（带 bound 包 `Constrained`）；`unify` 对根未具体化的开放投影宽松合一；`infer` 包装层对结果先 `apply(sub)` 再 `normalize_ty`；结构体/变体/模式字段及 `lookup_field` 的字段类型归一。
+  - MIR `resolve_htype` 对泛型参数上的关联类型路径 `I::Item` 编码为投影，由 `resolve_projections` 单态化后归约；`lookup_assoc` 支持 trait 侧关联类型默认值（`Self` 映射到具体目标类型）。
+  - 用户 impl 缺省方法合成时临时切换到 trait 所在模块解析默认方法签名/方法体类型（用户代码 `impl Iterator for MyIter` 可省略 `map/filter/...`）。
+- **trait 一致性 P2**（本轮完成）：
+  - overlap：`impl_target_pattern` 把 impl 目标表示为带专属类型变量的模式，两个 impl 模式可合一即报「泛型 impl 重叠」；同目标多 impl 暂不支持特化报「重复实现 trait」；blanket impl 在 lowering 阶段拒绝；同一 impl 重复绑定关联类型报错。
+  - orphan：用户代码（非 `in_std`）不能为外部类型（内建/std）实现外部 trait（`std::*` 或内建 trait 名单）；std 自身 impl 放行。
+  - 关联类型默认值：`type Item = ...;`（可引用 `Self`），impl 省略绑定时 typeck 与 MIR 均回退默认值。
+  - 标量 `&Self` 接收者：`&局部标量` 与标量 `&Self` 方法接收者装箱成 GC cell（`PtrSet` 写入、指针传参），`fn inc(x: &i32)` 与 `impl Show for i32 { fn show(self: &Self) }` 可编译运行。
+- 测试：semantic `trait_coherence_orphan_and_overlap_rules`、`trait_assoc_type_defaults_and_duplicate_binding`；e2e `iter_adapters_map_filter_take_skip_enumerate_zip`、`option_and_result_convenience_methods`、`scalar_ref_self_receivers_and_assoc_type_defaults`；mir `scalar_references_lower_to_boxed_cells`（替换原拒绝标量引用的测试）。全量回归通过、无代码警告。
+
+## dyn Trait 设计草案（待实现，单独立项）
+
+目标：支持 `dyn Trait` 动态派发（`let s: &dyn Show = &p; s.show()`、`List<&dyn Show>` 等），保持「编译器最小原语、GC 非移动、单态化为默认路径」的原则。
+
+1. **语法与 HIR**
+   - `Type::DynTrait { path, args }`（`dyn Show`、`dyn Iterator<Item = i32>` 先只支持无泛型实参的 trait 路径，关联类型绑定作为后续扩展）。
+   - `HirType::Dyn { trait_name }`；只允许出现在 `&dyn Trait` / `*mut dyn Trait` 位置（按值 `dyn Trait` 是 unsized，报错提示加 `&`）。
+   - `Ty::Dyn { trait_name: String }`（`Type` 层新增 `Ty::Dyn`）；`&dyn Trait` = `Ty::Ref(Box::new(Ty::Dyn{..}))`。
+2. **对象安全（object safety）检查**
+   - trait 含关联类型且未绑定 → 拒绝 `dyn Trait`（提示「含关联类型的 trait 暂不支持 dyn」）；`Self: Sized` 约束方法 / 返回 `Self` 的方法 / 泛型方法 → 拒绝（报「trait `X` 非对象安全：方法 `m` 含泛型参数/返回 Self」）。
+   - 首版只允许 `self: &Self` / `self: &mut Self` 接收者；`self: Self` 消耗接收者的方法不可用于 dyn。
+3. **类型检查与强制转换（unsize）**
+   - `&Concrete` → `&dyn Trait` 的隐式强制：在 `let` 注解、函数实参、返回值、结构体字段赋值处，若期望 `&dyn Trait` 而实际是 `&T` 且 `T: Trait` 已 impl，插入 `HirExprKind::DynCoerce { expr, trait_name }`。
+   - 显式 `x as &dyn Trait` 走同一路径。
+   - 方法调用：接收者类型为 `Ty::Ref(Ty::Dyn{tr})` 时按 trait 声明签名派发（`Self` 替换为 `dyn Trait`，关联类型若有绑定则用绑定）；不要求具体类型已知。
+   - 泛型约束仍走静态单态化；`dyn Trait` 只用于需要运行时多态的边界（`List<&dyn Show>`、异构集合、跨模块插件接口）。
+4. **表示与 MIR**
+   - 胖指针：`&dyn Trait` 机器表示为 2 个 8 字节槽 `(data_ptr, vtable_ptr)`；MIR 新增 `MirTy::DynPtr`（16 字节，按值传递时用两个操作数或临时结构体承载）。首版简化：用 GC 分配的 16 字节 cell（`[data, vtable]`）作为 `&dyn Trait` 的单一指针表示，`MirTy::Ptr`，避免改调用约定的多返回值。
+   - vtable：每个具体类型 × trait 的 impl 生成一张静态只读表（函数地址数组 + 可选 size/align/drop 槽），codegen 阶段发射到只读数据段；函数地址按 trait 方法声明顺序排列（`&Self` 方法统一 ABI：第一参数为 data 指针）。
+   - `DynCoerce` 降级：分配 16 字节 cell 写入 `(data_ptr, &vtable_T_for_Trait)`；若源是标量（如 `i32`）先按标量 `&Self` 的规则装箱成 cell。
+   - 动态调用：`DynCall { vtable_slot, args }` → 取 vtable 中第 i 个函数指针 → `CallIndirect`（参数 0 为 data 指针，其余按方法签名）。
+   - 泛型函数体内 `T: Trait` 的调用仍是静态单态化，不生成 vtable；只有显式 `dyn` 才动态。
+5. **GC 与生命周期**
+   - 非移动 GC：vtable 指针是静态地址不参与扫描；data 指针指向 GC 堆对象，由 GC 内部指针保活（已有 `owner_of` 内部指针机制），无需 drop 槽（GC 统一回收）。
+   - `&dyn Trait` 的 cell 自身由 GC 托管（`raw_alloc_traced`），避免悬垂。
+6. **分阶段落地**
+   - P0：`&dyn Trait` 单 trait、无关联类型、无泛型方法、`self: &Self` 方法；`DynCoerce` + vtable + `CallIndirect`；e2e 覆盖 `List<&dyn Show>` 遍历多态调用。
+   - P1：`dyn Trait` 带关联类型绑定（`dyn Iterator<Item = i32>`）、`&mut dyn Trait`、跨模块 trait。
+   - P2：多 trait object（`dyn A + B`）、`Box<dyn Trait>`（若引入 Box）、vtable 去重与代码体积优化。
+7. **风险与备选**
+   - 改动面：syntax AST/parser、typeck HIR/类型/推导/强制转换、MIR 表示/降级、codegen 只读数据与间接调用。预计与「闭包函数值」同量级或略大。
+   - 备选方案（若不引入 vtable）：tagged enum 手工分派（用户层可行但样板多）或全局单态化 + 函数指针表（std 内 `enum DynShow { I32(i32), P(P) }`）；首版先做显式 vtable 方案，保持与 Rust 语义一致。

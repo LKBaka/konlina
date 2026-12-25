@@ -122,3 +122,23 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 - 测试：e2e `generic_function_values_and_turbofish`（含 `id::<fn(i32,i32)->i32>(max::<i32>)`、模块路径 turbofish、泛型体内 `max::<T>`）；semantic `turbofish_validates_generic_arity_and_bounds`。
 - 全量：146 项测试通过，`cargo check --workspace --all-targets` 无代码警告。
 - `todo.md`：已把 trait 一致性补齐（P2：overlap/orphan、关联类型默认值、标量 `&Self`、`dyn Trait`）列为 todo，并同步本轮完成项。
+
+## 2026-12-25：`std::iter` 适配器 + Option/Result 便捷方法 + trait 一致性 P2
+
+### 泛型迭代器适配器（纯 std 实现）
+- 关联类型投影打通（泛型适配器结构体字段里出现 `I::Item`）：
+  - `typeck/infer.rs`：`bounds_method` 所有 `Self::Assoc` 统一编码为投影 `__proj__Assoc(self_ty)`（带 bound 时包 `Constrained`）；`infer` 包装层对结果先 `apply(sub)` 再 `normalize_ty`；结构体字面量/变体/模式字段类型与 `lookup_field` 结果 `normalize_ty`；`validate_declarations` 方法返回类型校验用完整关联类型映射并输出实际/声明类型。
+  - `typeck/unify.rs`：新增 `is_open_projection`，根未具体化的投影与任意类型宽松合一（同形投影继续统一根）。
+  - `mir/lower.rs`：`resolve_htype` 对泛型参数上的 `I::Item` 编码为投影，单态化后由 `resolve_projections` 归约。
+- `std/iter.kon`：`Iterator` 新增默认方法 `map<B>/filter/take/skip/enumerate/zip<U>/sum`；新增 `MapIter/FilterIter/TakeIter/SkipIter/EnumerateIter/ZipIter` 及各自 `impl ... Iterator`。
+- `std/option.kon`：`is_some/is_none/unwrap_or/map/and_then`；`std/result.kon`：`is_ok/is_err/unwrap_or/map/map_err`。
+- 用户自定义 `impl Iterator for MyIter` 省略默认方法时，lowering 合成默认方法临时切到 trait 所在模块解析类型（否则 `MapIter` 等按用户模块解析失败）。
+
+### trait 一致性 P2
+- `HirImpl` 增加 `target_args`（目标类型实参模式）与 `in_std`（std 模块树内 impl 标记）。
+- overlap：`impl_target_pattern` 用专属类型变量段构造目标模式，两个 impl 模式 `unify` 成功即报「泛型 impl 重叠」；同目标多 impl（具体但不同实例）报「重复实现 trait（暂不支持特化）」；`impl<T> Trait for T` blanket impl 在 lowering 拒绝；同一 impl 重复绑定关联类型报错。
+- orphan：`trait_external && target_external && !in_std` 报「孤儿规则」；`BUILTIN_TRAITS` 名单 + `std::` 前缀 + 内建/List/Unit 判定外部性。
+- 关联类型默认值：typeck 校验/归一与 MIR `lookup_assoc`（`impl_assocs` 合并 `trait_assoc_defaults`，`Self` 映射到具体目标类型）均支持省略 `type Item`；默认值可引用 `Self`。
+- 标量 `&Self` 接收者：`&局部标量` 改为装箱成 GC cell（`box_value` 写 `PtrSet`）；`collect_boxed_binds` 扫描 `&x` 的标量绑定使其按 cell 存储；方法调用新增 `lower_receiver`，标量 `&Self` 接收者先装箱再传指针。
+- 测试：semantic `trait_coherence_orphan_and_overlap_rules`、`trait_assoc_type_defaults_and_duplicate_binding`；e2e `iter_adapters_map_filter_take_skip_enumerate_zip`、`option_and_result_convenience_methods`、`scalar_ref_self_receivers_and_assoc_type_defaults`；mir `scalar_references_lower_to_boxed_cells`（原 `rejects_scalar_reference_with_span` 改为验证装箱降级）。
+- `todo.md`：P2 四项勾选完成；`dyn Trait` 保留为设计草案（对象安全、`Ty::Dyn`、胖指针/vtable 表示、`DynCoerce`、`CallIndirect`、分阶段落地）。

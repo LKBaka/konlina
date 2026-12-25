@@ -173,7 +173,11 @@ pub struct HirImpl {
     pub trait_name: Option<String>,
     /// 目标类型规范名（如 `geo::Point`）。
     pub target: String,
+    /// 目标类型的泛型实参模式（如 `impl<T> Foo for Wrap<T>` 的 `[T]`），用于 overlap 检测。
+    pub target_args: Vec<HType>,
     pub generics: Vec<String>,
+    /// 该 impl 是否定义在标准库 `std` 模块树内（orphan 规则用：std 自身的 impl 放行）。
+    pub in_std: bool,
     /// 关联类型绑定 `type Item = ...;`。
     pub assoc_types: Vec<(String, HType)>,
     /// 方法函数规范名（对应 HirItem::Function 的 name）。

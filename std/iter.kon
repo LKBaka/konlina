@@ -100,6 +100,175 @@ pub trait Iterator {
         };
         acc
     }
+
+    // ---- 适配器（消耗 self，返回惰性迭代器）----
+    // 说明：语言暂不支持 `where Self::Item: Num` 之类的关联类型约束，
+    // 因此 `sum` 一类需要元素运算的方法留待 trait 约束补齐；求和可写
+    // `it.fold(0, |a, b| a + b)`。
+
+    /// 把每个元素映射为 `f(item)`。
+    fn map<B>(self: Self, f: fn(Self::Item) -> B) -> MapIter<Self, B> {
+        MapIter { inner: self, f: f }
+    }
+
+    /// 只保留使 `f(item)` 为真的元素。
+    fn filter(self: Self, f: fn(Self::Item) -> bool) -> FilterIter<Self> {
+        FilterIter { inner: self, f: f }
+    }
+
+    /// 最多取前 `n` 个元素。
+    fn take(self: Self, n: i32) -> TakeIter<Self> {
+        TakeIter { inner: self, remaining: n }
+    }
+
+    /// 跳过前 `n` 个元素。
+    fn skip(self: Self, n: i32) -> SkipIter<Self> {
+        SkipIter { inner: self, to_skip: n }
+    }
+
+    /// 为每个元素配上从 0 开始的序号：`(i32, Item)`。
+    fn enumerate(self: Self) -> EnumerateIter<Self> {
+        EnumerateIter { inner: self, idx: 0 }
+    }
+
+    /// 与另一个迭代器逐对拉链：`(Self::Item, U::Item)`，任一耗尽即结束。
+    fn zip<U>(self: Self, other: U) -> ZipIter<Self, U> {
+        ZipIter { inner: self, other: other }
+    }
+}
+
+/// `map` 适配器：`Item = B`。
+pub struct MapIter<I, Out> {
+    inner: I,
+    f: fn(I::Item) -> Out,
+}
+
+impl<I: Iterator, Out> Iterator for MapIter<I, Out> {
+    type Item = Out;
+    fn next(self: &Self) -> Option<Out> {
+        match self.inner.next() {
+            Some(v) => Some(self.f(v)),
+            None => None
+        }
+    }
+}
+
+/// `filter` 适配器：`Item = I::Item`。
+pub struct FilterIter<I> {
+    inner: I,
+    f: fn(I::Item) -> bool,
+}
+
+impl<I: Iterator> Iterator for FilterIter<I> {
+    type Item = I::Item;
+    fn next(self: &Self) -> Option<I::Item> {
+        let done = false;
+        let out = None;
+        while !done {
+            match self.inner.next() {
+                Some(v) => {
+                    if self.f(v) {
+                        out = Some(v);
+                        done = true;
+                    };
+                },
+                None => { done = true; }
+            }
+        };
+        out
+    }
+}
+
+/// `take` 适配器：最多产出前 `remaining` 个元素。
+pub struct TakeIter<I> {
+    inner: I,
+    remaining: i32,
+}
+
+impl<I: Iterator> Iterator for TakeIter<I> {
+    type Item = I::Item;
+    fn next(self: &Self) -> Option<I::Item> {
+        if self.remaining <= 0 { return None; };
+        match self.inner.next() {
+            Some(v) => {
+                self.remaining = self.remaining - 1;
+                Some(v)
+            },
+            None => None
+        }
+    }
+}
+
+/// `skip` 适配器：先丢弃 `to_skip` 个元素再产出。
+pub struct SkipIter<I> {
+    inner: I,
+    to_skip: i32,
+}
+
+impl<I: Iterator> Iterator for SkipIter<I> {
+    type Item = I::Item;
+    fn next(self: &Self) -> Option<I::Item> {
+        let done = false;
+        let out = None;
+        while !done {
+            if self.to_skip > 0 {
+                match self.inner.next() {
+                    Some(_) => { self.to_skip = self.to_skip - 1; },
+                    None => { done = true; }
+                }
+            } else {
+                match self.inner.next() {
+                    Some(v) => {
+                        out = Some(v);
+                        done = true;
+                    },
+                    None => { done = true; }
+                }
+            }
+        };
+        out
+    }
+}
+
+/// `enumerate` 适配器：`Item = (i32, I::Item)`。
+pub struct EnumerateIter<I> {
+    inner: I,
+    idx: i32,
+}
+
+impl<I: Iterator> Iterator for EnumerateIter<I> {
+    type Item = (i32, I::Item);
+    fn next(self: &Self) -> Option<(i32, I::Item)> {
+        match self.inner.next() {
+            Some(v) => {
+                let i = self.idx;
+                self.idx = self.idx + 1;
+                Some((i, v))
+            },
+            None => None
+        }
+    }
+}
+
+/// `zip` 适配器：`Item = (I::Item, J::Item)`。
+pub struct ZipIter<I, J> {
+    inner: I,
+    other: J,
+}
+
+impl<I: Iterator, J: Iterator> Iterator for ZipIter<I, J> {
+    type Item = (I::Item, J::Item);
+    fn next(self: &Self) -> Option<(I::Item, J::Item)> {
+        match self.inner.next() {
+            Some(a) => {
+                match self.other.next() {
+                    Some(b) => Some((a, b)),
+                    None => None
+                }
+            },
+            None => None
+        }
+    }
 }
 
 /// 半开区间迭代器 `[start, end)`，元素为递增的 `i32`。

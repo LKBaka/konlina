@@ -1550,3 +1550,131 @@ fn main() -> i32 {
     assert_eq!(out, "9 8 4 5 2 ");
     assert_eq!(code, 0);
 }
+
+#[test]
+fn iter_adapters_map_filter_take_skip_enumerate_zip() {
+    let src = r#"
+use std::iter::{Iterator, ToIter, range, range_inclusive};
+use std::vec::Vec;
+
+fn main() -> i32 {
+    let v: Vec<i32> = Vec::new();
+    v.push(1); v.push(2); v.push(3); v.push(4); v.push(5);
+    let it = v.to_iter().map(|x| x * 2).filter(|x| x > 4).take(2);
+    let done = false;
+    let s = 0;
+    while !done {
+        match it.next() {
+            Some(x) => { s = s + x; print(x); print(" "); },
+            None => { done = true; }
+        }
+    };
+    print("| "); print(s); print("\n");
+
+    let it2 = range(0, 6).skip(2).enumerate();
+    let done2 = false;
+    while !done2 {
+        match it2.next() {
+            Some((i, x)) => { print(i); print(":"); print(x); print(" "); },
+            None => { done2 = true; }
+        }
+    };
+    print("\n");
+
+    let it3 = range(0, 3).zip(range_inclusive(10, 12));
+    let done3 = false;
+    let acc = 0;
+    while !done3 {
+        match it3.next() {
+            Some((a, b)) => { acc = acc + a * b; },
+            None => { done3 = true; }
+        }
+    };
+    print(acc); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("iteradapt", src);
+    assert_eq!(out, "6 8 | 14\n0:2 1:3 2:4 3:5 \n35\n");
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn option_and_result_convenience_methods() {
+    let src = r#"
+use std::option::Option;
+use std::result::Result;
+
+fn main() -> i32 {
+    let o = Some(5);
+    let n: Option<i32> = None;
+    print(o.is_some()); print(" "); print(o.is_none()); print(" ");
+    print(n.is_some()); print(" "); print(n.is_none()); print(" ");
+    print(o.unwrap_or(9)); print(" "); print(n.unwrap_or(9)); print(" ");
+    print(o.map(|x| x + 1).unwrap_or(0)); print(" ");
+    print(n.map(|x| x + 1).unwrap_or(0)); print(" ");
+    print(o.and_then(|x| Some(x * 2)).unwrap_or(-1)); print(" ");
+    print(n.and_then(|x| Some(x * 2)).unwrap_or(-1)); print("\n");
+
+    let r: Result<i32, String> = Ok(7);
+    let e: Result<i32, String> = Err("bad");
+    print(r.is_ok()); print(" "); print(r.is_err()); print(" ");
+    print(e.is_ok()); print(" "); print(e.is_err()); print(" ");
+    print(r.unwrap_or(3)); print(" "); print(e.unwrap_or(3)); print(" ");
+    print(r.map(|x| x * 3).unwrap_or(0)); print(" ");
+    print(e.map(|x| x * 3).unwrap_or(0)); print(" ");
+    match e.map_err(|s| s + "!") { Ok(v) => print(v), Err(m) => print(m) };
+    print(" ");
+    match r.map_err(|s| s + "!") { Ok(v) => print(v), Err(m) => print(m) };
+    print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("optresmeth", src);
+    assert_eq!(
+        out,
+        "true false false true 5 9 6 0 10 -1\ntrue false false true 7 3 21 0 bad! 7\n"
+    );
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn scalar_ref_self_receivers_and_assoc_type_defaults() {
+    let src = r#"
+trait Show {
+    fn show(self: &Self) -> i32;
+    fn doubled(self: &Self) -> i32 { self.show() * 2 }
+}
+impl Show for i32 { fn show(self: &Self) -> i32 { *self } }
+impl Show for bool { fn show(self: &Self) -> i32 { if *self { 1 } else { 0 } } }
+
+trait MyIter {
+    type Item = i32;
+    fn next(self: &Self) -> Option<Self::Item>;
+}
+struct C { n: i32 }
+impl MyIter for C {
+    fn next(self: &Self) -> Option<i32> { Some(self.n) }
+}
+
+fn inc(x: &i32) -> i32 { *x + 1 }
+
+fn main() -> i32 {
+    let x = 5;
+    let b = true;
+    print(x.show()); print(" "); print(x.doubled()); print(" ");
+    print(b.show()); print(" "); print(b.doubled()); print(" ");
+    print(inc(&x)); print(" ");
+    let c = C { n: 4 };
+    match c.next() {
+        Some(v) => print(v),
+        None => print(0)
+    };
+    print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("scalarref", src);
+    assert_eq!(out, "5 10 1 2 6 4\n");
+    assert_eq!(code, 0);
+}

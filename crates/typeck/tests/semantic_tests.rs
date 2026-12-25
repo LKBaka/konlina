@@ -640,3 +640,95 @@ fn turbofish_validates_generic_arity_and_bounds() {
         "fn max<T: Ord>(a: T, b: T) -> T { a }\nfn main() { let f = max::<i32>; let x = f(1, 2); }",
     );
 }
+
+#[test]
+fn trait_coherence_orphan_and_overlap_rules() {
+    // orphan 规则：用户代码不能为外部类型（内建/std）实现外部 trait（std/内建 trait）
+    let msg = check_err(
+        "use std::iter::Iterator;\n\
+         struct Foo { x: i32 }\n\
+         impl Iterator for i32 { type Item = i32; fn next(self: &Self) -> bool { true } }",
+    );
+    assert!(msg.contains("孤儿规则"), "{}", msg);
+    // 为用户自定义 trait 实现内建类型是允许的
+    checked_ok(
+        "trait T { fn f(self: &Self) -> i32; }\n\
+         impl T for i32 { fn f(self: &Self) -> i32 { *self } }",
+    );
+    // 为外部 trait 实现用户类型是允许的（受孤儿规则约束的另一半）
+    checked_ok(
+        "use std::iter::Iterator;\n\
+         use std::option::Option;\n\
+         struct C { x: i32 }\n\
+         impl Iterator for C { type Item = i32; fn next(self: &Self) -> Option<i32> { None } }",
+    );
+
+    // overlap：泛型 impl 与具体 impl 可相交 → 报重叠
+    let msg = check_err(
+        "trait T { fn f(self: &Self) -> i32; }\n\
+         struct W<X> { v: X }\n\
+         impl<X> T for W<X> { fn f(self: &Self) -> i32 { 1 } }\n\
+         impl T for W<i32> { fn f(self: &Self) -> i32 { 2 } }",
+    );
+    assert!(msg.contains("泛型 impl 重叠"), "{}", msg);
+    // 两个不同具体实例的 impl 当前也不支持（同目标只允许一个 impl）
+    let msg = check_err(
+        "trait T { fn f(self: &Self) -> i32; }\n\
+         struct W<X> { v: X }\n\
+         impl T for W<i32> { fn f(self: &Self) -> i32 { 1 } }\n\
+         impl T for W<bool> { fn f(self: &Self) -> i32 { 2 } }",
+    );
+    assert!(msg.contains("重复实现 trait"), "{}", msg);
+    // 泛型 impl 对非泛型目标（如 Vec 上的 Iterator 适配器）不应误报重叠
+    checked_ok(
+        "use std::iter::{Iterator, ToIter};\n\
+         use std::vec::Vec;\n\
+         struct Pair<I> { inner: I }\n\
+         impl<I: Iterator> Iterator for Pair<I> {\n\
+             type Item = I::Item;\n\
+             fn next(self: &Self) -> Option<I::Item> { self.inner.next() }\n\
+         }\n\
+         fn f(v: Vec<i32>) -> i32 { let p = Pair { inner: v.to_iter() }; p.count() }",
+    );
+
+    // blanket impl（目标是类型参数）明确拒绝
+    let msg = check_err(
+        "trait T { fn f(self: &Self) -> i32; }\n\
+         impl<X> T for X { fn f(self: &Self) -> i32 { 1 } }",
+    );
+    assert!(msg.contains("blanket impl"), "{}", msg);
+}
+
+#[test]
+fn trait_assoc_type_defaults_and_duplicate_binding() {
+    // trait 侧关联类型默认值，impl 可省略 `type Item`
+    checked_ok(
+        "trait MyIter {\n\
+             type Item = i32;\n\
+             fn next(self: &Self) -> Option<Self::Item>;\n\
+         }\n\
+         struct C { n: i32 }\n\
+         impl MyIter for C { fn next(self: &Self) -> Option<i32> { Some(self.n) } }\n\
+         fn f() -> i32 { let c = C { n: 1 }; c.next().unwrap_or(0) }",
+    );
+    // 默认值引用 Self
+    checked_ok(
+        "trait Same { type Item = Self; fn me(self: &Self) -> Self::Item; }\n\
+         struct P { x: i32 }\n\
+         impl Same for P { fn me(self: &Self) -> P { P { x: 1 } } }",
+    );
+    // 无默认值时仍要求 impl 绑定
+    let msg = check_err(
+        "trait MyIter { type Item; fn next(self: &Self) -> Self::Item; }\n\
+         struct C { n: i32 }\n\
+         impl MyIter for C { fn next(self: &Self) -> i32 { 1 } }",
+    );
+    assert!(msg.contains("缺少关联类型"), "{}", msg);
+    // 同一 impl 重复绑定关联类型应报错
+    let msg = check_err(
+        "trait MyIter { type Item; fn next(self: &Self) -> Self::Item; }\n\
+         struct C { n: i32 }\n\
+         impl MyIter for C { type Item = i32; type Item = i32; fn next(self: &Self) -> i32 { 1 } }",
+    );
+    assert!(msg.contains("重复绑定关联类型"), "{}", msg);
+}

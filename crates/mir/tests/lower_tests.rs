@@ -103,10 +103,15 @@ fn print_lowers_to_runtime_call() {
 }
 
 #[test]
-fn rejects_scalar_reference_with_span() {
-    let err = mir("fn main() -> i32 { let x = 1; let r = &x; 0 }").unwrap_err();
-    assert!(err.message.contains("标量引用"), "{}", err.message);
-    assert!(err.span.line >= 1);
+fn scalar_references_lower_to_boxed_cells() {
+    let m = mir("fn main() -> i32 { let x = 1; let r = &x; *r }").unwrap();
+    let f = &m.functions[0];
+    let has_box = f
+        .blocks
+        .iter()
+        .flat_map(|b| b.stmts.iter())
+        .any(|s| matches!(s, MirStmt::PtrSet { .. }));
+    assert!(has_box, "标量引用应降级为 cell 装箱 + 指针读写");
 }
 
 #[test]

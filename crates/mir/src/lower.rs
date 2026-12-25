@@ -123,6 +123,8 @@ struct ModuleCtx<'a> {
     boxed_binds: HashSet<u32>,
     /// impl 关联类型绑定：目标类型名 → impl 条目（单态化时解析 `T::Item` 投影）。
     impl_assocs: HashMap<String, Vec<ImplAssocEntry>>,
+    /// trait 侧关联类型默认值：trait 规范名 → { 关联类型名 → 默认类型 }。
+    trait_assoc_defaults: HashMap<String, HashMap<String, HType>>,
 }
 
 /// 递归剥掉类型检查期的 `Constrained(...)` 约束外壳（单态化后约束已满足）。
@@ -314,17 +316,40 @@ impl<'a> ModuleCtx<'a> {
             extra_hir: RefCell::new(HashMap::new()),
             extra_checked: RefCell::new(HashMap::new()),
             extra_captures: RefCell::new(HashMap::new()),
-            boxed_binds: collect_boxed_binds(hir),
+            boxed_binds: collect_boxed_binds(hir, &checked.bind_types),
             impl_assocs: HashMap::new(),
+            trait_assoc_defaults: HashMap::new(),
         };
 
         // `Option` / `Result` 已迁到 std::option / std::result，
         // 作为普通泛型枚举随标准库 HIR 项在此注册。
 
+        // trait 侧关联类型默认值（`type Item = ...;`），impl 省略绑定时可回退使用。
+        for item in &hir.items {
+            if let HirItem::Trait(t) = item {
+                let mut defaults = HashMap::new();
+                for (an, def, _bounds) in &t.assoc_types {
+                    if let Some(h) = def {
+                        defaults.insert(an.clone(), h.clone());
+                    }
+                }
+                if !defaults.is_empty() {
+                    ctx.trait_assoc_defaults.insert(t.name.clone(), defaults);
+                }
+            }
+        }
+
         for item in &hir.items {
             if let HirItem::Impl(im) = item {
-                if !im.assoc_types.is_empty() {
-                    let assoc: HashMap<String, HType> = im.assoc_types.iter().cloned().collect();
+                let mut assoc: HashMap<String, HType> = im
+                    .trait_name
+                    .as_ref()
+                    .and_then(|tn| ctx.trait_assoc_defaults.get(tn).cloned())
+                    .unwrap_or_default();
+                for (k, v) in &im.assoc_types {
+                    assoc.insert(k.clone(), v.clone());
+                }
+                if !assoc.is_empty() {
                     ctx.impl_assocs
                         .entry(im.target.clone())
                         .or_default()
@@ -577,6 +602,17 @@ impl<'a> ModuleCtx<'a> {
                     if let Some(t) = vars.get(&name) {
                         return t.clone();
                     }
+                    // 泛型参数上的关联类型投影（`I::Item`）：与 typeck 一致编码为
+                    // `__proj__Item(I 的实际类型)`，由 resolve_projections 继续归约。
+                    if path.len() >= 2 {
+                        if let Some(root_ty) = vars.get(&path[0]) {
+                            let assoc = path[1..].join("::");
+                            return Ty::App(
+                                format!("__proj__{}", assoc),
+                                vec![root_ty.clone()],
+                            );
+                        }
+                    }
                 }
                 let args: Vec<Ty> = args
                     .iter()
@@ -720,12 +756,14 @@ impl<'a> ModuleCtx<'a> {
             .find(|e| e.assoc.contains_key(assoc) && trait_matches(e))
             .or_else(|| entries.iter().find(|e| e.assoc.contains_key(assoc)))?;
         let ht = entry.assoc.get(assoc)?;
-        let vars: HashMap<String, Ty> = entry
+        let mut vars: HashMap<String, Ty> = entry
             .generics
             .iter()
             .cloned()
-            .zip(args.into_iter())
+            .zip(args.iter().cloned())
             .collect();
+        // trait 侧默认值可能引用 `Self`，映射到具体目标类型。
+        vars.insert("Self".into(), Ty::App(target.to_string(), args.clone()));
         let resolved = self.resolve_htype(ht, &vars);
         Some(self.resolve_projections(&resolved, gen_names, gen_args, bounds))
     }
@@ -2102,10 +2140,10 @@ impl<'a> FnLower<'a> {
                 let ity = self.expr_ty(inner)?;
                 let m = self.ctx.mir_ty(&ity, span)?;
                 if !is_composite_mir(m) {
-                    return Err(err(
-                        "代码生成暂不支持标量引用 `&T`（当前仅支持引用堆对象与按引用捕获的绑定）",
-                        span,
-                    ));
+                    // 标量取引用：把值装入临时 cell，引用即 cell 指针（与按引用捕获的标量一致）。
+                    let v = self.lower_expr(inner)?;
+                    let cell = self.box_value(v, &ity, span)?;
+                    return Ok(MirOperand::Copy(cell));
                 }
                 if let HirExprKind::Var(Resolved::Local(id)) = &inner.kind {
                     if let Some(lid) = self.bind_map.get(id).copied() {
@@ -2607,6 +2645,29 @@ impl<'a> FnLower<'a> {
         }
     }
 
+    /// 降级方法接收者：标量 `&Self` 接收者（如 `impl Show for i32 { fn show(self: &Self) }`）
+    /// 需要把标量值装入临时 cell，并把 cell 指针作为引用传入（与 `&局部标量` 的装箱一致）。
+    fn lower_receiver(
+        &mut self,
+        base: &HirExpr,
+        pty: &Ty,
+        pm: MirTy,
+        span: Span,
+    ) -> MResult<Option<MirOperand>> {
+        let pty_c = strip_constrained(pty);
+        if let Ty::Ref(inner) = &pty_c {
+            let base_ty = self.expr_ty(base)?;
+            let base_c = strip_constrained(&base_ty);
+            let inner_m = self.ctx.mir_ty(inner, span)?;
+            if !matches!(base_c, Ty::Ref(_)) && !is_composite_mir(inner_m) && !is_composite_mir(pm) {
+                let op = self.lower_expr(base)?;
+                let cell = self.box_value(op, &base_c, span)?;
+                return Ok(Some(MirOperand::Copy(cell)));
+            }
+        }
+        self.lower_one_arg(base, pty, pm)
+    }
+
     fn lower_method_call(
         &mut self,
         e: &HirExpr,
@@ -2702,7 +2763,7 @@ impl<'a> FnLower<'a> {
         }
         let mut ops = Vec::new();
         // 接收者
-        if let Some(op) = self.lower_one_arg(base, &sig.param_tys[0], sig.params[0])? {
+        if let Some(op) = self.lower_receiver(base, &sig.param_tys[0], sig.params[0], span)? {
             ops.push(op);
         }
         for ((a, pty), pm) in args
@@ -2801,7 +2862,7 @@ impl<'a> FnLower<'a> {
             ));
         }
         let mut ops = Vec::new();
-        if let Some(op) = self.lower_one_arg(base, &sig.param_tys[0], sig.params[0])? {
+        if let Some(op) = self.lower_receiver(base, &sig.param_tys[0], sig.params[0], span)? {
             ops.push(op);
         }
         for ((a, pty), pm) in args
@@ -3220,18 +3281,32 @@ fn lit_to_const(lit: &Literal) -> MirConst {
 
 /// 扫描所有函数体里的闭包：被闭包体内赋值或 `&` 取址的自由绑定必须按引用捕获，
 /// 使用 GC 堆上的单槽 cell 让外层与闭包共享同一份存储。
-fn collect_boxed_binds(hir: &HirProgram) -> HashSet<u32> {
+fn collect_boxed_binds(hir: &HirProgram, bind_types: &HashMap<u32, Ty>) -> HashSet<u32> {
     let mut out = HashSet::new();
     for item in &hir.items {
         let HirItem::Function(f) = item else { continue };
         // 函数参数相对闭包是自由绑定，因此这里从空 bound 开始扫描。
         let mut bound: HashSet<u32> = HashSet::new();
-        scan_boxed_in(&f.body, &mut bound, &mut out);
+        scan_boxed_in(&f.body, &mut bound, &mut out, bind_types);
     }
     out
 }
 
-fn scan_boxed_in(e: &HirExpr, bound: &mut HashSet<u32>, out: &mut HashSet<u32>) {
+/// 标量绑定（数值 / bool / char）：其 `&T` 需要装箱成 cell 才能取地址。
+fn is_scalar_bind_ty(ty: &Ty) -> bool {
+    match ty {
+        Ty::Constrained(inner, _) => is_scalar_bind_ty(inner),
+        Ty::Con(name) => name != "String",
+        _ => false,
+    }
+}
+
+fn scan_boxed_in(
+    e: &HirExpr,
+    bound: &mut HashSet<u32>,
+    out: &mut HashSet<u32>,
+    bind_types: &HashMap<u32, Ty>,
+) {
     match &e.kind {
         HirExprKind::Lit(_)
         | HirExprKind::Var(_)
@@ -3251,16 +3326,16 @@ fn scan_boxed_in(e: &HirExpr, bound: &mut HashSet<u32>, out: &mut HashSet<u32>) 
                     out.insert(id);
                 }
             }
-            scan_boxed_in(body, bound, out);
+            scan_boxed_in(body, bound, out, bind_types);
         }
         HirExprKind::Let { bind, value, body, .. } => {
-            scan_boxed_in(value, bound, out);
+            scan_boxed_in(value, bound, out, bind_types);
             bound.insert(bind.id);
-            scan_boxed_in(body, bound, out);
+            scan_boxed_in(body, bound, out, bind_types);
             bound.remove(&bind.id);
         }
         HirExprKind::Match { scrutinee, arms } => {
-            scan_boxed_in(scrutinee, bound, out);
+            scan_boxed_in(scrutinee, bound, out, bind_types);
             for arm in arms {
                 let mut pats: Vec<Bind> = Vec::new();
                 arm.pat.binds(&mut pats);
@@ -3269,53 +3344,62 @@ fn scan_boxed_in(e: &HirExpr, bound: &mut HashSet<u32>, out: &mut HashSet<u32>) 
                     bound.insert(*id);
                 }
                 if let Some(g) = &arm.guard {
-                    scan_boxed_in(g, bound, out);
+                    scan_boxed_in(g, bound, out, bind_types);
                 }
-                scan_boxed_in(&arm.body, bound, out);
+                scan_boxed_in(&arm.body, bound, out, bind_types);
                 for id in inserted {
                     bound.remove(&id);
                 }
             }
         }
         HirExprKind::If { cond, then, els } => {
-            scan_boxed_in(cond, bound, out);
-            scan_boxed_in(then, bound, out);
+            scan_boxed_in(cond, bound, out, bind_types);
+            scan_boxed_in(then, bound, out, bind_types);
             if let Some(e) = els {
-                scan_boxed_in(e, bound, out);
+                scan_boxed_in(e, bound, out, bind_types);
             }
         }
         HirExprKind::Binary { lhs, rhs, .. } => {
-            scan_boxed_in(lhs, bound, out);
-            scan_boxed_in(rhs, bound, out);
+            scan_boxed_in(lhs, bound, out, bind_types);
+            scan_boxed_in(rhs, bound, out, bind_types);
+        }
+        // 对局部标量取引用（`&x`）：把该绑定装箱成 cell，`&x` 才能得到稳定地址。
+        HirExprKind::Unary { op: UnOp::Ref, expr } => {
+            if let HirExprKind::Var(Resolved::Local(id)) = &expr.kind {
+                if bind_types.get(id).map_or(false, is_scalar_bind_ty) {
+                    out.insert(*id);
+                }
+            }
+            scan_boxed_in(expr, bound, out, bind_types);
         }
         HirExprKind::Unary { expr, .. }
         | HirExprKind::Field { base: expr, .. }
         | HirExprKind::Try(expr)
         | HirExprKind::Loop(expr)
-        | HirExprKind::Await(expr) => scan_boxed_in(expr, bound, out),
+        | HirExprKind::Await(expr) => scan_boxed_in(expr, bound, out, bind_types),
         HirExprKind::Index { base, index } => {
-            scan_boxed_in(base, bound, out);
-            scan_boxed_in(index, bound, out);
+            scan_boxed_in(base, bound, out, bind_types);
+            scan_boxed_in(index, bound, out, bind_types);
         }
         HirExprKind::Call { callee, args } => {
-            scan_boxed_in(callee, bound, out);
+            scan_boxed_in(callee, bound, out, bind_types);
             for a in args {
-                scan_boxed_in(a, bound, out);
+                scan_boxed_in(a, bound, out, bind_types);
             }
         }
         HirExprKind::Tuple(items) | HirExprKind::Array(items) | HirExprKind::Block(items) => {
             for i in items {
-                scan_boxed_in(i, bound, out);
+                scan_boxed_in(i, bound, out, bind_types);
             }
         }
         HirExprKind::StructLit { fields, .. } => {
             for (_, v) in fields {
-                scan_boxed_in(v, bound, out);
+                scan_boxed_in(v, bound, out, bind_types);
             }
         }
-        HirExprKind::Return(Some(v)) => scan_boxed_in(v, bound, out),
+        HirExprKind::Return(Some(v)) => scan_boxed_in(v, bound, out, bind_types),
         HirExprKind::Return(None) => {}
-        HirExprKind::Cast { expr, .. } => scan_boxed_in(expr, bound, out),
+        HirExprKind::Cast { expr, .. } => scan_boxed_in(expr, bound, out, bind_types),
     }
 }
 

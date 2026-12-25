@@ -58,6 +58,17 @@ pub fn unify(t1: &Ty, t2: &Ty) -> UResult<Subst> {
         (Ty::Constrained(a, _), b) => unify(a, b),
         (a, Ty::Constrained(b, _)) => unify(a, b),
 
+        // 尚未具体化的关联类型投影（根含泛型参数/推导变量）：具体化后在单态化阶段归约，
+        // 这里与任意类型宽松合一，不施加约束；同形投影则继续统一其根类型。
+        (a, b) if is_open_projection(a) || is_open_projection(b) => {
+            if let (Ty::App(na, xs), Ty::App(nb, ys)) = (a, b) {
+                if na == nb && xs.len() == ys.len() {
+                    return unify_many(xs, ys);
+                }
+            }
+            Ok(Subst::new())
+        }
+
         (Ty::Fun(p1, _), Ty::Fun(p2, _)) => Err(UnifyError::Arity {
             expected: p1.len(),
             actual: p2.len(),
@@ -73,6 +84,19 @@ pub fn unify(t1: &Ty, t2: &Ty) -> UResult<Subst> {
 
         _ => Err(UnifyError::Mismatch(t1.clone(), t2.clone())),
     }
+}
+
+/// 是否为根尚未具体化的关联类型投影 `__proj__Assoc(T)`（T 含 Rigid/Var 或嵌套开放投影）。
+fn is_open_projection(t: &Ty) -> bool {
+    fn open_root(t: &Ty) -> bool {
+        match t {
+            Ty::Rigid(_) | Ty::Var(_) => true,
+            Ty::App(name, args) if name.starts_with("__proj__") => args.iter().any(open_root),
+            Ty::Constrained(inner, _) => open_root(inner),
+            _ => false,
+        }
+    }
+    matches!(t, Ty::App(name, args) if name.starts_with("__proj__") && args.len() == 1 && open_root(&args[0]))
 }
 
 fn unify_many(xs: &[Ty], ys: &[Ty]) -> UResult<Subst> {

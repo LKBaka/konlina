@@ -7,3 +7,43 @@ pub enum Option<T> {
     Some(T),
     None,
 }
+
+impl<T> Option<T> {
+    pub fn is_some(self: &Option<T>) -> bool {
+        match self {
+            Some(_) => true,
+            None => false
+        }
+    }
+
+    pub fn is_none(self: &Option<T>) -> bool {
+        match self {
+            Some(_) => false,
+            None => true
+        }
+    }
+
+    /// 有值则取出，否则返回 `default`。
+    pub fn unwrap_or(self: &Option<T>, default: T) -> T {
+        match self {
+            Some(v) => v,
+            None => default
+        }
+    }
+
+    /// 把 `Some(v)` 映射为 `Some(f(v))`，`None` 保持不变。
+    pub fn map<U>(self: &Option<T>, f: fn(T) -> U) -> Option<U> {
+        match self {
+            Some(v) => Some(f(v)),
+            None => None
+        }
+    }
+
+    /// 把 `Some(v)` 交给 `f`（`f` 自身返回 `Option`），`None` 保持不变。
+    pub fn and_then<U>(self: &Option<T>, f: fn(T) -> Option<U>) -> Option<U> {
+        match self {
+            Some(v) => f(v),
+            None => None
+        }
+    }
+}

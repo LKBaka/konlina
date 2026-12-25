@@ -7,3 +7,43 @@ pub enum Result<T, E> {
     Ok(T),
     Err(E),
 }
+
+impl<T, E> Result<T, E> {
+    pub fn is_ok(self: &Result<T, E>) -> bool {
+        match self {
+            Ok(_) => true,
+            Err(_) => false
+        }
+    }
+
+    pub fn is_err(self: &Result<T, E>) -> bool {
+        match self {
+            Ok(_) => false,
+            Err(_) => true
+        }
+    }
+
+    /// 成功则取出值，否则返回 `default`。
+    pub fn unwrap_or(self: &Result<T, E>, default: T) -> T {
+        match self {
+            Ok(v) => v,
+            Err(_) => default
+        }
+    }
+
+    /// 把 `Ok(v)` 映射为 `Ok(f(v))`，`Err` 保持不变。
+    pub fn map<U>(self: &Result<T, E>, f: fn(T) -> U) -> Result<U, E> {
+        match self {
+            Ok(v) => Ok(f(v)),
+            Err(e) => Err(e)
+        }
+    }
+
+    /// 把 `Err(e)` 映射为 `Err(f(e))`，`Ok` 保持不变。
+    pub fn map_err<F>(self: &Result<T, E>, f: fn(E) -> F) -> Result<T, F> {
+        match self {
+            Ok(v) => Ok(v),
+            Err(e) => Err(f(e))
+        }
+    }
+}

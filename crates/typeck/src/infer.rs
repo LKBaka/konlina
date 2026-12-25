@@ -169,8 +169,10 @@ struct TraitInfo {
 struct ImplInfo {
     trait_name: Option<String>,
     target: String,
+    target_args: Vec<HType>,
     /// impl 块的泛型参数名（如 `impl<T> ...` 的 `["T"]`）。
     generics: Vec<String>,
+    in_std: bool,
     assoc_types: Vec<(String, HType)>,
     methods: Vec<String>,
     span: Span,
@@ -399,7 +401,9 @@ impl Inferencer {
                     self.impls.push(ImplInfo {
                         trait_name: im.trait_name.clone(),
                         target: im.target.clone(),
+                        target_args: im.target_args.clone(),
                         generics: im.generics.clone(),
+                        in_std: im.in_std,
                         assoc_types: im.assoc_types.clone(),
                         methods: im.methods.clone(),
                         span: im.span,
@@ -444,20 +448,53 @@ impl Inferencer {
 
     /// 校验 trait 声明与 impl 块：supertrait、方法集合与签名、关联类型。
     fn validate_declarations(&self) -> IResult<()> {
-        // 一致性：同一目标不能重复实现同一 trait；同一目标上方法名不能重复
-        // （当前代码生成按 `Target::method` 生成符号，重名/重复 impl 会撞符号）。
-        let mut trait_impls: HashMap<(String, String), Span> = HashMap::new();
+        // 一致性校验：
+        // - orphan 规则：用户代码不能为外部类型（std/内建）实现外部 trait（std 自身 impl 放行）；
+        // - overlap 规则：同一 trait 对同一目标类型的多个 impl 若泛型实参模式可相交即重叠报错；
+        // - 同一目标上方法名不能重复（代码生成按 `Target::method` 生成符号，会撞符号）。
+        let mut trait_impls: HashMap<(String, String), (Span, Ty)> = HashMap::new();
         let mut method_owners: HashMap<(String, String), Span> = HashMap::new();
-        for im in &self.impls {
+        for (idx, im) in self.impls.iter().enumerate() {
             if let Some(tn) = &im.trait_name {
-                if trait_impls
-                    .insert((im.target.clone(), tn.clone()), im.span)
-                    .is_some()
-                {
+                let trait_external =
+                    tn.starts_with("std::") || BUILTIN_TRAITS.contains(&tn.as_str());
+                let target_external = is_external_type_name(&im.target);
+                if trait_external && target_external && !im.in_std {
                     return Err(InferError::Custom(
-                        format!("重复实现 trait `{}` for `{}`", tn, im.target),
+                        format!(
+                            "孤儿规则：不能为外部类型 `{}` 实现外部 trait `{}`",
+                            im.target, tn
+                        ),
                         im.span,
                     ));
+                }
+                let pat = self.impl_target_pattern(im, idx);
+                if let Some((_prev_span, prev_pat)) =
+                    trait_impls.insert((im.target.clone(), tn.clone()), (im.span, pat.clone()))
+                {
+                    let overlap = unify(&prev_pat, &pat).is_ok();
+                    let msg = if overlap {
+                        format!(
+                            "泛型 impl 重叠（重复实现 trait `{}` for `{}`）：存在可相交的 impl",
+                            tn, im.target
+                        )
+                    } else {
+                        format!(
+                            "重复实现 trait `{}` for `{}`（同一泛型目标暂不支持特化/多个 impl）",
+                            tn, im.target
+                        )
+                    };
+                    return Err(InferError::Custom(msg, im.span));
+                }
+                // 同一 impl 内关联类型绑定不得重复
+                let mut seen_assoc: HashSet<&str> = HashSet::new();
+                for (an, _) in &im.assoc_types {
+                    if !seen_assoc.insert(an.as_str()) {
+                        return Err(InferError::Custom(
+                            format!("重复绑定关联类型 `{}`", an),
+                            im.span,
+                        ));
+                    }
                 }
             }
             let prefix = format!("{}::", im.target);
@@ -505,12 +542,14 @@ impl Inferencer {
                 }
 
                 // 3) 关联类型（含 trait 声明的 bounds 校验）
-                let im_vars: HashMap<String, Ty> = im
+                let mut im_vars: HashMap<String, Ty> = im
                     .generics
                     .iter()
                     .enumerate()
                     .map(|(i, g)| (g.clone(), Ty::Var(i as TyVar)))
                     .collect();
+                // trait 侧默认值里可能引用 `Self`，映射到目标类型（泛型实参与 impl_vars 同号）。
+                im_vars.insert("Self".into(), impl_self_ty(im, 0));
                 for (an, default, bounds) in &tinfo.assoc_types {
                     let bound_ht = im
                         .assoc_types
@@ -615,16 +654,29 @@ impl Inferencer {
             tvars.insert(g.clone(), Ty::Var(8000 + i as TyVar));
         }
         tvars.insert("Self".into(), impl_self_ty(im, 7000));
+        // 关联类型绑定里的 impl 泛型参数（如 `type Item = I::Item`）必须映射到与 `Self`
+        // 相同的 7000 号变量，否则 `I::Item` 会退化成未知具名类型而无法与方法签名统一。
+        let assoc_map: HashMap<String, Ty> = im
+            .generics
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (g.clone(), Ty::Var(7000 + i as TyVar)))
+            .collect();
         for (an, default, _bounds) in &tinfo.assoc_types {
-            let bound = im
+            let own = im
                 .assoc_types
                 .iter()
                 .find(|(n, _)| n == an)
-                .map(|(_, h)| h.clone())
-                .or_else(|| default.clone());
-            if let Some(h) = bound {
-                tvars.insert(format!("Self::{}", an), resolve_hty(&h, &HashMap::new()));
-            }
+                .map(|(_, h)| h.clone());
+            let resolved = if let Some(h) = own {
+                resolve_hty(&h, &assoc_map)
+            } else if let Some(h) = default {
+                // trait 侧默认值可能引用 `Self` / trait 泛型，用完整的 tvars 解析。
+                resolve_hty(h, &tvars)
+            } else {
+                continue;
+            };
+            tvars.insert(format!("Self::{}", an), resolved);
         }
         let exp_params: Vec<Ty> = expected.params.iter().map(|h| resolve_hty(h, &tvars)).collect();
         let exp_ret = expected
@@ -671,11 +723,32 @@ impl Inferencer {
         }
         if unify(&act_ret, &exp_ret).is_err() {
             return Err(InferError::Custom(
-                format!("方法 `{}` 返回类型与 trait `{}` 声明不一致", mname, tname),
+                format!(
+                    "方法 `{}` 返回类型与 trait `{}` 声明不一致（实际 {:?}，声明 {:?}）",
+                    mname, tname, act_ret, exp_ret
+                ),
                 sig.span,
             ));
         }
         Ok(())
+    }
+
+    /// 把 impl 目标类型表示为带专属类型变量的模式（每个 impl 用互不相同的变量段），
+    /// 用于 overlap 检测：两个模式可合一即存在共同实例（重叠）。
+    fn impl_target_pattern(&self, im: &ImplInfo, idx: usize) -> Ty {
+        let base = 100_000u32 + (idx as u32) * 64;
+        let vars: HashMap<String, Ty> = im
+            .generics
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (g.clone(), Ty::Var(base + i as TyVar)))
+            .collect();
+        let args: Vec<Ty> = im
+            .target_args
+            .iter()
+            .map(|h| resolve_hty(h, &vars))
+            .collect();
+        Ty::App(im.target.clone(), args)
     }
 
     /// 目标类型是否显式实现了某 trait（自身有对应 impl，或内建实现）。
@@ -745,17 +818,28 @@ impl Inferencer {
             if im.target != target {
                 continue;
             }
-            let Some((_, ht)) = im.assoc_types.iter().find(|(n, _)| n == assoc) else {
-                continue;
-            };
-            let vars: HashMap<String, Ty> = im
+            let mut vars: HashMap<String, Ty> = im
                 .generics
                 .iter()
                 .cloned()
                 .zip(args.iter().cloned())
                 .collect();
-            let t = resolve_hty(ht, &vars);
-            return Some(self.normalize_ty(&t));
+            if let Some((_, ht)) = im.assoc_types.iter().find(|(n, _)| n == assoc) {
+                let t = resolve_hty(ht, &vars);
+                return Some(self.normalize_ty(&t));
+            }
+            // impl 未显式绑定：回退到 trait 声明的关联类型默认值（`type Item = ...;`）。
+            if let Some(tr) = &im.trait_name {
+                if let Some(tinfo) = self.traits.get(tr) {
+                    if let Some((_, Some(def), _)) =
+                        tinfo.assoc_types.iter().find(|(n, ..)| n == assoc)
+                    {
+                        vars.insert("Self".into(), base.clone());
+                        let t = resolve_hty(def, &vars);
+                        return Some(self.normalize_ty(&t));
+                    }
+                }
+            }
         }
         None
     }
@@ -1046,6 +1130,8 @@ impl Inferencer {
 
     fn infer(&mut self, env: &Env, expr: &HirExpr) -> IResult<(Subst, Ty)> {
         let (sub, ty) = self.infer_inner(env, expr)?;
+        // 先应用本次替换并归约关联类型投影，避免具体化后的投影继续参与合一。
+        let ty = self.normalize_ty(&ty.apply(&sub));
         self.expr_types.insert(expr.id, ty.clone());
         Ok((sub, ty))
     }
@@ -1470,7 +1556,7 @@ impl Inferencer {
                                 span,
                             }
                         })?;
-                        let declared = resolve_hty(ht, &vars).apply(&sub);
+                        let declared = self.normalize_ty(&resolve_hty(ht, &vars).apply(&sub));
                         let su = unify(vty, &declared).map_err(|e| InferError::Unify(e, span))?;
                         sub = compose(&sub, &su);
                     }
@@ -1515,7 +1601,7 @@ impl Inferencer {
                                 field: fname.clone(),
                                 span,
                             })?;
-                        let declared = resolve_hty(ht, &vars).apply(&sub);
+                        let declared = self.normalize_ty(&resolve_hty(ht, &vars).apply(&sub));
                         let su = unify(vty, &declared).map_err(|e| InferError::Unify(e, span))?;
                         sub = compose(&sub, &su);
                     }
@@ -1823,7 +1909,7 @@ impl Inferencer {
                 let mut sub = s;
                 let mut binds = Vec::new();
                 for (p, ht) in args.iter().zip(info.tuple_fields.iter()) {
-                    let ft = resolve_hty(ht, &vars).apply(&sub);
+                    let ft = self.normalize_ty(&resolve_hty(ht, &vars).apply(&sub));
                     let (sp, b) = self.check_pattern(p, &ft, span)?;
                     sub = compose(&sub, &sp);
                     binds.extend(b);
@@ -1860,7 +1946,7 @@ impl Inferencer {
                                 field: fname.clone(),
                                 span,
                             })?;
-                        let ft = resolve_hty(ht, &vars).apply(&sub);
+                        let ft = self.normalize_ty(&resolve_hty(ht, &vars).apply(&sub));
                         let (sp, b) = self.check_pattern(p, &ft, span)?;
                         sub = compose(&sub, &sp);
                         binds.extend(b);
@@ -2084,7 +2170,7 @@ impl Inferencer {
                 // 1) 用户 struct 字段（泛型字段按实参替换）
                 if let Some(fields) = self.struct_fields.get(type_name).cloned() {
                     if let Some((_, ty)) = fields.iter().find(|(n, _)| n == name) {
-                        return Ok(subst_vars(ty, &args));
+                        return Ok(self.normalize_ty(&subst_vars(ty, &args)));
                     }
                 }
                 // 2) impl 方法派发（含 trait impl 方法）
@@ -2101,7 +2187,7 @@ impl Inferencer {
                     }
                 }
                 // 3) trait 默认方法
-                if let Some(ty) = self.trait_default_method(type_name, name)? {
+                if let Some(ty) = self.trait_default_method(type_name, &Ty::App(type_name.clone(), args.clone()), name)? {
                     return Ok(ty);
                 }
                 // 4) 内建容器方法
@@ -2194,12 +2280,12 @@ impl Inferencer {
                 }
                 vars.insert("Self".into(), self_ty.clone());
                 for (an, _, abounds) in &tinfo.assoc_types {
-                    // 只有声明了 trait 约束的关联类型（如 `type Iter: Iterator;`）才产带约束的
-                    // 投影，让泛型体继承约束；无 bound 的关联类型保持原有推导变量行为。
+                    // 关联类型一律编码为投影 `__proj__Assoc(Self)`：具体化后归约为真实类型；
+                    // 声明了约束的（如 `type Iter: Iterator;`）再包一层 `Constrained` 以继承方法派发。
+                    let proj = Ty::App(format!("__proj__{}", an), vec![self_ty.clone()]);
                     let ty = if abounds.is_empty() {
-                        self.fresh_ty()
+                        proj
                     } else {
-                        let proj = Ty::App(format!("__proj__{}", an), vec![self_ty.clone()]);
                         Ty::Constrained(Box::new(proj), abounds.clone())
                     };
                     vars.insert(format!("Self::{}", an), ty);
@@ -2258,7 +2344,7 @@ impl Inferencer {
     }
 
     /// 查找由 trait 默认实现提供的实例方法。
-    fn trait_default_method(&mut self, target: &str, name: &str) -> IResult<Option<Ty>> {
+    fn trait_default_method(&mut self, target: &str, receiver: &Ty, name: &str) -> IResult<Option<Ty>> {
         let impls = self.impls.clone();
         for im in &impls {
             if im.target != target {
@@ -2275,23 +2361,39 @@ impl Inferencer {
                 vars.insert(g.clone(), self.fresh_ty());
             }
             vars.insert("Self".into(), impl_self_ty(im, 7000));
+            let assoc_map: HashMap<String, Ty> = im
+                .generics
+                .iter()
+                .enumerate()
+                .map(|(i, g)| (g.clone(), Ty::Var(7000 + i as TyVar)))
+                .collect();
             for (an, default, _bounds) in &tinfo.assoc_types {
-                let bound = im
+                let own = im
                     .assoc_types
                     .iter()
                     .find(|(n, _)| n == an)
-                    .map(|(_, h)| h.clone())
-                    .or_else(|| default.clone());
-                if let Some(h) = bound {
-                    vars.insert(format!("Self::{}", an), resolve_hty(&h, &HashMap::new()));
-                }
+                    .map(|(_, h)| h.clone());
+                let resolved = if let Some(h) = own {
+                    resolve_hty(&h, &assoc_map)
+                } else if let Some(h) = default {
+                    resolve_hty(h, &vars)
+                } else {
+                    continue;
+                };
+                vars.insert(format!("Self::{}", an), resolved);
             }
             let params: Vec<Ty> = mi.params.iter().map(|h| resolve_hty(h, &vars)).collect();
             let ret = mi.ret.as_ref().map(|h| resolve_hty(h, &vars)).unwrap_or_else(Ty::unit);
-            if params.is_empty() {
-                return Ok(Some(Ty::Fun(Vec::new(), Box::new(ret))));
-            }
-            return Ok(Some(Ty::Fun(params[1..].to_vec(), Box::new(ret))));
+            // 把 impl 的泛型变量（7000 段）与真实接收者类型合一，使默认方法也能在泛型目标上
+            // （如 `MapIter<Range, i32>.map(...)`）得到正确的 `Self` 替换。
+            let su = unify(&impl_self_ty(im, 7000), &strip_refs(receiver))
+                .unwrap_or_else(|_| Subst::new());
+            let rest: Vec<Ty> = if params.is_empty() {
+                Vec::new()
+            } else {
+                params[1..].iter().map(|p| p.apply(&su)).collect()
+            };
+            return Ok(Some(Ty::Fun(rest, Box::new(ret.apply(&su)))));
         }
         Ok(None)
     }
@@ -2463,6 +2565,11 @@ fn is_builtin_con_name(name: &str) -> bool {
         "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" | "bool"
             | "char" | "String"
     )
+}
+
+/// 是否为“外部类型”（标准库或内建类型），用于 orphan 规则判断。
+fn is_external_type_name(name: &str) -> bool {
+    name.starts_with("std::") || is_builtin_con_name(name) || matches!(name, "List" | "Unit")
 }
 
 /// 构造 impl 的 `Self` 类型：内建类型为 `Ty::Con`，其余为带 impl 泛型变量的 `Ty::App`。

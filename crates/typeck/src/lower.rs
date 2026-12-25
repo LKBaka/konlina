@@ -445,12 +445,26 @@ impl<'a> LowerCtx<'a> {
                 Item::Impl(im) => {
                     let generics: Vec<String> =
                         im.generics.iter().map(|g| g.name.clone()).collect();
-                    let target = match &im.target {
-                        Type::Named { path, .. } => {
-                            self.resolve_type_path(path, im.target.span())?.join("::")
+                    let gset: HashSet<&str> = generics.iter().map(|x| x.as_str()).collect();
+                    let (target, target_args) = match &im.target {
+                        Type::Named { path, args, .. } => {
+                            if path.len() == 1 && gset.contains(path[0].as_str()) {
+                                return self.err(
+                                    "暂不支持 blanket impl：`impl<...> Trait for T` 的目标不能是类型参数",
+                                    im.target.span(),
+                                );
+                            }
+                            let canon =
+                                self.resolve_type_path(path, im.target.span())?.join("::");
+                            let hargs = args
+                                .iter()
+                                .map(|a| self.lower_type(a, &gset))
+                                .collect::<LResult<Vec<_>>>()?;
+                            (canon, hargs)
                         }
                         other => return self.err("impl 目标暂只支持具名类型", other.span()),
                     };
+                    let in_std = module.first().map(|s| s == "std").unwrap_or(false);
                     let target_segs: Vec<String> =
                         target.split("::").map(|s| s.to_string()).collect();
                     let trait_name = match &im.trait_path {
@@ -498,8 +512,22 @@ impl<'a> LowerCtx<'a> {
                                     span: tm.span,
                                 };
                                 let mname = format!("{}::{}", target, tm.name);
-                                let hf = self
-                                    .lower_function_with_generics(&synth, mname.clone(), &im.generics)?;
+                                // 默认方法签名/方法体里的类型（如 `MapIter`）属于 trait 所在模块，
+                                // 合成时临时切到该模块解析，否则用户 impl 会按自己的模块解析失败。
+                                let trait_mod: Vec<String> = tn
+                                    .rsplit_once("::")
+                                    .map(|(m, _)| {
+                                        m.split("::").map(|s| s.to_string()).collect()
+                                    })
+                                    .unwrap_or_default();
+                                let saved_mod = std::mem::replace(&mut self.module, trait_mod);
+                                let lowered = self.lower_function_with_generics(
+                                    &synth,
+                                    mname.clone(),
+                                    &im.generics,
+                                );
+                                self.module = saved_mod;
+                                let hf = lowered?;
                                 methods.push(mname);
                                 out.push(HirItem::Function(hf));
                             }
@@ -510,7 +538,9 @@ impl<'a> LowerCtx<'a> {
                     out.push(HirItem::Impl(HirImpl {
                         trait_name,
                         target,
+                        target_args,
                         generics,
+                        in_std,
                         assoc_types,
                         methods,
                         span: im.span,
