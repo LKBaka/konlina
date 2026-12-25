@@ -439,3 +439,16 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
   - debug 构建下 `infer_inner` 单帧栈占用大（约 50KB），深嵌套函数（原 `parse_string` 的 else-if 链深度 38）会撑爆 2MB 测试线程栈；已拆 `parse_escape`/`parse_unicode_escape` 把最大深度降到 30。
   - JSON 暂不支持浮点/指数数字与 `\u` 代理对（明确报错）；`Json::Num` 为 `i32`。
 - **测试**：e2e `std_json_parse_access_and_stringify`（含 `gc_collect` 后访问、转义、`\u`、`to_string` 往返）、`std_json_rejects_invalid_input`（17 种非法输入）、`tuple_fields_survive_gc`；更新 `stdlib_modules_compile_and_run` 与 `examples/std_demo.kon` 用 `j.to_string()`。全量 156 项通过。
+
+## 2026-12-25 续：`std::hashmap` + `std::hash`（纯 Konlina）
+
+- **`std/hash.kon`**：`pub trait Hash { fn hash(self: &Self) -> i32; }` + `i32/i64/bool/char/String` 实现（i32 用 i64 乘法取模混合、String 按字节多项式滚动哈希，结果非负）。
+- **`std/hashmap.kon`**：开放寻址（线性探测 + 墓碑）泛型哈希表
+  - `enum Slot<K, V> { Empty, Tomb, Full(K, V) }`；`pub struct HashMap<K, V> { slots: Vec<Slot<K, V>>, n, filled }`。
+  - `impl<K: Eq + Hash, V> HashMap<K, V>`：`new/with_capacity/len/is_empty/capacity/grow/place/insert/get/contains_key/remove/clear/entries/keys/values`；负载 `(filled+1)*4 >= cap*3` 时 2 倍扩容重散列，`grow` 用 `saved_n` 恢复 `n`（`place` 会自增）；删除写墓碑、插入优先复用探测路径首个墓碑。
+  - 桶下标对负哈希归一化 `((h % cap) + cap) % cap`（Konlina `%` 对负数左操作数返回负值；自定义 `Hash` 溢出为负也能安全存取）。
+  - `impl<K: Eq + Hash, V> ToIter for HashMap<K, V>`（`Iter = VecIter<(K, V)>`，走 `entries()`），支持 `for (k, v) in map`。
+  - `std/mod.kon` 注册 `pub mod hash; pub mod hashmap;`。
+- **关于自定义结构体键**：`HashMap<K, V>` 内 `k == key` 在单态化后正确派发到 `P::eq`（此前 h5 探针失败实为探针 `P::hash` 的 i32 乘法溢出成负哈希，并非编译器缺口）；已加负哈希归一化与结构体键回归测试。
+- **已知边界**：`Hash` 返回值约定非负（哈希表已容错负值）；无 `iter()`/迭代器适配器（`ToIter` 一次性导出 `Vec<(K,V)>`）；无 `entry` API / `HashMap` 的 `Clone`/`Eq`；`Eq` trait 需显式提供 `fn eq(self: &Self, other: Self) -> bool`（空 `impl Eq for P {}` 暂不支持）。
+- **测试**：e2e `std_hashmap_basic_ops_grow_remove_and_iterate`、`std_hashmap_string_bool_char_and_struct_keys_survive_gc`；semantic `hashmap_generic_methods_typecheck`。全量 159 项通过。

@@ -161,3 +161,11 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
   - `parse_string` 拆分转义解析，避免 debug 构建 2MB 线程栈溢出（typeck 推导最大深度 38→30）。
   - `lower_tests::mir()` 改走 `check_annotated`。
 - 测试：e2e 3 项（`std_json_parse_access_and_stringify`、`std_json_rejects_invalid_input`、`tuple_fields_survive_gc`）；全量 156 项通过。
+
+
+## 2026-12-25 续：`std::hashmap` + `std::hash`
+
+- 新增 `std/hash.kon`（`Hash` trait + i32/i64/bool/char/String 实现）与 `std/hashmap.kon`（`Slot<K,V>` 枚举 + 开放寻址线性探测 + 墓碑 + 3/4 负载 2 倍扩容 + `ToIter` 遍历），`std/mod.kon` 导出。
+- 排查记录：自定义结构体键在 `HashMap<P, i32>` 中 `get` 返回 `None` 并非编译器缺口——`P::hash` 里 `self.x.hash() * 31` 的 i32 乘法溢出成负数，`h % cap` 得负桶下标；`HashMap` 三处桶下标改为 `((key.hash() % cap) + cap) % cap` 归一化，探针与回归均通过。
+- 无需编译器改动；`k == key` 在单态化实例中经 `try_operator_overload` 正常派发 `P::eq`（h10 探针 + e2e 结构体键覆盖）。
+- 测试：e2e `std_hashmap_basic_ops_grow_remove_and_iterate`、`std_hashmap_string_bool_char_and_struct_keys_survive_gc`；semantic `hashmap_generic_methods_typecheck`；全量 159 项通过。

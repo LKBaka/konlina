@@ -749,3 +749,32 @@ fn iter_collect_returns_vec_of_item() {
     );
     assert!(msg.contains("type mismatch") || msg.contains("不匹配") || msg.contains("类型"), "{}", msg);
 }
+
+#[test]
+fn hashmap_generic_methods_typecheck() {
+    // 泛型结构体 + 泛型 impl 方法：K: Eq + Hash 约束下调用 insert/get/len
+    checked_ok(
+        "use std::hashmap::HashMap;\n\
+         use std::hash::Hash;\n\
+         fn f() -> i32 {\n\
+             let m: HashMap<i32, i32> = HashMap::new();\n\
+             m.insert(1, 2);\n\
+             m.get(1).unwrap_or(0)\n\
+         }\n\
+         fn g() -> i32 {\n\
+             let m: HashMap<String, i32> = HashMap::new();\n\
+             m.insert(\"a\", 1);\n\
+             m.len()\n\
+         }",
+    );
+    // 泛型函数中使用 HashMap 并返回 Option<V>
+    checked_ok(
+        "use std::hashmap::HashMap;\n\
+         use std::hash::Hash;\n\
+         use std::option::Option;\n\
+         fn put<K: Eq + Hash, V>(k: K, v: V) -> Option<V> {\n\
+             let m: HashMap<K, V> = HashMap::new();\n\
+             m.insert(k, v)\n\
+         }",
+    );
+}

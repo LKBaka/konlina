@@ -1903,3 +1903,146 @@ fn main() -> i32 {
     assert_eq!(out, "key1=val1 key2=val2 \n");
     assert_eq!(code, 0);
 }
+
+#[test]
+fn std_hashmap_basic_ops_grow_remove_and_iterate() {
+    let src = r#"
+use std::hashmap::HashMap;
+
+fn main() -> i32 {
+    let m: HashMap<i32, i32> = HashMap::new();
+    print(m.len()); print(" "); print(m.is_empty()); print("\n");
+    let i = 0;
+    while i < 200 {
+        m.insert(i, i * 3);
+        i = i + 1;
+    };
+    print(m.len()); print(" "); print(m.capacity()); print("\n");
+    print(m.get(7).unwrap_or(-1)); print(" ");
+    print(m.get(199).unwrap_or(-1)); print(" ");
+    print(m.get(200).unwrap_or(-1)); print("\n");
+    // 覆盖返回旧值且不增长
+    match m.insert(7, 700) { Some(old) => print(old), None => print("none") };
+    print(" "); print(m.get(7).unwrap_or(-1)); print(" "); print(m.len()); print("\n");
+    // 删除偶数键：墓碑不破坏探测链
+    let k = 0;
+    while k < 200 {
+        if k % 2 == 0 { let _r = m.remove(k); };
+        k = k + 1;
+    };
+    print(m.len()); print(" ");
+    print(m.contains_key(2)); print(" ");
+    print(m.get(3).unwrap_or(-1)); print("\n");
+    // 墓碑复用
+    let u = 0;
+    while u < 100 {
+        m.insert(u * 2, u + 500);
+        u = u + 1;
+    };
+    print(m.len()); print(" ");
+    print(m.get(0).unwrap_or(-1)); print(" ");
+    print(m.get(198).unwrap_or(-1)); print("\n");
+    // for-in 遍历（走 ToIter）
+    let small: HashMap<i32, i32> = HashMap::new();
+    small.insert(1, 10);
+    small.insert(2, 20);
+    small.insert(3, 30);
+    let cnt = 0;
+    let sum = 0;
+    for (key, val) in small {
+        cnt = cnt + 1;
+        sum = sum + key + val;
+    };
+    print(cnt); print(" "); print(sum); print("\n");
+    // clear
+    m.clear();
+    print(m.len()); print(" "); print(m.is_empty()); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("hashmap1", src);
+    let expected = "0 true\n200 512\n21 597 -1\n21 700 200\n100 false 9\n200 500 599\n3 66\n0 true\n";
+    assert_eq!(out, expected);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn std_hashmap_string_bool_char_and_struct_keys_survive_gc() {
+    let src = r#"
+use std::hashmap::HashMap;
+use std::hash::Hash;
+use std::string::from_i32;
+use std::gc::collect;
+
+struct P { x: i32, y: i32 }
+impl Hash for P {
+    fn hash(self: &P) -> i32 {
+        let h: i64 = (self.x.hash() as i64) * (31 as i64) + (self.y.hash() as i64);
+        (h % (1000000007 as i64)) as i32
+    }
+}
+impl Eq for P {
+    fn eq(self: &P, other: P) -> bool { self.x == other.x && self.y == other.y }
+}
+
+struct Neg { v: i32 }
+impl Hash for Neg {
+    fn hash(self: &Neg) -> i32 { -5 }
+}
+impl Eq for Neg {
+    fn eq(self: &Neg, other: Neg) -> bool { self.v == other.v }
+}
+
+fn main() -> i32 {
+    let sm: HashMap<String, i32> = HashMap::new();
+    let s = 0;
+    while s < 60 {
+        let key = "k" + from_i32(s);
+        sm.insert(key, s + 1000);
+        s = s + 1;
+    };
+    collect();
+    print(sm.len()); print(" ");
+    print(sm.get("k0").unwrap_or(-1)); print(" ");
+    print(sm.get("k59").unwrap_or(-1)); print(" ");
+    print(sm.get("k60").unwrap_or(-1)); print("\n");
+
+    let bm: HashMap<bool, i32> = HashMap::new();
+    bm.insert(true, 1);
+    bm.insert(false, 0);
+    print(bm.get(true).unwrap_or(-1)); print(" "); print(bm.get(false).unwrap_or(-1)); print("\n");
+
+    let cm: HashMap<char, i32> = HashMap::new();
+    cm.insert('a', 1);
+    cm.insert('z', 26);
+    print(cm.get('a').unwrap_or(-1)); print(" "); print(cm.get('z').unwrap_or(-1)); print(" ");
+    print(cm.get('q').unwrap_or(-1)); print("\n");
+
+    // 自定义结构体键：运算符 == 派发到 P::eq，Hash 走 P::hash
+    let pm: HashMap<P, i32> = HashMap::new();
+    let p = P { x: 1, y: 2 };
+    pm.insert(p, 10);
+    let q = P { x: 1, y: 2 };
+    print(pm.get(q).unwrap_or(-1)); print(" ");
+    let r = P { x: 3, y: 4 };
+    print(pm.get(r).unwrap_or(-1)); print(" ");
+    print(pm.contains_key(q)); print(" ");
+    match pm.remove(q) { Some(v) => print(v), None => print("none") };
+    print(" "); print(pm.len()); print("\n");
+
+    // 负哈希实现也按归一化后的桶下标存取
+    let nm: HashMap<Neg, i32> = HashMap::new();
+    let a = Neg { v: 9 };
+    nm.insert(a, 7);
+    let b = Neg { v: 9 };
+    print(nm.get(b).unwrap_or(-1)); print(" ");
+    let c = Neg { v: 8 };
+    print(nm.get(c).unwrap_or(-1)); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("hashmap2", src);
+    let expected = "60 1000 1059 -1\n1 0\n1 26 -1\n10 -1 true 10 0\n7 -1\n";
+    assert_eq!(out, expected);
+    assert_eq!(code, 0);
+}

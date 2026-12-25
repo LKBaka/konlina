@@ -9,6 +9,8 @@ pub mod json;
 pub mod bytes;
 pub mod vec;
 pub mod iter;
+pub mod hash;
+pub mod hashmap;
 pub mod config;
 pub mod error;
 pub mod gc;

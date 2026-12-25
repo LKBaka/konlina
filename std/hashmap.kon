@@ -1,0 +1,247 @@
+//! `std::hashmap`：开放寻址（线性探测 + 墓碑）的泛型哈希表。
+//!
+//! 键类型需满足 `Eq + Hash`；值按句柄/标量拷贝（GC 语义）。
+//! 槽位为 `Slot<K, V>` 枚举（Empty / Tomb / Full），以 `Vec` 存储；
+//! 负载因子超过 3/4 时按 2 倍扩容并重新散列。
+use std::hash::Hash;
+use std::iter::{ToIter, VecIter};
+use std::option::Option;
+use std::vec::Vec;
+
+enum Slot<K, V> {
+    Empty,
+    Tomb,
+    Full(K, V),
+}
+
+pub struct HashMap<K, V> {
+    slots: Vec<Slot<K, V>>,
+    n: i32,
+    filled: i32,
+}
+
+impl<K: Eq + Hash, V> HashMap<K, V> {
+    pub fn new() -> HashMap<K, V> {
+        HashMap { slots: Vec::new(), n: 0, filled: 0 }
+    }
+
+    pub fn with_capacity(cap: i32) -> HashMap<K, V> {
+        let c = if cap < 8 { 8 } else { cap };
+        let slots: Vec<Slot<K, V>> = Vec::new();
+        let i = 0;
+        while i < c {
+            slots.push(Slot::Empty);
+            i = i + 1;
+        };
+        HashMap { slots: slots, n: 0, filled: 0 }
+    }
+
+    pub fn len(self: &HashMap<K, V>) -> i32 {
+        self.n
+    }
+
+    pub fn is_empty(self: &HashMap<K, V>) -> bool {
+        self.n == 0
+    }
+
+    /// 实际桶数量（测试/诊断用）。
+    pub fn capacity(self: &HashMap<K, V>) -> i32 {
+        self.slots.len()
+    }
+
+    fn grow(self: &HashMap<K, V>) {
+        let old = self.slots;
+        let old_len = old.len();
+        let newcap = if old_len == 0 { 8 } else { old_len * 2 };
+        let fresh: Vec<Slot<K, V>> = Vec::new();
+        let i = 0;
+        while i < newcap {
+            fresh.push(Slot::Empty);
+            i = i + 1;
+        };
+        self.slots = fresh;
+        self.filled = 0;
+        // 重新散列不改变有效元素个数：place 会自增 n，结束后恢复原值。
+        let saved_n = self.n;
+        // 旧槽位里的有效项逐个重新放置（键唯一，不会触发替换分支）
+        let j = 0;
+        while j < old_len {
+            match old.get(j) {
+                Some(Slot::Full(k, v)) => { self.place(k, v); },
+                _ => {}
+            };
+            j = j + 1;
+        };
+        self.n = saved_n;
+    }
+
+    /// 把键值对放入当前表（表非空且已保证有空槽）；键已存在时返回旧值。
+    fn place(self: &HashMap<K, V>, key: K, value: V) -> Option<V> {
+        let cap = self.slots.len();
+        // 对负哈希做归一化：`h % cap` 可能为负，`((h % cap) + cap) % cap` 落入 [0, cap)。
+        let start = ((key.hash() % cap) + cap) % cap;
+        let i = start;
+        let first_tomb = -1;
+        let done = false;
+        let out: Option<V> = None;
+        while !done {
+            match self.slots.get(i) {
+                Some(Slot::Full(k, v)) => {
+                    if k == key {
+                        self.slots.set(i, Slot::Full(key, value));
+                        out = Some(v);
+                        done = true;
+                    } else {
+                        i = (i + 1) % cap;
+                    }
+                },
+                Some(Slot::Tomb) => {
+                    if first_tomb < 0 {
+                        first_tomb = i;
+                    };
+                    i = (i + 1) % cap;
+                },
+                _ => {
+                    // Empty：优先复用探测路径上遇到的第一个墓碑
+                    if first_tomb >= 0 {
+                        self.slots.set(first_tomb, Slot::Full(key, value));
+                    } else {
+                        self.slots.set(i, Slot::Full(key, value));
+                        self.filled = self.filled + 1;
+                    };
+                    self.n = self.n + 1;
+                    done = true;
+                }
+            }
+        };
+        out
+    }
+
+    /// 插入键值对；键已存在时覆盖并返回旧值。
+    pub fn insert(self: &HashMap<K, V>, key: K, value: V) -> Option<V> {
+        if self.slots.len() == 0 {
+            self.grow();
+        } else if (self.filled + 1) * 4 >= self.slots.len() * 3 {
+            self.grow();
+        };
+        self.place(key, value)
+    }
+
+    pub fn get(self: &HashMap<K, V>, key: K) -> Option<V> {
+        let cap = self.slots.len();
+        if cap == 0 {
+            return None;
+        };
+        let start = ((key.hash() % cap) + cap) % cap;
+        let i = start;
+        let done = false;
+        let out: Option<V> = None;
+        while !done {
+            match self.slots.get(i) {
+                Some(Slot::Full(k, v)) => {
+                    if k == key {
+                        out = Some(v);
+                        done = true;
+                    } else {
+                        i = (i + 1) % cap;
+                    }
+                },
+                Some(Slot::Tomb) => { i = (i + 1) % cap; },
+                _ => { done = true; }
+            }
+        };
+        out
+    }
+
+    pub fn contains_key(self: &HashMap<K, V>, key: K) -> bool {
+        match self.get(key) {
+            Some(_) => true,
+            None => false
+        }
+    }
+
+    /// 删除键；返回被删除的值。槽位记为墓碑，后续插入可复用。
+    pub fn remove(self: &HashMap<K, V>, key: K) -> Option<V> {
+        let cap = self.slots.len();
+        if cap == 0 {
+            return None;
+        };
+        let start = ((key.hash() % cap) + cap) % cap;
+        let i = start;
+        let done = false;
+        let out: Option<V> = None;
+        while !done {
+            match self.slots.get(i) {
+                Some(Slot::Full(k, v)) => {
+                    if k == key {
+                        self.slots.set(i, Slot::Tomb);
+                        self.n = self.n - 1;
+                        out = Some(v);
+                        done = true;
+                    } else {
+                        i = (i + 1) % cap;
+                    }
+                },
+                Some(Slot::Tomb) => { i = (i + 1) % cap; },
+                _ => { done = true; }
+            }
+        };
+        out
+    }
+
+    pub fn clear(self: &HashMap<K, V>) {
+        self.slots = Vec::new();
+        self.n = 0;
+        self.filled = 0;
+    }
+
+    /// 按桶顺序导出所有键值对（`for (k, v) in map` 走 `ToIter` 也用它）。
+    pub fn entries(self: &HashMap<K, V>) -> Vec<(K, V)> {
+        let out: Vec<(K, V)> = Vec::new();
+        let cap = self.slots.len();
+        let i = 0;
+        while i < cap {
+            match self.slots.get(i) {
+                Some(Slot::Full(k, v)) => { out.push((k, v)); },
+                _ => {}
+            };
+            i = i + 1;
+        };
+        out
+    }
+
+    pub fn keys(self: &HashMap<K, V>) -> Vec<K> {
+        let out: Vec<K> = Vec::new();
+        let cap = self.slots.len();
+        let i = 0;
+        while i < cap {
+            match self.slots.get(i) {
+                Some(Slot::Full(k, _)) => { out.push(k); },
+                _ => {}
+            };
+            i = i + 1;
+        };
+        out
+    }
+
+    pub fn values(self: &HashMap<K, V>) -> Vec<V> {
+        let out: Vec<V> = Vec::new();
+        let cap = self.slots.len();
+        let i = 0;
+        while i < cap {
+            match self.slots.get(i) {
+                Some(Slot::Full(_, v)) => { out.push(v); },
+                _ => {}
+            };
+            i = i + 1;
+        };
+        out
+    }
+}
+
+impl<K: Eq + Hash, V> ToIter for HashMap<K, V> {
+    type Iter = VecIter<(K, V)>;
+    fn to_iter(self: Self) -> VecIter<(K, V)> {
+        self.entries().to_iter()
+    }
+}

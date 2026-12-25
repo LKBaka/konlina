@@ -1,0 +1,53 @@
+//! `std::hash`：可哈希键的 `Hash` trait 与内建类型实现。
+//!
+//! 哈希值统一为非负 `i32`（由 64 位乘法/取模混合得到），供 `std::hashmap` 取桶下标。
+pub trait Hash {
+    fn hash(self: &Self) -> i32;
+}
+
+impl Hash for i32 {
+    fn hash(self: &Self) -> i32 {
+        let v: i64 = *self as i64;
+        let h: i64 = v * (2654435761 as i64);
+        let m: i64 = h % (1000000007 as i64);
+        let p: i64 = if m < (0 as i64) { -m } else { m };
+        p as i32
+    }
+}
+
+impl Hash for i64 {
+    fn hash(self: &Self) -> i32 {
+        let v: i64 = *self;
+        let m: i64 = v % (1000000007 as i64);
+        let p: i64 = if m < (0 as i64) { -m } else { m };
+        p as i32
+    }
+}
+
+impl Hash for bool {
+    fn hash(self: &Self) -> i32 {
+        if *self { 1 } else { 0 }
+    }
+}
+
+impl Hash for char {
+    fn hash(self: &Self) -> i32 {
+        let c: i32 = *self as i32;
+        c.hash()
+    }
+}
+
+/// 字符串按字节做多项式滚动哈希（FNV 风格的 i64 版本，避免依赖位运算）。
+impl Hash for String {
+    fn hash(self: &Self) -> i32 {
+        let h: i64 = 1469598103 as i64;
+        let n = self.len();
+        let i = 0;
+        while i < n {
+            let b: i64 = self.byte_at(i) as i64;
+            h = (h * (31 as i64) + b + (1 as i64)) % (1000000007 as i64);
+            i = i + 1;
+        };
+        h as i32
+    }
+}
