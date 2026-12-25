@@ -1,0 +1,94 @@
+//! `std::ord`：全序比较 trait `Ord` 与 `Ordering`。
+//!
+//! `OrdMap` 等有序容器通过 `K: Ord` 的 `cmp` 排序键；
+//! 自定义结构体键实现 `impl Ord for T { fn cmp(self: &Self, other: Self) -> Ordering { ... } }` 即可。
+
+pub enum Ordering {
+    Less,
+    Equal,
+    Greater,
+}
+
+pub trait Ord {
+    fn cmp(self: &Self, other: Self) -> Ordering;
+}
+
+impl Ord for i32 {
+    fn cmp(self: &Self, other: Self) -> Ordering {
+        let a: i32 = *self;
+        if a < other {
+            Ordering::Less
+        } else if a > other {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
+}
+
+impl Ord for i64 {
+    fn cmp(self: &Self, other: Self) -> Ordering {
+        let a: i64 = *self;
+        if a < other {
+            Ordering::Less
+        } else if a > other {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
+}
+
+impl Ord for bool {
+    fn cmp(self: &Self, other: Self) -> Ordering {
+        if *self == other {
+            Ordering::Equal
+        } else if *self {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        }
+    }
+}
+
+impl Ord for char {
+    fn cmp(self: &Self, other: Self) -> Ordering {
+        let a: i32 = *self as i32;
+        let b: i32 = other as i32;
+        if a < b {
+            Ordering::Less
+        } else if a > b {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
+}
+
+/// 字符串按字节字典序比较（前缀短的更小）。
+impl Ord for String {
+    fn cmp(self: &Self, other: Self) -> Ordering {
+        let n1 = self.len();
+        let n2 = other.len();
+        let n = if n1 < n2 { n1 } else { n2 };
+        let i = 0;
+        while i < n {
+            let a = self.byte_at(i);
+            let b = other.byte_at(i);
+            if a < b {
+                return Ordering::Less;
+            };
+            if a > b {
+                return Ordering::Greater;
+            };
+            i = i + 1;
+        };
+        if n1 < n2 {
+            Ordering::Less
+        } else if n1 > n2 {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
+}

@@ -778,3 +778,34 @@ fn hashmap_generic_methods_typecheck() {
          }",
     );
 }
+
+#[test]
+fn ordmap_generic_methods_typecheck() {
+    // 泛型结构体 + Ord 约束：i32/String 键均可
+    checked_ok(
+        "use std::ordmap::OrdMap;\n\
+         use std::ord::Ord;\n\
+         fn f() -> i32 {\n\
+             let m: OrdMap<i32, i32> = OrdMap::new();\n\
+             m.insert(2, 1);\n\
+             m.insert(1, 2);\n\
+             m.get(1).unwrap_or(0)\n\
+         }\n\
+         fn g() -> i32 {\n\
+             let m: OrdMap<String, i32> = OrdMap::new();\n\
+             m.insert(\"b\", 1);\n\
+             m.insert(\"a\", 2);\n\
+             m.len()\n\
+         }",
+    );
+    // 泛型函数中使用 OrdMap
+    checked_ok(
+        "use std::ordmap::OrdMap;\n\
+         use std::ord::Ord;\n\
+         use std::option::Option;\n\
+         fn put<K: Ord, V>(k: K, v: V) -> Option<V> {\n\
+             let m: OrdMap<K, V> = OrdMap::new();\n\
+             m.insert(k, v)\n\
+         }",
+    );
+}

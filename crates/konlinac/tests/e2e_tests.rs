@@ -2046,3 +2046,198 @@ fn main() -> i32 {
     assert_eq!(out, expected);
     assert_eq!(code, 0);
 }
+
+#[test]
+fn std_ordmap_sorted_insert_get_remove_and_iterate() {
+    let src = r#"
+use std::ordmap::OrdMap;
+
+fn main() -> i32 {
+    let m: OrdMap<i32, String> = OrdMap::new();
+    print(m.len()); print(" "); print(m.is_empty()); print("\n");
+    m.insert(3, "c");
+    m.insert(1, "a");
+    m.insert(2, "b");
+    m.insert(0, "z");
+    m.insert(4, "d");
+    // 覆盖返回旧值
+    match m.insert(2, "B") { Some(old) => print(old), None => print("none") };
+    print(" ");
+    print(m.get(2).unwrap_or("x")); print(" ");
+    print(m.get(9).unwrap_or("x")); print(" ");
+    print(m.contains_key(4)); print(" ");
+    print(m.len()); print("\n");
+    // keys / values 升序
+    let ks = m.keys();
+    let i = 0;
+    while i < ks.len() {
+        match ks.get(i) { Some(k) => { print(k); print(" "); }, None => {} };
+        i = i + 1;
+    };
+    print("\n");
+    let vs = m.values();
+    let j = 0;
+    while j < vs.len() {
+        match vs.get(j) { Some(v) => { print(v); print(" "); }, None => {} };
+        j = j + 1;
+    };
+    print("\n");
+    match m.first_key_value() { Some((k, v)) => { print(k); print("="); print(v); }, None => print("none") };
+    print(" ");
+    match m.last_key_value() { Some((k, v)) => { print(k); print("="); print(v); }, None => print("none") };
+    print("\n");
+    // 删除
+    match m.remove(2) { Some(v) => print(v), None => print("none") };
+    print(" ");
+    print(m.contains_key(2)); print(" ");
+    match m.remove(2) { Some(v) => print(v), None => print("none") };
+    print(" ");
+    print(m.len()); print("\n");
+    // for-in 升序
+    let sum = 0;
+    for (k, v) in m {
+        print(k); print(":"); print(v); print(" ");
+        sum = sum + k;
+    };
+    print("| "); print(sum); print("\n");
+    m.clear();
+    print(m.len()); print(" "); print(m.is_empty()); print("\n");
+    match m.first_key_value() { Some((k, v)) => print(k), None => print("none") };
+    print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("ordmap1", src);
+    let expected = "0 true\nb B x true 5\n0 1 2 3 4 \nz a B c d \n0=z 4=d\nB false none 4\n0:z 1:a 3:c 4:d | 8\n0 true\nnone\n";
+    assert_eq!(out, expected);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn std_ordmap_string_char_bool_i64_keys_and_reverse_insert() {
+    let src = r#"
+use std::ordmap::OrdMap;
+
+fn main() -> i32 {
+    let sm: OrdMap<String, i32> = OrdMap::new();
+    sm.insert("banana", 1);
+    sm.insert("apple", 2);
+    sm.insert("cherry", 3);
+    sm.insert("app", 4);
+    let ks = sm.keys();
+    let i = 0;
+    while i < ks.len() {
+        match ks.get(i) { Some(k) => { print(k); print(" "); }, None => {} };
+        i = i + 1;
+    };
+    print("| "); print(sm.get("apple").unwrap_or(-1)); print(" "); print(sm.get("ap").unwrap_or(-1)); print("\n");
+
+    // 逆序插入 20 个键
+    let rm: OrdMap<i32, i32> = OrdMap::new();
+    let j = 20;
+    while j > 0 {
+        rm.insert(j, j * 2);
+        j = j - 1;
+    };
+    print(rm.len()); print(" ");
+    match rm.first_key_value() { Some((k, v)) => { print(k); print(":"); print(v); }, None => print("none") };
+    print(" ");
+    match rm.last_key_value() { Some((k, v)) => { print(k); print(":"); print(v); }, None => print("none") };
+    print("\n");
+
+    let cm: OrdMap<char, i32> = OrdMap::new();
+    cm.insert('z', 26);
+    cm.insert('a', 1);
+    cm.insert('m', 13);
+    let cks = cm.keys();
+    let t = 0;
+    while t < cks.len() {
+        match cks.get(t) { Some(c) => { print(c); print(" "); }, None => {} };
+        t = t + 1;
+    };
+    print("| "); print(cm.get('m').unwrap_or(-1)); print("\n");
+
+    let bm: OrdMap<bool, i32> = OrdMap::new();
+    bm.insert(true, 1);
+    bm.insert(false, 0);
+    let bks = bm.keys();
+    let u = 0;
+    while u < bks.len() {
+        match bks.get(u) { Some(b) => { print(b); print(" "); }, None => {} };
+        u = u + 1;
+    };
+    print("| "); print(bm.get(true).unwrap_or(-1)); print("\n");
+
+    let lm: OrdMap<i64, i32> = OrdMap::new();
+    lm.insert(3 as i64, 1);
+    lm.insert(-7 as i64, 2);
+    lm.insert(100 as i64, 3);
+    let lks = lm.keys();
+    let w = 0;
+    while w < lks.len() {
+        match lks.get(w) { Some(k) => { print(k); print(" "); }, None => {} };
+        w = w + 1;
+    };
+    print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("ordmap2", src);
+    let expected = "app apple banana cherry | 2 -1\n20 1:2 20:40\na m z | 13\nfalse true | 1\n-7 3 100 \n";
+    assert_eq!(out, expected);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn std_ordmap_struct_keys_with_custom_ord_survive_gc() {
+    let src = r#"
+use std::ordmap::OrdMap;
+use std::ord::{Ord, Ordering};
+use std::gc::collect;
+
+struct P { x: i32, y: i32 }
+impl Ord for P {
+    fn cmp(self: &Self, other: Self) -> Ordering {
+        if self.x < other.x { return Ordering::Less; };
+        if self.x > other.x { return Ordering::Greater; };
+        if self.y < other.y { return Ordering::Less; };
+        if self.y > other.y { return Ordering::Greater; };
+        Ordering::Equal
+    }
+}
+fn main() -> i32 {
+    let m: OrdMap<P, i32> = OrdMap::new();
+    let a = P { x: 2, y: 1 };
+    let b = P { x: 1, y: 2 };
+    let c = P { x: 1, y: 1 };
+    let d = P { x: 3, y: 0 };
+    m.insert(a, 21);
+    m.insert(b, 12);
+    m.insert(c, 11);
+    m.insert(d, 30);
+    collect();
+    let ks = m.keys();
+    let i = 0;
+    while i < ks.len() {
+        match ks.get(i) {
+            Some(k) => { print("("); print(k.x); print(","); print(k.y); print(") "); },
+            None => {}
+        };
+        i = i + 1;
+    };
+    print("\n");
+    let q = P { x: 1, y: 2 };
+    print(m.get(q).unwrap_or(-1)); print(" ");
+    let r = P { x: 1, y: 3 };
+    print(m.get(r).unwrap_or(-1)); print(" ");
+    print(m.contains_key(q)); print(" ");
+    match m.remove(q) { Some(v) => print(v), None => print("none") };
+    print(" "); print(m.len()); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("ordmap3", src);
+    let expected = "(1,1) (1,2) (2,1) (3,0) \n12 -1 true 12 3\n";
+    assert_eq!(out, expected);
+    assert_eq!(code, 0);
+}

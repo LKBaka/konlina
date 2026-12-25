@@ -1,0 +1,177 @@
+//! `std::ordmap`：按键全序升序排列的有序映射 `OrdMap<K, V>`。
+//!
+//! 存储为按 `K` 升序排列的 `Vec<(K, V)>`：
+//! - 查找/定位用二分查找（O(log n)）；插入/删除移动元素（O(n)）；
+//! - `entries/keys/values/for-in` 天然按键升序输出；
+//! - 键类型需实现 `std::ord::Ord`。
+use std::iter::{ToIter, VecIter};
+use std::option::Option;
+use std::ord::{Ord, Ordering};
+use std::vec::Vec;
+
+pub struct OrdMap<K, V> {
+    items: Vec<(K, V)>,
+}
+
+impl<K: Ord, V> OrdMap<K, V> {
+    pub fn new() -> OrdMap<K, V> {
+        OrdMap { items: Vec::new() }
+    }
+
+    pub fn len(self: &OrdMap<K, V>) -> i32 {
+        self.items.len()
+    }
+
+    pub fn is_empty(self: &OrdMap<K, V>) -> bool {
+        self.items.len() == 0
+    }
+
+    /// 最小的 `i` 使 `items[i].0 >= key`（`0..=len`）。
+    fn lower_bound(self: &OrdMap<K, V>, key: K) -> i32 {
+        let lo = 0;
+        let hi = self.items.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.items.get(mid) {
+                Some((k, _)) => {
+                    match k.cmp(key) {
+                        Ordering::Less => { lo = mid + 1; },
+                        _ => { hi = mid; }
+                    }
+                },
+                None => { hi = mid; }
+            }
+        };
+        lo
+    }
+
+    pub fn get(self: &OrdMap<K, V>, key: K) -> Option<V> {
+        let i = self.lower_bound(key);
+        if i >= self.items.len() {
+            return None;
+        };
+        match self.items.get(i) {
+            Some((k, v)) => {
+                match k.cmp(key) {
+                    Ordering::Equal => Some(v),
+                    _ => None
+                }
+            },
+            None => None
+        }
+    }
+
+    pub fn contains_key(self: &OrdMap<K, V>, key: K) -> bool {
+        match self.get(key) {
+            Some(_) => true,
+            None => false
+        }
+    }
+
+    /// 插入或覆盖：键已存在时替换值并返回旧值，否则保持升序插入并返回 `None`。
+    pub fn insert(self: &OrdMap<K, V>, key: K, value: V) -> Option<V> {
+        let i = self.lower_bound(key);
+        if i < self.items.len() {
+            match self.items.get(i) {
+                Some((k, old)) => {
+                    match k.cmp(key) {
+                        Ordering::Equal => {
+                            self.items.set(i, (key, value));
+                            return Some(old);
+                        },
+                        _ => {}
+                    }
+                },
+                None => {}
+            }
+        };
+        self.items.insert(i, (key, value));
+        None
+    }
+
+    /// 删除键并返回对应值；键不存在返回 `None`。
+    pub fn remove(self: &OrdMap<K, V>, key: K) -> Option<V> {
+        let i = self.lower_bound(key);
+        if i >= self.items.len() {
+            return None;
+        };
+        match self.items.get(i) {
+            Some((k, v)) => {
+                match k.cmp(key) {
+                    Ordering::Equal => {
+                        let _gone = self.items.remove(i);
+                        Some(v)
+                    },
+                    _ => None
+                }
+            },
+            None => None
+        }
+    }
+
+    pub fn clear(self: &OrdMap<K, V>) {
+        self.items.clear();
+    }
+
+    /// 最小键值对；空表返回 `None`。
+    pub fn first_key_value(self: &OrdMap<K, V>) -> Option<(K, V)> {
+        self.items.get(0)
+    }
+
+    /// 最大键值对；空表返回 `None`。
+    pub fn last_key_value(self: &OrdMap<K, V>) -> Option<(K, V)> {
+        self.items.get(self.items.len() - 1)
+    }
+
+    /// 按 key 升序导出全部键值对（快照）。
+    pub fn entries(self: &OrdMap<K, V>) -> Vec<(K, V)> {
+        let out: Vec<(K, V)> = Vec::new();
+        let n = self.items.len();
+        let i = 0;
+        while i < n {
+            match self.items.get(i) {
+                Some(kv) => { out.push(kv); },
+                None => {}
+            };
+            i = i + 1;
+        };
+        out
+    }
+
+    /// 按 key 升序导出全部键。
+    pub fn keys(self: &OrdMap<K, V>) -> Vec<K> {
+        let out: Vec<K> = Vec::new();
+        let n = self.items.len();
+        let i = 0;
+        while i < n {
+            match self.items.get(i) {
+                Some((k, _)) => { out.push(k); },
+                None => {}
+            };
+            i = i + 1;
+        };
+        out
+    }
+
+    /// 按 key 升序导出全部值。
+    pub fn values(self: &OrdMap<K, V>) -> Vec<V> {
+        let out: Vec<V> = Vec::new();
+        let n = self.items.len();
+        let i = 0;
+        while i < n {
+            match self.items.get(i) {
+                Some((_, v)) => { out.push(v); },
+                None => {}
+            };
+            i = i + 1;
+        };
+        out
+    }
+}
+
+impl<K: Ord, V> ToIter for OrdMap<K, V> {
+    type Iter = VecIter<(K, V)>;
+    fn to_iter(self: Self) -> VecIter<(K, V)> {
+        self.entries().to_iter()
+    }
+}

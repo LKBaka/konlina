@@ -11,6 +11,8 @@ pub mod vec;
 pub mod iter;
 pub mod hash;
 pub mod hashmap;
+pub mod ord;
+pub mod ordmap;
 pub mod config;
 pub mod error;
 pub mod gc;

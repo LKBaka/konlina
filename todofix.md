@@ -169,3 +169,10 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 - 排查记录：自定义结构体键在 `HashMap<P, i32>` 中 `get` 返回 `None` 并非编译器缺口——`P::hash` 里 `self.x.hash() * 31` 的 i32 乘法溢出成负数，`h % cap` 得负桶下标；`HashMap` 三处桶下标改为 `((key.hash() % cap) + cap) % cap` 归一化，探针与回归均通过。
 - 无需编译器改动；`k == key` 在单态化实例中经 `try_operator_overload` 正常派发 `P::eq`（h10 探针 + e2e 结构体键覆盖）。
 - 测试：e2e `std_hashmap_basic_ops_grow_remove_and_iterate`、`std_hashmap_string_bool_char_and_struct_keys_survive_gc`；semantic `hashmap_generic_methods_typecheck`；全量 159 项通过。
+
+
+## 2026-12-25 续：`std::ordmap` + `std::ord`
+
+- 新增 `std/ord.kon`（`Ordering` 枚举 + `Ord` trait + i32/i64/bool/char/String 实现）与 `std/ordmap.kon`（`Vec<(K,V)>` 有序数组 + 二分查找的 `OrdMap`，含 `lower_bound/get/insert/remove/first_key_value/last_key_value/entries/keys/values` 与 `ToIter`）；`std/vec.kon` 补 `insert(i,v)` 与 `remove(i)`；`std/mod.kon` 导出 ord/ordmap。
+- 无需编译器改动。注意 `std::ord::Ord` 与 typeck 内建 trait 名 `Ord` 共存：未导入 `std::ord::Ord` 的 `impl Ord for Pt { fn lt }` 仍按内建风格处理（o4 探针 + 原 e2e `trait_method_generics_assoc_projection_and_operator_overloading` 通过）；导入后 `impl Ord for P { fn cmp }` 按 std trait 校验（o3 探针）。
+- 测试：e2e 3 项（i32 有序 CRUD/for-in/clear、String/char/bool/i64 键与逆序插入、结构体键 `impl Ord` + GC）、semantic `ordmap_generic_methods_typecheck`；全量 163 项通过。

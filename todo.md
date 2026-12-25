@@ -452,3 +452,14 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - **关于自定义结构体键**：`HashMap<K, V>` 内 `k == key` 在单态化后正确派发到 `P::eq`（此前 h5 探针失败实为探针 `P::hash` 的 i32 乘法溢出成负哈希，并非编译器缺口）；已加负哈希归一化与结构体键回归测试。
 - **已知边界**：`Hash` 返回值约定非负（哈希表已容错负值）；无 `iter()`/迭代器适配器（`ToIter` 一次性导出 `Vec<(K,V)>`）；无 `entry` API / `HashMap` 的 `Clone`/`Eq`；`Eq` trait 需显式提供 `fn eq(self: &Self, other: Self) -> bool`（空 `impl Eq for P {}` 暂不支持）。
 - **测试**：e2e `std_hashmap_basic_ops_grow_remove_and_iterate`、`std_hashmap_string_bool_char_and_struct_keys_survive_gc`；semantic `hashmap_generic_methods_typecheck`。全量 159 项通过。
+
+## 2026-12-25 续：`std::ordmap` + `std::ord`（纯 Konlina）
+
+- **`std/ord.kon`**：`pub enum Ordering { Less, Equal, Greater }` + `pub trait Ord { fn cmp(self: &Self, other: Self) -> Ordering; }`，实现 `i32/i64/bool/char/String`（String 按字节字典序，前缀短者小）。
+- **`std/ordmap.kon`**：按 key 升序的 `OrdMap<K, V>`（`Vec<(K, V)>` 存储 + 二分查找）
+  - `impl<K: Ord, V> OrdMap<K, V>`：`new/len/is_empty/lower_bound/get/contains_key/insert/remove/clear/first_key_value/last_key_value/entries/keys/values`；`insert` 覆盖返回旧值、否则保持升序插入；`remove` 删除并返回旧值；`entries/keys/values/for-in` 天然升序（`ToIter` → `VecIter<(K, V)>`）。
+  - **`std/vec.kon`**：新增 `Vec::insert(i, v)`（越界等价 push）与 `Vec::remove(i) -> Option<T>`，供 OrdMap 维护有序数组。
+  - `std/mod.kon` 注册 `pub mod ord; pub mod ordmap;`。
+- **与内建 `Ord` 的关系**：typeck 的内建 trait 名单仍有 `Ord`；`impl Ord for Pt { fn lt(...) }`（内建运算符风格，未 `use std::ord::Ord`）行为不变，`use std::ord::{Ord, Ordering}` 后 `impl Ord for P { fn cmp(...) }` 走 std trait 校验。`OrdMap` 内部只调用 `k.cmp(key)`，不依赖 `<` 运算符派发。
+- **已知边界**：插入/删除为 O(n) 移动（查找 O(log n)）；无 `range`/`entry` API；无 `OrdMap` 的 `Clone`/`Eq`；自定义键需实现 `std::ord::Ord::cmp`（运算符 `<` 仍走 `lt/le/gt/ge` 方法约定）。
+- **测试**：e2e `std_ordmap_sorted_insert_get_remove_and_iterate`、`std_ordmap_string_char_bool_i64_keys_and_reverse_insert`、`std_ordmap_struct_keys_with_custom_ord_survive_gc`；semantic `ordmap_generic_methods_typecheck`。全量 163 项通过。
