@@ -190,3 +190,11 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 - `crates/typeck/src/infer.rs`：`infer_inner` 增加 `expected: Option<&Ty>`，新增 `infer_expect` 上下文传播；`literal_ty_expected` 按期望整数类型定型并做范围检查（越界报「整数字面量 N 超出 T 的范围」），默认仍 `i32`/`f64`；`let` 标注/函数返回/调用实参/泛型调用结果（先合一返回类型再推实参，`Some(10)`、`id(10)` 生效）/闭包/if/match/块尾/结构体与变体字段/元组/数组/取负/模式字面量/`??`/二元运算换序/`as` 数值转换均传递期望类型。
 - 栈帧：移除 `Inferencer.expected` 字段，拆分 `infer_closure` / `infer_let` / `infer_call_args` / `infer_struct_lit`，避免 debug 下 `infer_inner` 帧膨胀导致 2MB 测试线程栈溢出。
 - 测试：semantic `integer_literals_follow_expected_type`、e2e `integer_literals_follow_expected_type_and_stay_64bit`；全量 165 项通过。
+
+
+## 2026-12-25 续：`std::bigint`（任意精度整数）
+
+- 新增 `std/bigint.kon`：`BigInt { sign, digits: Vec<i32> }`（小端 base 1e9，不可变值语义）；`from_i32/from_i64/parse`、`plus/minus/times/div_rem/pow`、`abs/neg/cmp/to_string/to_i64`；`impl Num/Eq/Ord/Hash` 支持 `+ - * / % == != < <= > >=` 与哈希键；除零 `div_rem -> None`、`/` `%` 返回 0。
+- 幅值运算：`add_mag/sub_mag/mul_small/mul_mag/div_rem_mag`（学校乘法、逐位长除 + 商位二分 `div_digit`）；`mul_add_row`/`div_digit`/`mag_to_i64_pos`/`mag_to_i64_neg`/`parse_digits` 拆函数控制块内语句链深度，debug 2MB 栈测试通过。
+- `crates/typeck/src/infer.rs`：`check_const` 将 `const` 标注作为初值期望类型（`const N: i64 = 10;`）。
+- 测试：e2e `std_bigint_arithmetic_parse_and_to_string`、`std_bigint_hashmap_keys_gc_and_large_division`；semantic `bigint_operators_and_methods_typecheck`；随机 40 组四则/恒等式验证；全量 168 项通过。

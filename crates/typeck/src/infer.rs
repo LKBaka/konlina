@@ -871,10 +871,14 @@ impl Inferencer {
     /// 检查常量：推导初值类型，并与可选注解合一。
     fn check_const(&mut self, c: &HirConst) -> IResult<()> {
         let env = Env::new();
-        let (sub, value_ty) = self.infer(&env, &c.value)?;
+        let annotated = c.ty.as_ref().map(|ht| self.resolve_current_ht(ht));
+        // 常量标注类型同样作为初值表达式的期望类型（如 `const N: i64 = 10;`）。
+        let (sub, value_ty) = match &annotated {
+            Some(ann) => self.infer_expect(&env, &c.value, Some(ann.clone()))?,
+            None => self.infer(&env, &c.value)?,
+        };
         let value_ty = value_ty.apply(&sub);
-        if let Some(ht) = &c.ty {
-            let annotated = self.resolve_current_ht(ht);
+        if let Some(annotated) = annotated {
             unify(&value_ty, &annotated).map_err(|e| InferError::Unify(e, c.span))?;
         }
         Ok(())

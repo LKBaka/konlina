@@ -1,0 +1,665 @@
+//! 标准库：任意精度有符号整数 `BigInt`（纯 Konlina 实现）。
+//!
+//! 表示：`sign`（-1 / 0 / 1）+ 小端 `digits: Vec<i32>`，每位基数为 `10^9`
+//! （零规范化为 `sign = 0`、`digits` 为空，无前导零位）。
+//! 采用不可变值语义：所有运算返回新的 `BigInt`，不修改输入（`digits` 句柄可能共享，
+//! 但内部从不原地改写已有 `BigInt` 的数字）。
+//!
+//! 支持：`from_i32/from_i64/parse`、`+ - * / %`（截断除法，余数符号随被除数）、
+//! `== != < <= > >=`、`cmp`、`abs/neg/pow`、`to_string`、`to_i64`、`Hash`。
+//! 除法/取模除数为 0 时运算符返回 0，`div_rem` 返回 `None`。
+use std::error::{new as error, Error};
+use std::hash::Hash;
+use std::option::Option;
+use std::result::Result;
+use std::string::from_i32 as int_to_str;
+use std::vec::Vec;
+
+/// 除法结果：`quot` 为商、`rem` 为余数（满足 `a = b * quot + rem`，截断向零）。
+pub struct DivRem {
+    quot: BigInt,
+    rem: BigInt,
+}
+
+/// 幅值除法结果（内部使用）。
+struct MagDiv {
+    q: Vec<i32>,
+    r: Vec<i32>,
+}
+
+/// 任意精度有符号整数。
+pub struct BigInt {
+    sign: i32,
+    digits: Vec<i32>,
+}
+
+// ======================================================================
+// 内部：无符号幅值（小端 base 1e9 的 `Vec<i32>`）运算
+// ======================================================================
+
+/// 去掉高位零位（就地修改 `d` 句柄指向的缓冲区）。
+fn trim(d: &Vec<i32>) {
+    while d.len() > 0 && d.get(d.len() - 1).unwrap_or(0) == 0 {
+        d.pop();
+    };
+}
+
+/// 复制幅值位。
+fn copy_digits(a: &Vec<i32>) -> Vec<i32> {
+    let out: Vec<i32> = Vec::new();
+    let n = a.len();
+    let i = 0;
+    while i < n {
+        out.push(a.get(i).unwrap_or(0));
+        i = i + 1;
+    };
+    out
+}
+
+/// 比较两个非负幅值：返回 -1 / 0 / 1。
+fn cmp_mag(a: &Vec<i32>, b: &Vec<i32>) -> i32 {
+    let la = a.len();
+    let lb = b.len();
+    if la < lb {
+        return -1;
+    };
+    if la > lb {
+        return 1;
+    };
+    let i = la - 1;
+    while i >= 0 {
+        let x = a.get(i).unwrap_or(0);
+        let y = b.get(i).unwrap_or(0);
+        if x < y {
+            return -1;
+        };
+        if x > y {
+            return 1;
+        };
+        i = i - 1;
+    };
+    0
+}
+
+/// 幅值加法。
+fn add_mag(a: &Vec<i32>, b: &Vec<i32>) -> Vec<i32> {
+    let base: i64 = 1000000000;
+    let out: Vec<i32> = Vec::new();
+    let la = a.len();
+    let lb = b.len();
+    let n = if la > lb { la } else { lb };
+    let mut carry: i64 = 0;
+    let i = 0;
+    while i < n || carry > 0 {
+        let mut cur: i64 = carry;
+        if i < la {
+            cur = cur + (a.get(i).unwrap_or(0) as i64);
+        };
+        if i < lb {
+            cur = cur + (b.get(i).unwrap_or(0) as i64);
+        };
+        if cur >= base {
+            out.push((cur - base) as i32);
+            carry = 1;
+        } else {
+            out.push(cur as i32);
+            carry = 0;
+        };
+        i = i + 1;
+    };
+    trim(&out);
+    out
+}
+
+/// 幅值减法（要求 a >= b）。
+fn sub_mag(a: &Vec<i32>, b: &Vec<i32>) -> Vec<i32> {
+    let base: i64 = 1000000000;
+    let out: Vec<i32> = Vec::new();
+    let la = a.len();
+    let lb = b.len();
+    let mut borrow: i64 = 0;
+    let i = 0;
+    while i < la {
+        let mut cur: i64 = (a.get(i).unwrap_or(0) as i64) - borrow;
+        if i < lb {
+            cur = cur - (b.get(i).unwrap_or(0) as i64);
+        };
+        if cur < 0 {
+            out.push((cur + base) as i32);
+            borrow = 1;
+        } else {
+            out.push(cur as i32);
+            borrow = 0;
+        };
+        i = i + 1;
+    };
+    trim(&out);
+    out
+}
+
+/// 幅值乘小整数（`m` 取 0..10^9-1）。
+fn mul_small(a: &Vec<i32>, m: i64) -> Vec<i32> {
+    let base: i64 = 1000000000;
+    let out: Vec<i32> = Vec::new();
+    if m == 0 {
+        return out;
+    };
+    let la = a.len();
+    let mut carry: i64 = 0;
+    let i = 0;
+    while i < la {
+        let cur = (a.get(i).unwrap_or(0) as i64) * m + carry;
+        out.push((cur % base) as i32);
+        carry = cur / base;
+        i = i + 1;
+    };
+    while carry > 0 {
+        out.push((carry % base) as i32);
+        carry = carry / base;
+    };
+    trim(&out);
+    out
+}
+
+/// 把 `ai * b` 累加到 `out[start..]`（含进位），供 `mul_mag` 逐行调用。
+fn mul_add_row(out: &Vec<i32>, ai: i64, b: &Vec<i32>, start: i32, base: i64) {
+    let lb = b.len();
+    let mut carry: i64 = 0;
+    let j = 0;
+    while j < lb {
+        let idx = start + j;
+        let cur = (out.get(idx).unwrap_or(0) as i64)
+            + ai * (b.get(j).unwrap_or(0) as i64)
+            + carry;
+        out.set(idx, (cur % base) as i32);
+        carry = cur / base;
+        j = j + 1;
+    };
+    let mut idx2 = start + lb;
+    let mut c2 = carry;
+    while c2 > 0 {
+        let cur = (out.get(idx2).unwrap_or(0) as i64) + c2;
+        out.set(idx2, (cur % base) as i32);
+        c2 = cur / base;
+        idx2 = idx2 + 1;
+    };
+}
+
+/// 幅值乘法（学校乘法，逐行累加进位）。
+fn mul_mag(a: &Vec<i32>, b: &Vec<i32>) -> Vec<i32> {
+    let base: i64 = 1000000000;
+    let out: Vec<i32> = Vec::new();
+    let la = a.len();
+    let lb = b.len();
+    if la == 0 || lb == 0 {
+        return out;
+    };
+    let total = la + lb + 1;
+    let z = 0;
+    while z < total {
+        out.push(0);
+        z = z + 1;
+    };
+    let i = 0;
+    while i < la {
+        let ai = a.get(i).unwrap_or(0) as i64;
+        if ai != 0 {
+            mul_add_row(&out, ai, b, i, base);
+        };
+        i = i + 1;
+    };
+    trim(&out);
+    out
+}
+
+/// 对当前余数 `rem` 二分搜索最大商位 `q`（0..base-1），使 `b * q <= rem`。
+fn div_digit(b: &Vec<i32>, rem: &Vec<i32>, base: i64) -> i64 {
+    let mut lo: i64 = 0;
+    let mut hi: i64 = base - 1;
+    let mut best: i64 = 0;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let prod = mul_small(b, mid);
+        if cmp_mag(&prod, rem) <= 0 {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        };
+    };
+    best
+}
+
+/// 幅值除法：返回商与余数（要求 `b` 非零）。
+/// 逐位长除法：余数左移一位并补入当前位，对商位在 `0..10^9-1` 上二分搜索。
+fn div_rem_mag(a: &Vec<i32>, b: &Vec<i32>) -> MagDiv {
+    let base: i64 = 1000000000;
+    let la = a.len();
+    let q: Vec<i32> = Vec::new();
+    if cmp_mag(a, b) < 0 {
+        let r = copy_digits(a);
+        return MagDiv { q: q, r: r };
+    };
+    let z = 0;
+    while z < la {
+        q.push(0);
+        z = z + 1;
+    };
+    let mut rem: Vec<i32> = Vec::new();
+    let mut pos = la - 1;
+    while pos >= 0 {
+        rem.insert(0, a.get(pos).unwrap_or(0));
+        trim(&rem);
+        let best = div_digit(b, &rem, base);
+        q.set(pos, best as i32);
+        let prod = mul_small(b, best);
+        rem = sub_mag(&rem, &prod);
+        trim(&rem);
+        pos = pos - 1;
+    };
+    trim(&q);
+    trim(&rem);
+    MagDiv { q: q, r: rem }
+}
+
+/// 从 `s[start..]` 解析十进制数字为小端 base 1e9 幅值（要求至少一位数字）。
+fn parse_digits(s: &String, start: i32) -> Result<Vec<i32>, Error> {
+    let n = s.len();
+    let digits: Vec<i32> = Vec::new();
+    let mut chunk: i64 = 0;
+    let mut mult: i64 = 1;
+    let mut count = 0;
+    let mut j = n - 1;
+    while j >= start {
+        let c = s.byte_at(j);
+        if c < 48 || c > 57 {
+            return Err(error("bigint: invalid digit"));
+        };
+        let d = (c - 48) as i64;
+        chunk = chunk + d * mult;
+        mult = mult * 10;
+        count = count + 1;
+        if count == 9 {
+            digits.push(chunk as i32);
+            chunk = 0;
+            mult = 1;
+            count = 0;
+        };
+        j = j - 1;
+    };
+    if count > 0 {
+        digits.push(chunk as i32);
+    };
+    trim(&digits);
+    Ok(digits)
+}
+
+// ======================================================================
+// BigInt
+// ======================================================================
+
+impl BigInt {
+    /// 零。
+    pub fn new() -> BigInt {
+        BigInt { sign: 0, digits: Vec::new() }
+    }
+
+    /// 零（同 `new`）。
+    pub fn zero() -> BigInt {
+        BigInt { sign: 0, digits: Vec::new() }
+    }
+
+    /// 一。
+    pub fn one() -> BigInt {
+        let d: Vec<i32> = Vec::new();
+        d.push(1);
+        BigInt { sign: 1, digits: d }
+    }
+
+    pub fn from_i32(n: i32) -> BigInt {
+        BigInt::from_i64(n as i64)
+    }
+
+    /// 由 `i64` 构造（支持 `i64::MIN`：按负数截断取余，不取绝对值）。
+    pub fn from_i64(n: i64) -> BigInt {
+        let base: i64 = 1000000000;
+        if n == 0 {
+            return BigInt { sign: 0, digits: Vec::new() };
+        };
+        let sign = if n < 0 { -1 } else { 1 };
+        let digits: Vec<i32> = Vec::new();
+        let mut x = n;
+        while x != 0 {
+            let r = (x % base) as i32;
+            let r_abs = if r < 0 { 0 - r } else { r };
+            digits.push(r_abs);
+            x = x / base;
+        };
+        trim(&digits);
+        BigInt { sign: sign, digits: digits }
+    }
+
+    /// 解析十进制字符串（可带前导 `+`/`-`，允许前导零）。
+    pub fn parse(s: String) -> Result<BigInt, Error> {
+        let n = s.len();
+        if n == 0 {
+            return Err(error("bigint: empty input"));
+        };
+        let mut i = 0;
+        let mut neg = false;
+        let first = s.byte_at(0);
+        if first == 45 {
+            neg = true;
+            i = 1;
+        } else if first == 43 {
+            i = 1;
+        };
+        if i >= n {
+            return Err(error("bigint: no digits"));
+        };
+        let digits = match parse_digits(&s, i) {
+            Ok(d) => d,
+            Err(e) => {
+                return Err(e);
+            }
+        };
+        if digits.len() == 0 {
+            return Ok(BigInt::zero());
+        };
+        let sign = if neg { -1 } else { 1 };
+        Ok(BigInt { sign: sign, digits: digits })
+    }
+
+    pub fn is_zero(self: &BigInt) -> bool {
+        self.sign == 0
+    }
+
+    pub fn is_negative(self: &BigInt) -> bool {
+        self.sign < 0
+    }
+
+    pub fn is_positive(self: &BigInt) -> bool {
+        self.sign > 0
+    }
+
+    /// 符号：-1 / 0 / 1。
+    pub fn signum(self: &BigInt) -> i32 {
+        self.sign
+    }
+
+    /// 绝对值（共享不可变数字）。
+    pub fn abs(self: &BigInt) -> BigInt {
+        if self.sign < 0 {
+            BigInt { sign: 1, digits: self.digits }
+        } else {
+            BigInt { sign: self.sign, digits: self.digits }
+        }
+    }
+
+    /// 取反。
+    pub fn neg(self: &BigInt) -> BigInt {
+        BigInt { sign: 0 - self.sign, digits: self.digits }
+    }
+
+    /// 三路比较：返回 -1 / 0 / 1。
+    pub fn cmp(self: &BigInt, other: &BigInt) -> i32 {
+        if self.sign < other.sign {
+            return -1;
+        };
+        if self.sign > other.sign {
+            return 1;
+        };
+        if self.sign == 0 {
+            return 0;
+        };
+        let c = cmp_mag(&self.digits, &other.digits);
+        if self.sign > 0 {
+            c
+        } else {
+            0 - c
+        }
+    }
+
+    /// 加法（不可变，返回新值）。
+    pub fn plus(self: &BigInt, other: &BigInt) -> BigInt {
+        if self.sign == 0 {
+            return BigInt { sign: other.sign, digits: other.digits };
+        };
+        if other.sign == 0 {
+            return BigInt { sign: self.sign, digits: self.digits };
+        };
+        if self.sign == other.sign {
+            let d = add_mag(&self.digits, &other.digits);
+            return BigInt { sign: self.sign, digits: d };
+        };
+        let c = cmp_mag(&self.digits, &other.digits);
+        if c == 0 {
+            return BigInt::zero();
+        };
+        if c > 0 {
+            let d = sub_mag(&self.digits, &other.digits);
+            return BigInt { sign: self.sign, digits: d };
+        };
+        let d = sub_mag(&other.digits, &self.digits);
+        BigInt { sign: other.sign, digits: d }
+    }
+
+    /// 减法。
+    pub fn minus(self: &BigInt, other: &BigInt) -> BigInt {
+        let n = other.neg();
+        self.plus(&n)
+    }
+
+    /// 乘法。
+    pub fn times(self: &BigInt, other: &BigInt) -> BigInt {
+        if self.sign == 0 || other.sign == 0 {
+            return BigInt::zero();
+        };
+        let d = mul_mag(&self.digits, &other.digits);
+        let s = self.sign * other.sign;
+        BigInt { sign: s, digits: d }
+    }
+
+    /// 带余除法（截断向零）：`a = b * quot + rem`，`rem` 符号随被除数；
+    /// 除数为 0 返回 `None`。
+    pub fn div_rem(self: &BigInt, other: &BigInt) -> Option<DivRem> {
+        if other.sign == 0 {
+            return None;
+        };
+        if self.sign == 0 {
+            return Some(DivRem { quot: BigInt::zero(), rem: BigInt::zero() });
+        };
+        let res = div_rem_mag(&self.digits, &other.digits);
+        let qd = res.q;
+        let rd = res.r;
+        let qsign = self.sign * other.sign;
+        let quot = if qd.len() == 0 {
+            BigInt::zero()
+        } else {
+            BigInt { sign: qsign, digits: qd }
+        };
+        let rem = if rd.len() == 0 {
+            BigInt::zero()
+        } else {
+            BigInt { sign: self.sign, digits: rd }
+        };
+        Some(DivRem { quot: quot, rem: rem })
+    }
+
+    /// 幂（非负指数；负指数返回 0）。快速幂。
+    pub fn pow(self: &BigInt, exp: i32) -> BigInt {
+        if exp < 0 {
+            return BigInt::zero();
+        };
+        let mut result = BigInt::one();
+        let mut base = BigInt { sign: self.sign, digits: self.digits };
+        let mut e = exp;
+        while e > 0 {
+            if e % 2 == 1 {
+                result = result.times(&base);
+            };
+            e = e / 2;
+            if e > 0 {
+                base = base.times(&base);
+            };
+        };
+        result
+    }
+
+    /// 十进制字符串表示。
+    pub fn to_string(self: &BigInt) -> String {
+        if self.sign == 0 {
+            return "0";
+        };
+        let n = self.digits.len();
+        let mut out: String = int_to_str(self.digits.get(n - 1).unwrap_or(0));
+        let i = n - 2;
+        while i >= 0 {
+            let mut part: String = int_to_str(self.digits.get(i).unwrap_or(0));
+            while part.len() < 9 {
+                part = "0" + part;
+            };
+            out = out + part;
+            i = i - 1;
+        };
+        if self.sign < 0 {
+            out = "-" + out;
+        };
+        out
+    }
+
+    /// 转 `i64`；超出范围返回 `None`（含 `i64::MIN` 的边界均可表示）。
+    pub fn to_i64(self: &BigInt) -> Option<i64> {
+        let base: i64 = 1000000000;
+        if self.sign == 0 {
+            return Some(0);
+        };
+        if self.sign > 0 {
+            return mag_to_i64_pos(&self.digits, base);
+        };
+        mag_to_i64_neg(&self.digits, base)
+    }
+}
+
+/// 非负幅值转 `i64`（越界返回 `None`）。
+fn mag_to_i64_pos(digits: &Vec<i32>, base: i64) -> Option<i64> {
+    let mut acc: i64 = 0;
+    let i = digits.len() - 1;
+    while i >= 0 {
+        let d = digits.get(i).unwrap_or(0) as i64;
+        if acc > 9223372036854775807 / base {
+            return None;
+        };
+        acc = acc * base;
+        if acc > 9223372036854775807 - d {
+            return None;
+        };
+        acc = acc + d;
+        i = i - 1;
+    };
+    Some(acc)
+}
+
+/// 负幅值转 `i64`（含 `i64::MIN`；越界返回 `None`）。
+fn mag_to_i64_neg(digits: &Vec<i32>, base: i64) -> Option<i64> {
+    let min: i64 = -9223372036854775807 - 1;
+    let mut acc: i64 = 0;
+    let i = digits.len() - 1;
+    while i >= 0 {
+        let d = digits.get(i).unwrap_or(0) as i64;
+        if acc < min / base {
+            return None;
+        };
+        acc = acc * base;
+        if acc < min + d {
+            return None;
+        };
+        acc = acc - d;
+        i = i - 1;
+    };
+    Some(acc)
+}
+
+/// 便捷解析：`parse("123...")`。
+pub fn parse(s: String) -> Result<BigInt, Error> {
+    BigInt::parse(s)
+}
+
+/// 便捷构造：`from_i32(n)`。
+pub fn from_i32(n: i32) -> BigInt {
+    BigInt::from_i32(n)
+}
+
+/// 便捷构造：`from_i64(n)`。
+pub fn from_i64(n: i64) -> BigInt {
+    BigInt::from_i64(n)
+}
+
+// ======================================================================
+// 运算符 / trait 实现（`+ - * / %`、`== !=`、`< <= > >=`、`Hash`）
+// ======================================================================
+
+impl Eq for BigInt {
+    fn eq(self: &Self, other: &Self) -> bool {
+        self.cmp(other) == 0
+    }
+}
+
+impl Ord for BigInt {
+    fn lt(self: &Self, other: &Self) -> bool {
+        self.cmp(other) < 0
+    }
+
+    fn le(self: &Self, other: &Self) -> bool {
+        self.cmp(other) <= 0
+    }
+
+    fn gt(self: &Self, other: &Self) -> bool {
+        self.cmp(other) > 0
+    }
+
+    fn ge(self: &Self, other: &Self) -> bool {
+        self.cmp(other) >= 0
+    }
+}
+
+impl Num for BigInt {
+    fn add(self: &Self, other: &Self) -> BigInt {
+        self.plus(other)
+    }
+
+    fn sub(self: &Self, other: &Self) -> BigInt {
+        self.minus(other)
+    }
+
+    fn mul(self: &Self, other: &Self) -> BigInt {
+        self.times(other)
+    }
+
+    fn div(self: &Self, other: &Self) -> BigInt {
+        match self.div_rem(other) {
+            Some(r) => r.quot,
+            None => BigInt::zero(),
+        }
+    }
+
+    fn rem(self: &Self, other: &Self) -> BigInt {
+        match self.div_rem(other) {
+            Some(r) => r.rem,
+            None => BigInt::zero(),
+        }
+    }
+}
+
+impl Hash for BigInt {
+    fn hash(self: &Self) -> i32 {
+        let mut h: i64 = if self.sign < 0 { 7 } else { 3 };
+        let n = self.digits.len();
+        let i = 0;
+        while i < n {
+            h = (h * 31 + (self.digits.get(i).unwrap_or(0) as i64)) % 1000000007;
+            i = i + 1;
+        };
+        h as i32
+    }
+}

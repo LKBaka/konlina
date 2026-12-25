@@ -2272,3 +2272,156 @@ fn main() -> i32 {
     assert_eq!(out, expected);
     assert_eq!(code, 0);
 }
+
+#[test]
+fn std_bigint_arithmetic_parse_and_to_string() {
+    let src = r#"
+use std::bigint::BigInt;
+
+fn bi(s: String) -> BigInt {
+    match BigInt::parse(s) { Ok(v) => v, Err(_) => BigInt::zero() }
+}
+
+fn fact(n: i32) -> BigInt {
+    let r = BigInt::one();
+    let i = 2;
+    while i <= n { r = r * BigInt::from_i32(i); i = i + 1; };
+    r
+}
+
+fn main() -> i32 {
+    print(fact(20).to_string()); print("\n");
+    print(fact(50).to_string()); print("\n");
+    print(BigInt::from_i32(2).pow(128).to_string()); print("\n");
+    let a = bi("123456789012345678901234567890");
+    let b = BigInt::from_i64(9876543210);
+    print((a / b).to_string()); print(" ");
+    print((a % b).to_string()); print("\n");
+    match a.div_rem(&b) {
+        Some(d) => { print(d.quot.to_string()); print(" "); print(d.rem.to_string()); print("\n"); },
+        None => { print("none\n"); }
+    };
+    print((a + b).to_string()); print("\n");
+    print((a - b).to_string()); print("\n");
+    print((a * b).to_string()); print("\n");
+    let m7 = BigInt::from_i32(-7);
+    let p2 = BigInt::from_i32(2);
+    let n2 = BigInt::from_i32(-2);
+    print((m7 / p2).to_string()); print(" "); print((m7 % p2).to_string()); print(" ");
+    print((BigInt::from_i32(7) / n2).to_string()); print(" "); print((BigInt::from_i32(7) % n2).to_string()); print("\n");
+    print((m7 + BigInt::from_i32(7)).to_string()); print(" ");
+    print(m7.neg().to_string()); print(" "); print(m7.abs().to_string()); print("\n");
+    let minv = BigInt::from_i64(-9223372036854775807 - 1);
+    print(minv.to_string()); print(" ");
+    match minv.to_i64() { Some(v) => print(v), None => print("none") };
+    print("\n");
+    let over = bi("9223372036854775808");
+    match over.to_i64() { Some(v) => print(v), None => print("none") };
+    print("\n");
+    print(a > b); print(" "); print(a == b); print(" "); print(a == bi("123456789012345678901234567890")); print("\n");
+    match BigInt::parse("12x3") { Ok(_) => print("ok\n"), Err(e) => { print(e.message); print("\n"); } };
+    match BigInt::parse("-") { Ok(_) => print("ok\n"), Err(e) => { print(e.message); print("\n"); } };
+    let z = BigInt::zero();
+    match a.div_rem(&z) { Some(_) => print("some\n"), None => print("none\n") };
+    print((a / z).to_string()); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("bigint1", src);
+    let expected = concat!(
+        "2432902008176640000\n",
+        "30414093201713378043612608166064768844377641568960512000000000000\n",
+        "340282366920938463463374607431768211456\n",
+        "12499999887343749990 1562499990\n",
+        "12499999887343749990 1562499990\n",
+        "123456789012345678911111111100\n",
+        "123456789012345678891358024680\n",
+        "1219326311248285321124828532111263526900\n",
+        "-3 -1 -3 1\n",
+        "0 7 7\n",
+        "-9223372036854775808 -9223372036854775808\n",
+        "none\n",
+        "true false true\n",
+        "bigint: invalid digit\n",
+        "bigint: no digits\n",
+        "none\n",
+        "0\n",
+    );
+    assert_eq!(out, expected);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn std_bigint_hashmap_keys_gc_and_large_division() {
+    let src = r#"
+use std::bigint::BigInt;
+use std::hashmap::HashMap;
+use std::gc::collect;
+
+fn bi(s: String) -> BigInt {
+    match BigInt::parse(s) { Ok(v) => v, Err(_) => BigInt::zero() }
+}
+
+fn fact(n: i32) -> BigInt {
+    let r = BigInt::one();
+    let i = 2;
+    while i <= n { r = r * BigInt::from_i32(i); i = i + 1; };
+    r
+}
+
+fn main() -> i32 {
+    let m: HashMap<BigInt, i32> = HashMap::new();
+    m.insert(bi("123456789012345678901234567890"), 1);
+    m.insert(bi("-987654321098765432109876543210"), 2);
+    m.insert(BigInt::from_i64(42), 3);
+    collect();
+    print(m.len()); print(" ");
+    print(m.get(bi("123456789012345678901234567890")).unwrap_or(-1)); print(" ");
+    print(m.get(bi("-987654321098765432109876543210")).unwrap_or(-1)); print(" ");
+    print(m.get(BigInt::from_i32(42)).unwrap_or(-1)); print(" ");
+    print(m.get(BigInt::from_i32(43)).unwrap_or(-1)); print("\n");
+
+    let vals: HashMap<String, BigInt> = HashMap::new();
+    vals.insert("f100", fact(100));
+    collect();
+    match vals.get("f100") {
+        Some(v) => {
+            print(v.to_string()); print("\n");
+            let f50 = fact(50);
+            print((v / f50).to_string()); print(" ");
+            print((v % f50).to_string()); print("\n");
+            let p = BigInt::parse("1000000000000000000000000000000000000000000000000000000000000");
+            match p {
+                Ok(ten60) => {
+                    print((v / ten60).to_string()); print("\n");
+                    print((v % ten60).to_string()); print("\n");
+                },
+                Err(_) => { print("parse fail\n"); }
+            };
+        },
+        None => { print("missing\n"); }
+    };
+    // 反复运算 + GC（40!）
+    let acc = BigInt::one();
+    let i = 1;
+    while i <= 40 {
+        acc = acc * BigInt::from_i32(i);
+        if i % 10 == 0 { collect(); };
+        i = i + 1;
+    };
+    print(acc.to_string()); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("bigint2", src);
+    let expected = concat!(
+        "3 1 2 3 -1\n",
+        "93326215443944152681699238856266700490715968264381621468592963895217599993229915608941463976156518286253697920827223758251185210916864000000000000000000000000\n",
+        "3068518756254966037202730459529469739228459721684688959447786986982158958772355072000000000000 0\n",
+        "93326215443944152681699238856266700490715968264381621468592963895217599993229915608941463976156518\n",
+        "286253697920827223758251185210916864000000000000000000000000\n",
+        "815915283247897734345611269596115894272000000000\n",
+    );
+    assert_eq!(out, expected);
+    assert_eq!(code, 0);
+}

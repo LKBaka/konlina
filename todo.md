@@ -98,7 +98,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - [x] `std/` 目录骨架与编译器标准库搜索路径：`std/mod.kon` 根与各子模块（`math/string/fs/json/bytes/vec/iter/hash/hashmap/ordmap/ord/option/result/error/gc/io`；`std::config` 已移除）；搜索顺序 `--std` > `KONLINA_STD` > 入口文件祖先 `std/` > 当前目录 `std/` > 编译器可执行文件祖先 `std/`；源码出现 `std::` 路径时自动注入 `std` 模块树（未引用不注入），显式 `mod std;` 也可从搜索根定位；未找到时给明确诊断
 - [x] `std::math`（abs/min/max/clamp）、`std::string`（length/is_empty/concat/concat3）纯 Konlina 实现并可用于原生 exe
 - [x] `std::fs::read/write` 真实实现：通过 `extern "C"` 调 libc/CRT 的 `fopen/fseek/ftell/fread/fwrite/fclose/malloc/free` + `String.as_str_ptr()` + `konlina_rt_str_from_buf`；失败路径返回 `Err(error(msg))`
-- [x] 控制台输入：内建 `input() -> String`（读一行，去掉行尾 `\\n`/`\\r\\n`，EOF 返回空串）与 `read_all() -> String`（读到 EOF）；运行时 `konlina_rt_input_line` / `konlina_rt_read_all`；`std::io` 模块封装 `read_line/read_rest/prompt`\n- [ ] 标准库核心真实实现：网络、时间、正则尚未实现；`std::json` 已真实实现（解析/序列化/访问器），`std::fs`/`std::io`/`std::bytes`/`std::vec`/`std::iter`/`std::hash`/`std::hashmap`/`std::ordmap`/`std::ord` 均已真实实现（`std::config` 已移除，无占位模块）
+- [x] 控制台输入：内建 `input() -> String`（读一行，去掉行尾 `\\n`/`\\r\\n`，EOF 返回空串）与 `read_all() -> String`（读到 EOF）；运行时 `konlina_rt_input_line` / `konlina_rt_read_all`；`std::io` 模块封装 `read_line/read_rest/prompt`\n- [ ] 标准库核心真实实现：网络、时间、正则尚未实现；`std::json` 已真实实现（解析/序列化/访问器），`std::fs`/`std::io`/`std::bytes`/`std::vec`/`std::iter`/`std::hash`/`std::hashmap`/`std::ordmap`/`std::ord`/`std::bigint` 均已真实实现（`std::config` 已移除，无占位模块）
 - [ ] 包仓库：SQLite、HTTP server 等扩展包
 - [ ] `kongo`：类 cargo 的包管理器（`kongo.toml`、依赖解析、锁文件、中心仓库）
 
@@ -118,7 +118,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 
 > 2026-12-24 更新：`for-in` + 区间表达式、`?`/`??`/`?.` 接通 std Option/Result、泛型函数值/turbofish 均已完成并提交（见文末进度记录）。
 
-> 2026-12-25 更新：`std::iter` 适配器（map/filter/take/skip/enumerate/zip）与 Option/Result 便捷方法、trait 一致性 P2（overlap/orphan/关联类型默认值/标量 `&Self`）、`std::json`、`std::hash`/`std::hashmap`、`std::ord`/`std::ordmap`（插入顺序，IndexMap 语义）、整数字面量按期望类型定型已完成；`std::config` 已移除；`dyn Trait` 仅保留设计草案（见文末）。
+> 2026-12-25 更新：`std::iter` 适配器（map/filter/take/skip/enumerate/zip）与 Option/Result 便捷方法、trait 一致性 P2（overlap/orphan/关联类型默认值/标量 `&Self`）、`std::json`、`std::hash`/`std::hashmap`、`std::ord`/`std::ordmap`（插入顺序，IndexMap 语义）、整数字面量按期望类型定型、`std::bigint`（任意精度整数）已完成；`std::config` 已移除；`dyn Trait` 仅保留设计草案（见文末）。
 
 1. **`dyn Trait`（trait object）**：按文末设计草案单独立项实现（语法、`Ty::Dyn`、vtable 与动态派发）
 2. **std 模块补全**：`std::iter` 继续补 `flat_map/chain/rev/filter_map/sum`（`sum` 需关联类型约束）；`std::string` 补 `split/trim/contains/starts_with/parse_i32`；`HashSet`（薄封装 `HashMap`）；`std::math` 浮点/取整辅助
@@ -479,3 +479,16 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
   - 帧瘦身：去掉 `Inferencer.expected` 字段，`infer`/`infer_expect` 直接调 `infer_inner`；闭包、`let`、调用实参、结构体字面量分支拆为 `infer_closure` / `infer_let` / `infer_call_args` / `infer_struct_lit` 辅助方法，恢复 debug 2MB 测试线程栈余量。
 - **MIR/codegen 无需改动**：`MirConst::Int(i64)` 已存全值，codegen 按目标槽位 `MirTy` 落位（i64 走 I64）；同类型 `as` 直接透传。
 - **测试**：semantic `integer_literals_follow_expected_type`；e2e `integer_literals_follow_expected_type_and_stay_64bit`（运行期验证 `2147483648`、`-2147483648`、`5000000000` 在 let/实参/字段/闭包/`as`/Option/赋值中不被截断）。全量 165 项通过。
+
+
+## 2026-12-25 续：`std::bigint`（任意精度整数，纯 Konlina）
+
+- **`std/bigint.kon`**：`BigInt { sign: i32, digits: Vec<i32> }`，小端 base `10^9`（零规范化为 `sign = 0`、空 digits，无前导零）；不可变值语义，所有运算返回新值、不修改输入。
+  - 构造/解析：`BigInt::from_i32/from_i64`（`i64::MIN` 不取绝对值，按截断取余构造）、`BigInt::parse(String) -> Result<BigInt, Error>` / 自由函数 `parse`（可带 `+`/`-`、前导零，非法字符/空输入/无数字报错）。
+  - 运算：`plus/minus/times/div_rem/pow`（快速幂，负指数返回 0）；`div_rem` 返回 `Option<DivRem>`（`quot`/`rem` 字段），截断向零、余数符号随被除数；除数为 0 时 `div_rem` 为 `None`、`/` `%` 运算符返回 0；幅值除法为逐位长除法 + 商位二分搜索（`div_digit`）。
+  - 运算符/trait：`impl Num`（`add/sub/mul/div/rem` → `+ - * / %`）、`impl Eq`（`==/!=`）、`impl Ord`（`lt/le/gt/ge` → `< <= > >=`）、`impl Hash`（`HashMap<BigInt, V>` / `OrdMap` 键可用）；`abs/neg/cmp/is_zero/is_negative/is_positive/signum`。
+  - 转换：`to_string`（按 9 位分组补零拼接）、`to_i64 -> Option<i64>`（含 `i64::MIN`/`i64::MAX` 边界，越界 `None`）。
+  - `std/mod.kon` 注册 `pub mod bigint;`。
+- **顺带修复**：`check_const` 把 `const` 标注类型作为初值期望类型（`const N: i64 = 10;` 不再把字面量默认成 i32 而报错）；MIR 侧暂不支持 `const` 引用，故 bigint 内用局部 `let base: i64 = 1000000000;` 而非模块 const。
+- **栈深度**：把 `mul_mag`/`div_rem_mag`/`to_i64`/`parse` 拆出 `mul_add_row`/`div_digit`/`mag_to_i64_pos`/`mag_to_i64_neg`/`parse_digits`，避免块内语句链过深导致 debug 2MB 测试线程栈溢出（typeck 单元测试无需额外加栈即可通过）。
+- **测试**：e2e `std_bigint_arithmetic_parse_and_to_string`（20!/50!/2^128、大数四则与 div_rem、负号截断除法、i64 边界与 to_i64、比较、解析错误、除零）、`std_bigint_hashmap_keys_gc_and_large_division`（`HashMap<BigInt,i32>` 键、GC 后 100! 与 10^60 除法、40! 反复运算 + GC）；semantic `bigint_operators_and_methods_typecheck`。随机 40 组 add/sub/mul/div/rem 与恒等式验证通过。全量 168 项通过。

@@ -862,6 +862,9 @@ fn integer_literals_follow_expected_type() {
     let msg = check_err("fn f() -> i64 { let x = 10; x }");
     assert!(msg.contains("mismatch") || msg.contains("Mismatch"), "{}", msg);
 
+    // const 标注同样作为期望类型
+    checked_ok("const N: i64 = 10;\nfn f() -> i64 { N }");
+
     // 越界字面量按目标类型报错（默认 i32）
     for (src, needle) in [
         ("fn f() { let x: i8 = 200; }", "超出 i8 的范围"),
@@ -880,5 +883,29 @@ fn integer_literals_follow_expected_type() {
 
     // i64 与 i32 仍不混用
     let msg = check_err("fn f() { let x: i64 = 10; let y: i32 = x; }");
+    assert!(msg.contains("mismatch") || msg.contains("Mismatch"), "{}", msg);
+}
+
+#[test]
+fn bigint_operators_and_methods_typecheck() {
+    checked_ok(
+        "use std::bigint::BigInt;\n\
+         fn f() -> String {\n\
+             let a = BigInt::from_i32(10);\n\
+             let b = BigInt::parse(\"12345678901234567890\").unwrap_or(BigInt::zero());\n\
+             let c = a + b * BigInt::from_i64(2) - a;\n\
+             let q = c / a;\n\
+             let r = c % a;\n\
+             let ok = (a == b) || (a != b) || (a < b) || (a <= b) || (a > b) || (a >= b);\n\
+             let n = if ok { q.abs() } else { r.neg() };\n\
+             let p = n.pow(3);\n\
+             let m = match p.div_rem(&a) { Some(d) => d.quot + d.rem, None => BigInt::zero() };\n\
+             m.to_string()\n\
+         }",
+    );
+    // 非数值/非 BigInt 类型仍拒绝
+    let msg = check_err(
+        "use std::bigint::BigInt;\nfn f() -> i32 { let a = BigInt::from_i32(1); a + 1 }",
+    );
     assert!(msg.contains("mismatch") || msg.contains("Mismatch"), "{}", msg);
 }
