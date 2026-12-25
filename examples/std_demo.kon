@@ -41,7 +41,7 @@ fn main() -> i32 {
     }
 
     match Json::parse("{\"x\":1}") {
-        Ok(j) => { print(j.raw); print("\n"); },
+        Ok(j) => { print(j.to_string()); print("\n"); },
         Err(_) => { print("json-err\n"); },
     }
 

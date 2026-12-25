@@ -1,12 +1,547 @@
-// 标准库：JSON 接口占位（待实现真实解析）。
+//! 标准库：JSON 解析与序列化（纯 Konlina 实现，递归下降）。
+//!
+//! 支持：`null` / `true` / `false` / 整数（`i32`）/ 字符串（含 `\" \\ \/ \b \f \n \r \t`
+//! 与 `\uXXXX` 的 UTF-8 编码）/ 数组 / 对象（保留键顺序，允许重复键）。
+//! 暂不支持：浮点与指数数字、`\uXXXX` 代理对（均给出明确错误）。
+use std::bytes::Bytes;
+use std::error::{new as error, Error};
+use std::option::Option;
 use std::result::Result;
-use std::error::Error;
-pub struct Json {
-    raw: String,
+use std::string::from_i32;
+use std::vec::Vec;
+
+/// JSON 值。
+pub enum Json {
+    Null,
+    Bool(bool),
+    Num(i32),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+/// 递归下降解析器状态（字节游标）。
+struct Parser {
+    src: String,
+    pos: i32,
+    len: i32,
+}
+
+fn hex_val(c: i32) -> i32 {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    };
+    if c >= 65 && c <= 70 {
+        return c - 65 + 10;
+    };
+    if c >= 97 && c <= 102 {
+        return c - 97 + 10;
+    };
+    -1
+}
+
+fn hex_digit(d: i32) -> i32 {
+    if d < 10 {
+        48 + d
+    } else {
+        97 + (d - 10)
+    }
+}
+
+/// 把码点按 UTF-8 写入字节缓冲（仅 BMP，无代理对）。
+fn push_utf8(buf: &Bytes, cp: i32) {
+    if cp < 128 {
+        buf.push(cp);
+    } else if cp < 2048 {
+        buf.push(192 + (cp / 64));
+        buf.push(128 + (cp % 64));
+    } else {
+        buf.push(224 + (cp / 4096));
+        let rem = cp % 4096;
+        buf.push(128 + (rem / 64));
+        buf.push(128 + (rem % 64));
+    };
+}
+
+fn push_str(buf: &Bytes, s: String) {
+    let n = s.len();
+    let i = 0;
+    while i < n {
+        buf.push(s.byte_at(i));
+        i = i + 1;
+    };
+}
+
+/// 把字符串写成带引号与转义的 JSON 字符串字面量。
+fn quote_string(s: String) -> String {
+    let buf = Bytes::new();
+    buf.push(34); // '"'
+    let n = s.len();
+    let i = 0;
+    while i < n {
+        let c = s.byte_at(i);
+        if c == 34 {
+            buf.push(92); buf.push(34); // \"
+        } else if c == 92 {
+            buf.push(92); buf.push(92); // \\
+        } else if c == 8 {
+            buf.push(92); buf.push(98); // \b
+        } else if c == 12 {
+            buf.push(92); buf.push(102); // \f
+        } else if c == 10 {
+            buf.push(92); buf.push(110); // \n
+        } else if c == 13 {
+            buf.push(92); buf.push(114); // \r
+        } else if c == 9 {
+            buf.push(92); buf.push(116); // \t
+        } else if c < 32 {
+            // 其余控制字符：\u00XX
+            buf.push(92); buf.push(117);
+            buf.push(48); buf.push(48);
+            buf.push(hex_digit(c / 16));
+            buf.push(hex_digit(c % 16));
+        } else {
+            buf.push(c);
+        };
+        i = i + 1;
+    };
+    buf.push(34); // '"'
+    buf.to_string()
+}
+
+impl Parser {
+    fn new(src: String) -> Parser {
+        let n = src.len();
+        Parser { src: src, pos: 0, len: n }
+    }
+
+    fn peek(self: &Parser) -> i32 {
+        self.src.byte_at(self.pos)
+    }
+
+    fn err_at(self: &Parser, what: String) -> Error {
+        error(what + " at byte " + from_i32(self.pos))
+    }
+
+    fn skip_ws(self: &Parser) {
+        let done = false;
+        while !done {
+            let c = self.peek();
+            if c == 32 || c == 9 || c == 10 || c == 13 {
+                self.pos = self.pos + 1;
+            } else {
+                done = true;
+            }
+        };
+    }
+
+    /// 匹配并消耗一个固定单词（`null` / `true` / `false`）。
+    fn expect_word(self: &Parser, word: String) -> bool {
+        let n = word.len();
+        if self.pos + n > self.len {
+            return false;
+        };
+        let i = 0;
+        while i < n {
+            if self.src.byte_at(self.pos + i) != word.byte_at(i) {
+                return false;
+            };
+            i = i + 1;
+        };
+        self.pos = self.pos + n;
+        true
+    }
+
+    fn parse_value(self: &Parser) -> Result<Json, Error> {
+        self.skip_ws();
+        let c = self.peek();
+        if c < 0 {
+            return Err(self.err_at("json: unexpected end of input"));
+        };
+        if c == 110 { // 'n'
+            if self.expect_word("null") {
+                return Ok(Json::Null);
+            };
+            return Err(self.err_at("json: invalid literal"));
+        };
+        if c == 116 { // 't'
+            if self.expect_word("true") {
+                return Ok(Json::Bool(true));
+            };
+            return Err(self.err_at("json: invalid literal"));
+        };
+        if c == 102 { // 'f'
+            if self.expect_word("false") {
+                return Ok(Json::Bool(false));
+            };
+            return Err(self.err_at("json: invalid literal"));
+        };
+        if c == 34 { // '"'
+            let s = self.parse_string()?;
+            return Ok(Json::Str(s));
+        };
+        if c == 91 { // '['
+            return self.parse_array();
+        };
+        if c == 123 { // '{'
+            return self.parse_object();
+        };
+        if c == 45 || (c >= 48 && c <= 57) { // '-' 或数字
+            return self.parse_number();
+        };
+        Err(self.err_at("json: unexpected character"))
+    }
+
+    fn parse_hex4(self: &Parser) -> Result<i32, Error> {
+        let v = 0;
+        let i = 0;
+        while i < 4 {
+            let c = self.peek();
+            if c < 0 {
+                return Err(self.err_at("json: unterminated \\u escape"));
+            };
+            let d = hex_val(c);
+            if d < 0 {
+                return Err(self.err_at("json: invalid hex digit in \\u escape"));
+            };
+            v = v * 16 + d;
+            self.pos = self.pos + 1;
+            i = i + 1;
+        };
+        Ok(v)
+    }
+
+    fn parse_string(self: &Parser) -> Result<String, Error> {
+        // 调用方已确认当前字符为 '"'
+        self.pos = self.pos + 1;
+        let buf = Bytes::new();
+        let done = false;
+        while !done {
+            let c = self.peek();
+            if c < 0 {
+                return Err(self.err_at("json: unterminated string"));
+            };
+            if c == 34 { // '"'
+                self.pos = self.pos + 1;
+                done = true;
+            } else if c == 92 { // '\\'
+                self.pos = self.pos + 1;
+                self.parse_escape(&buf)?;
+            } else {
+                if c < 32 {
+                    return Err(self.err_at("json: unescaped control character in string"));
+                };
+                buf.push(c);
+                self.pos = self.pos + 1;
+            };
+        };
+        Ok(buf.to_string())
+    }
+
+    /// 解析一个转义序列（`parse_string` 已消耗反斜杠）。
+    fn parse_escape(self: &Parser, buf: &Bytes) -> Result<Unit, Error> {
+        let e = self.peek();
+        if e < 0 {
+            return Err(self.err_at("json: unterminated escape"));
+        };
+        self.pos = self.pos + 1;
+        if e == 34 {
+            buf.push(34); // \"
+        } else if e == 92 {
+            buf.push(92); // \\
+        } else if e == 47 {
+            buf.push(47); // \/
+        } else if e == 98 {
+            buf.push(8); // \b
+        } else if e == 102 {
+            buf.push(12); // \f
+        } else if e == 110 {
+            buf.push(10); // \n
+        } else if e == 114 {
+            buf.push(13); // \r
+        } else if e == 116 {
+            buf.push(9); // \t
+        } else if e == 117 {
+            return self.parse_unicode_escape(buf);
+        } else {
+            return Err(self.err_at("json: invalid escape"));
+        };
+        Ok(())
+    }
+
+    /// 解析 `\uXXXX`（`parse_escape` 已消耗 `u`）。
+    fn parse_unicode_escape(self: &Parser, buf: &Bytes) -> Result<Unit, Error> {
+        let cp = self.parse_hex4()?;
+        if cp == 0 {
+            return Err(self.err_at("json: NUL character is not supported in strings"));
+        };
+        if cp >= 55296 && cp <= 57343 { // 0xD800..=0xDFFF
+            return Err(self.err_at("json: surrogate pair in \\u escape is not supported"));
+        };
+        push_utf8(buf, cp);
+        Ok(())
+    }
+
+    fn parse_number(self: &Parser) -> Result<Json, Error> {
+        let neg = false;
+        if self.peek() == 45 { // '-'
+            neg = true;
+            self.pos = self.pos + 1;
+        };
+        let start = self.pos;
+        let acc: i64 = 0 as i64;
+        let digits = 0;
+        let more = true;
+        while more {
+            let c = self.peek();
+            if c >= 48 && c <= 57 {
+                acc = acc * (10 as i64) + ((c - 48) as i64);
+                self.pos = self.pos + 1;
+                digits = digits + 1;
+            } else {
+                more = false;
+            }
+        };
+        if digits == 0 {
+            return Err(self.err_at("json: invalid number"));
+        };
+        if digits > 1 && self.src.byte_at(start) == 48 {
+            return Err(self.err_at("json: leading zeros are not allowed"));
+        };
+        let nxt = self.peek();
+        if nxt == 46 || nxt == 101 || nxt == 69 { // '.' 'e' 'E'
+            return Err(self.err_at("json: floating point numbers are not supported"));
+        };
+        // 注意：语言里整数字面量按 i32 解析，`2147483648` 会溢出，这里用 i32::MAX + 1 表示。
+        let limit: i64 = if neg { (2147483647 as i64) + (1 as i64) } else { 2147483647 as i64 };
+        if acc > limit {
+            return Err(self.err_at("json: number out of range for i32"));
+        };
+        let signed: i64 = if neg { -acc } else { acc };
+        Ok(Json::Num(signed as i32))
+    }
+
+    fn parse_array(self: &Parser) -> Result<Json, Error> {
+        self.pos = self.pos + 1; // '['
+        let items: Vec<Json> = Vec::new();
+        self.skip_ws();
+        if self.peek() == 93 { // ']'
+            self.pos = self.pos + 1;
+            return Ok(Json::Arr(items));
+        };
+        let done = false;
+        while !done {
+            let v = self.parse_value()?;
+            items.push(v);
+            self.skip_ws();
+            let c = self.peek();
+            if c == 44 { // ','
+                self.pos = self.pos + 1;
+            } else if c == 93 { // ']'
+                self.pos = self.pos + 1;
+                done = true;
+            } else {
+                return Err(self.err_at("json: expected ',' or ']' in array"));
+            }
+        };
+        Ok(Json::Arr(items))
+    }
+
+    fn parse_object(self: &Parser) -> Result<Json, Error> {
+        self.pos = self.pos + 1; // '{'
+        let entries: Vec<(String, Json)> = Vec::new();
+        self.skip_ws();
+        if self.peek() == 125 { // '}'
+            self.pos = self.pos + 1;
+            return Ok(Json::Obj(entries));
+        };
+        let done = false;
+        while !done {
+            self.skip_ws();
+            if self.peek() != 34 { // '"'
+                return Err(self.err_at("json: expected string key in object"));
+            };
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != 58 { // ':'
+                return Err(self.err_at("json: expected ':' after object key"));
+            };
+            self.pos = self.pos + 1;
+            let val = self.parse_value()?;
+            entries.push((key, val));
+            self.skip_ws();
+            let c = self.peek();
+            if c == 44 { // ','
+                self.pos = self.pos + 1;
+            } else if c == 125 { // '}'
+                self.pos = self.pos + 1;
+                done = true;
+            } else {
+                return Err(self.err_at("json: expected ',' or '}' in object"));
+            }
+        };
+        Ok(Json::Obj(entries))
+    }
 }
 
 impl Json {
+    /// 解析 JSON 文本（整串必须恰好是一个 JSON 值，允许前后空白）。
     pub fn parse(text: String) -> Result<Json, Error> {
-        Ok(Json { raw: text })
+        let p = Parser::new(text);
+        p.skip_ws();
+        if p.peek() < 0 {
+            return Err(p.err_at("json: empty input"));
+        };
+        let value = p.parse_value()?;
+        p.skip_ws();
+        if p.pos != p.len {
+            return Err(p.err_at("json: trailing characters"));
+        };
+        Ok(value)
     }
+
+    pub fn is_null(self: &Json) -> bool {
+        match self {
+            Json::Null => true,
+            _ => false
+        }
+    }
+
+    pub fn as_bool(self: &Json) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(b),
+            _ => None
+        }
+    }
+
+    pub fn as_i32(self: &Json) -> Option<i32> {
+        match self {
+            Json::Num(n) => Some(n),
+            _ => None
+        }
+    }
+
+    pub fn as_str(self: &Json) -> Option<String> {
+        match self {
+            Json::Str(s) => Some(s),
+            _ => None
+        }
+    }
+
+    pub fn as_array(self: &Json) -> Option<Vec<Json>> {
+        match self {
+            Json::Arr(items) => Some(items),
+            _ => None
+        }
+    }
+
+    pub fn as_object(self: &Json) -> Option<Vec<(String, Json)>> {
+        match self {
+            Json::Obj(entries) => Some(entries),
+            _ => None
+        }
+    }
+
+    /// 数组/对象元素个数；字符串为字节长度；其余返回 0。
+    pub fn len(self: &Json) -> i32 {
+        match self {
+            Json::Arr(items) => items.len(),
+            Json::Obj(entries) => entries.len(),
+            Json::Str(s) => s.len(),
+            _ => 0
+        }
+    }
+
+    /// 对象按键取值（首次出现的键）；非对象或键不存在返回 `None`。
+    pub fn get(self: &Json, key: String) -> Option<Json> {
+        match self {
+            Json::Obj(entries) => {
+                let i = 0;
+                let found = false;
+                let out: Option<Json> = None;
+                while !found && i < entries.len() {
+                    match entries.get(i) {
+                        Some((k, v)) => {
+                            if k == key {
+                                out = Some(v);
+                                found = true;
+                            };
+                        },
+                        None => { found = true; }
+                    };
+                    i = i + 1;
+                };
+                out
+            },
+            _ => None
+        }
+    }
+
+    /// 数组下标取值；越界或非数组返回 `None`。
+    pub fn at(self: &Json, index: i32) -> Option<Json> {
+        match self {
+            Json::Arr(items) => items.get(index),
+            _ => None
+        }
+    }
+
+    /// 序列化为紧凑 JSON 文本（字符串按需转义）。
+    pub fn to_string(self: &Json) -> String {
+        match self {
+            Json::Null => "null",
+            Json::Bool(b) => {
+                if b { "true" } else { "false" }
+            },
+            Json::Num(n) => from_i32(n),
+            Json::Str(s) => quote_string(s),
+            Json::Arr(items) => {
+                let buf = Bytes::new();
+                buf.push(91); // '['
+                let i = 0;
+                while i < items.len() {
+                    if i > 0 {
+                        buf.push(44); // ','
+                    };
+                    match items.get(i) {
+                        Some(item) => {
+                            let s = item.to_string();
+                            push_str(&buf, s);
+                        },
+                        None => {}
+                    };
+                    i = i + 1;
+                };
+                buf.push(93); // ']'
+                buf.to_string()
+            },
+            Json::Obj(entries) => {
+                let buf = Bytes::new();
+                buf.push(123); // '{'
+                let i = 0;
+                while i < entries.len() {
+                    if i > 0 {
+                        buf.push(44); // ','
+                    };
+                    match entries.get(i) {
+                        Some((k, v)) => {
+                            let ks = quote_string(k);
+                            push_str(&buf, ks);
+                            buf.push(58); // ':'
+                            let vs = v.to_string();
+                            push_str(&buf, vs);
+                        },
+                        None => {}
+                    };
+                    i = i + 1;
+                };
+                buf.push(125); // '}'
+                buf.to_string()
+            }
+        }
+    }
+}
+
+/// 自由函数形式：`std::json::parse(text)`。
+pub fn parse(text: String) -> Result<Json, Error> {
+    Json::parse(text)
 }

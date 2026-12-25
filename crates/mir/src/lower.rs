@@ -1425,7 +1425,8 @@ impl<'a> FnLower<'a> {
                     let fm = self.ctx.mir_ty(&ety, it.span)?;
                     fs.push((fm, op));
                 }
-                let d = self.emit_alloc(5, 0, fs, MirTy::Tuple);
+                // kind=7 对应运行时 `KIND_TUPLE`（可扫描；不能再用 5，5 是 KIND_RAW）。
+                let d = self.emit_alloc(7, 0, fs, MirTy::Tuple);
                 Ok(MirOperand::Copy(d))
             }
 

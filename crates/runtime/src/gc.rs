@@ -21,6 +21,9 @@ pub const KIND_RAW: u64 = 5;
 /// 可含堆指针的原始槽位块（如 std 的 `Vec<T>` 元素缓冲区）：载荷按 8 字节槽保守扫描。
 /// 与 KIND_RAW 一样通过内部指针（载荷起始地址）保活，但会继续追踪槽位中的对象指针。
 pub const KIND_RAW_TRACED: u64 = 6;
+/// 元组对象（MIR `Alloc` 的 kind=7）：载荷为各元素槽位，需要像结构体一样扫描。
+/// 注意：此前元组误用了 kind=5，与 `KIND_RAW` 撞号，导致元组字段引用的堆对象不被标记。
+pub const KIND_TUPLE: u64 = 7;
 
 struct HeapObj {
     size: usize,

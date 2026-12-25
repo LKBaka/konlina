@@ -149,3 +149,15 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 - 无需编译器改动：`Self::Item` 投影在默认方法合成到各 impl 时替换，MIR 单态化后归约为具体元素类型（`Vec<i32>` / `Vec<(i32,i32)>` 等）；调用点 `let v: Vec<i32> = it.collect();` 或直接 `let v = it.collect();` 均可推导。
 - 暂不做 Rust 式泛型 `FromIter`（`collect<C: FromIter<Self::Item>>` 需支持泛型参数限定的关联函数调用 `C::from_iter`，且当前 trait bound 仅存 trait 名、不带泛型实参），留待需要多容器收集时再立项；`sum` 仍需 `Self::Item: Num` 关联类型约束。
 - 测试：e2e `iter_collect_gathers_elements_into_vec`（filter/map/zip/enumerate/空迭代/用户自定义 `Iterator` 收集）；semantic `iter_collect_returns_vec_of_item`（返回 `Vec<i32>` 通过、返回 `i32` 报错）。
+
+
+## 2026-12-25 续：`std::json` 真实实现
+
+- `std/json.kon`：`enum Json { Null, Bool(bool), Num(i32), Str(String), Arr(Vec<Json>), Obj(Vec<(String, Json)>) }` + 递归下降 `Parser`（`parse_value/parse_array/parse_object/parse_number/parse_string/parse_escape/parse_unicode_escape`）+ `Json::parse` / 访问器（`is_null/as_bool/as_i32/as_str/as_array/as_object/len/get/at`）+ `to_string`（经 `Bytes` 拼接、字符串转义）。
+- `std/string.kon`：新增 `from_i32`（用 `i64` 累加避免 `i32::MIN` 取负溢出，`konlina_rt_raw_alloc` 参数须 `as i64`）。
+- 途中修掉：
+  - `codegen` 负 i32 常量 `iconst` 符号扩展越界（改按 u32 位模式）；Cranelift 验证错误带函数名与 source 细节。
+  - 元组分配 kind 5 与运行时 `KIND_RAW` 撞号导致 GC 不扫描元组字段；改运行时 `KIND_TUPLE=7` + MIR kind=7。
+  - `parse_string` 拆分转义解析，避免 debug 构建 2MB 线程栈溢出（typeck 推导最大深度 38→30）。
+  - `lower_tests::mir()` 改走 `check_annotated`。
+- 测试：e2e 3 项（`std_json_parse_access_and_stringify`、`std_json_rejects_invalid_input`、`tuple_fields_survive_gc`）；全量 156 项通过。

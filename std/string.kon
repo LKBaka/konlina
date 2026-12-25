@@ -94,6 +94,38 @@ pub fn from_buf(ptr: *const u8, len: i32) -> String {
     out as String
 }
 
+/// 把 i32 转成十进制 String（含负号；`i32::MIN` 也正确）。
+pub fn from_i32(n: i32) -> String {
+    if n == 0 {
+        return "0";
+    };
+    let neg = n < 0;
+    let v: i64 = if neg { -(n as i64) } else { n as i64 };
+    let ten: i64 = 10 as i64;
+    // 逆序写入临时缓冲（最多 10 位数字 + 负号），再反转复制到结果块。
+    let tmp = konlina_rt_raw_alloc(16 as i64);
+    let i = 0;
+    let x = v;
+    while x > (0 as i64) {
+        let d = (x % ten) as i32;
+        *(tmp.offset(i)) = (48 + d) as u8;
+        x = x / ten;
+        i = i + 1;
+    };
+    if neg {
+        *(tmp.offset(i)) = 45 as u8;
+        i = i + 1;
+    };
+    let out = konlina_rt_raw_alloc((i + 1) as i64);
+    let j = 0;
+    while j < i {
+        *(out.offset(j)) = *(tmp.offset(i - 1 - j));
+        j = j + 1;
+    };
+    *(out.offset(i)) = 0 as u8;
+    out as String
+}
+
 pub fn length(s: String) -> i32 {
     s.len()
 }

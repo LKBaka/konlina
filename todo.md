@@ -98,7 +98,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - [x] `std/` 目录骨架与编译器标准库搜索路径：`std/mod.kon` 根与 `math/string/fs/json/config` 模块；搜索顺序 `--std` > `KONLINA_STD` > 入口文件祖先 `std/` > 当前目录 `std/` > 编译器可执行文件祖先 `std/`；源码出现 `std::` 路径时自动注入 `std` 模块树（未引用不注入），显式 `mod std;` 也可从搜索根定位；未找到时给明确诊断
 - [x] `std::math`（abs/min/max/clamp）、`std::string`（length/is_empty/concat/concat3）纯 Konlina 实现并可用于原生 exe
 - [x] `std::fs::read/write` 真实实现：通过 `extern "C"` 调 libc/CRT 的 `fopen/fseek/ftell/fread/fwrite/fclose/malloc/free` + `String.as_str_ptr()` + `konlina_rt_str_from_buf`；失败路径返回 `Err(error(msg))`
-- [x] 控制台输入：内建 `input() -> String`（读一行，去掉行尾 `\\n`/`\\r\\n`，EOF 返回空串）与 `read_all() -> String`（读到 EOF）；运行时 `konlina_rt_input_line` / `konlina_rt_read_all`；`std::io` 模块封装 `read_line/read_rest/prompt`\n- [ ] 标准库核心真实实现：网络、时间、正则；`std::json`/`std::config` 仍为占位实现（`std::fs` 已真实实现）
+- [x] 控制台输入：内建 `input() -> String`（读一行，去掉行尾 `\\n`/`\\r\\n`，EOF 返回空串）与 `read_all() -> String`（读到 EOF）；运行时 `konlina_rt_input_line` / `konlina_rt_read_all`；`std::io` 模块封装 `read_line/read_rest/prompt`\n- [ ] 标准库核心真实实现：网络、时间、正则；`std::json` 已真实实现（解析/序列化/访问器），`std::config` 仍为占位实现（`std::fs` 已真实实现）
 - [ ] 包仓库：SQLite、HTTP server 等扩展包
 - [ ] `kongo`：类 cargo 的包管理器（`kongo.toml`、依赖解析、锁文件、中心仓库）
 
@@ -121,7 +121,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 > 2026-12-25 更新：`std::iter` 适配器（map/filter/take/skip/enumerate/zip）与 Option/Result 便捷方法、trait 一致性 P2（overlap/orphan/关联类型默认值/标量 `&Self`）已完成；`dyn Trait` 仅保留设计草案（见文末）。
 
 1. **`dyn Trait`（trait object）**：按文末设计草案单独立项实现（语法、`Ty::Dyn`、vtable 与动态派发）
-2. **std 高阶函数与真实模块**：`std::json` / `std::config` 真实实现；`std::iter` 继续补 `flat_map/chain/rev/collect` 等
+2. **std 模块补全**：`std::config` 基于真实 `std::json` 实现（读配置文件）；`std::iter` 继续补 `flat_map/chain/rev/sum` 等
 3. **精确 GC**：把保守栈扫描换成精确栈映射 + 分代 + 引用计数型 CoW（当前写点一律克隆）——大工程，建议语言特性稳定后再动
 4. **运行时/std 补全**：复合类型打印、`List.map/sum`（按分层原则应在 std 实现）、边界检查、格式化输出
 5. 工具链：`konfmt`、LSP、CI
@@ -416,3 +416,26 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 7. **风险与备选**
    - 改动面：syntax AST/parser、typeck HIR/类型/推导/强制转换、MIR 表示/降级、codegen 只读数据与间接调用。预计与「闭包函数值」同量级或略大。
    - 备选方案（若不引入 vtable）：tagged enum 手工分派（用户层可行但样板多）或全局单态化 + 函数指针表（std 内 `enum DynShow { I32(i32), P(P) }`）；首版先做显式 vtable 方案，保持与 Rust 语义一致。
+
+
+---
+
+## 2026-12-25 续：`std::json` 真实实现（纯 Konlina）
+
+- **`std/json.kon`**：递归下降解析 + 序列化
+  - `pub enum Json { Null, Bool(bool), Num(i32), Str(String), Arr(Vec<Json>), Obj(Vec<(String, Json)>) }`（对象保序、允许重复键）。
+  - `Json::parse(text)` / 自由函数 `parse`：整串必须恰好是一个值（允许前后空白）。
+  - 支持：`null/true/false`、`i32` 整数（含 `-2147483648`、前导零/越界拒绝）、字符串（`\" \\ \/ \b \f \n \r \t` 与 `\uXXXX` 的 UTF-8 编码，拒绝代理对与 NUL）、数组、对象。
+  - 方法：`is_null / as_bool / as_i32 / as_str / as_array / as_object / len / get(key) / at(i) / to_string`（紧凑序列化，按需转义）。
+  - 错误统一为 `Error`（`std::error::new`），消息带 `at byte N` 位置。
+- **`std/string.kon`**：新增 `from_i32(n: i32) -> String`（`i32::MIN` 正确）。
+- **顺带修复的编译器/运行时 bug**：
+  - `crates/codegen/src/lib.rs`：`MirConst::Int` 生成 i32 `iconst` 时负值按 u32 位模式零扩展（原来 `*v as i32 as i64` 符号扩展会被 Cranelift verifier 判越界）；`define_function` 失败时错误信息带函数名；`me()` 拼上 source 的 Debug 细节（Verifier 违例定位）。
+  - 元组 GC 扫描：MIR 元组 `Alloc` 原来 kind=5 与运行时 `KIND_RAW` 撞号，GC 不扫描元组字段（`Vec<(String, Json)>` 在 `gc_collect` 后被回收损坏）；运行时新增 `KIND_TUPLE = 7`，MIR 元组改 kind=7。
+  - `crates/mir/tests/lower_tests.rs`：`mir()` 辅助改用 `check_annotated`（std 里用了 `?`，需脱糖）；元组分配 kind 断言改 7。
+- **已知缺口（未改编译器，已绕过/记录）**：
+  - 整数字面量固定按 i32，`let x: i64 = 10;` 不通过（std 内一律 `as i64`）；字面量 `2147483648` 会溢出成 i32 负数（JSON 里用 `2147483647 + 1`）。
+  - `Error::message()` 被字段 `message` 遮蔽，调用方需写 `e.message`。
+  - debug 构建下 `infer_inner` 单帧栈占用大（约 50KB），深嵌套函数（原 `parse_string` 的 else-if 链深度 38）会撑爆 2MB 测试线程栈；已拆 `parse_escape`/`parse_unicode_escape` 把最大深度降到 30。
+  - JSON 暂不支持浮点/指数数字与 `\u` 代理对（明确报错）；`Json::Num` 为 `i32`。
+- **测试**：e2e `std_json_parse_access_and_stringify`（含 `gc_collect` 后访问、转义、`\u`、`to_string` 往返）、`std_json_rejects_invalid_input`（17 种非法输入）、`tuple_fields_survive_gc`；更新 `stdlib_modules_compile_and_run` 与 `examples/std_demo.kon` 用 `j.to_string()`。全量 156 项通过。

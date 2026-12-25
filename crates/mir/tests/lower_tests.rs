@@ -3,12 +3,14 @@ use konlina_mir::{
     MirTy,
 };
 use konlina_syntax::parse;
-use konlina_typeck::{check_detailed, lower_program};
+use konlina_typeck::{check_annotated, lower_program};
 
 fn mir(src: &str) -> Result<MirModule, konlina_mir::MirError> {
     let program = with_std(parse(src).unwrap_or_else(|e| panic!("parse failed: {}", e)));
-    let hir = lower_program(&program).unwrap_or_else(|e| panic!("lower failed: {}", e.message));
-    let checked = check_detailed(&hir).unwrap_or_else(|e| panic!("typeck failed: {}", e));
+    let mut hir = lower_program(&program).unwrap_or_else(|e| panic!("lower failed: {}", e.message));
+    // 与正式管线一致：用 check_annotated（会做 `?`/`??`/`?.` 脱糖），
+    // 否则 std 里用了 `?` 的函数会在 MIR 降级时报“不支持 ?”。
+    let checked = check_annotated(&mut hir).unwrap_or_else(|e| panic!("typeck failed: {}", e));
     lower_module(&hir, &checked)
 }
 
@@ -194,7 +196,8 @@ fn main() -> i32 {
         .collect();
     assert!(alloc_kinds.contains(&3), "{:?}", alloc_kinds);
     assert!(alloc_kinds.contains(&4), "{:?}", alloc_kinds);
-    assert!(alloc_kinds.contains(&5), "{:?}", alloc_kinds);
+    // 元组用 kind=7（运行时 KIND_TUPLE，可扫描；kind=5 是 KIND_RAW 不扫描）
+    assert!(alloc_kinds.contains(&7), "{:?}", alloc_kinds);
     assert!(stmts.iter().any(|s| matches!(
         s,
         MirStmt::Assign { value: MirRvalue::ListGet { elem_ty: MirTy::I32, .. }, .. }

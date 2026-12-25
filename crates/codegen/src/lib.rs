@@ -44,7 +44,13 @@ impl std::error::Error for CodegenError {}
 type CResult<T> = Result<T, CodegenError>;
 
 fn me(e: cranelift_module::ModuleError) -> CodegenError {
-    CodegenError::new(format!("cranelift 模块错误：{}", e))
+    // `ModuleError::Compilation` 的 Display 只有 “Verifier errors”，
+    // 具体违例在 source 里，拼上 Debug 便于定位。
+    let mut msg = format!("cranelift 模块错误：{}", e);
+    if let Some(src) = std::error::Error::source(&e) {
+        msg.push_str(&format!("（{:?}）", src));
+    }
+    CodegenError::new(msg)
 }
 
 /// 运行时导出的函数表：`(符号名, 机器参数类型, 返回类型)`。
@@ -256,7 +262,10 @@ pub fn emit_object(module: &MirModule) -> CResult<Vec<u8>> {
             }
             gen.finish();
         }
-        obj.define_function(target.id, &mut ctx).map_err(me)?;
+        obj.define_function(target.id, &mut ctx).map_err(|e| {
+            let m = me(e);
+            CodegenError::new(format!("函数 `{}` 代码生成失败：{}", f.name, m.message))
+        })?;
         obj.clear_context(&mut ctx);
     }
 
@@ -429,7 +438,9 @@ impl<'a> BodyGen<'a> {
             MirConst::Int(v) => match expected {
                 MirTy::I64 => self.b.ins().iconst(types::I64, *v),
                 MirTy::F64 => self.b.ins().f64const(*v as f64),
-                _ => self.b.ins().iconst(types::I32, *v as i32 as i64),
+                // 负的 i32 常量必须按 u32 位模式零扩展后传入（Cranelift 校验 i32
+                // iconst 的立即数须落在 u32 范围，符号扩展的负值会被判越界）。
+                _ => self.b.ins().iconst(types::I32, (*v as i32 as u32) as i64),
             },
             MirConst::Float(f) => self.b.ins().f64const(*f),
             MirConst::Bool(b) => self.b.ins().iconst(types::I8, *b as i64),

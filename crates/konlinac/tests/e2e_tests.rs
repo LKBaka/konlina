@@ -684,8 +684,8 @@ fn main() -> i32 {
         Ok(_) => { print("unexpected-ok\n"); },
         Err(_) => { print("missing-err\n"); },
     }
-    match Json::parse("raw") {
-        Ok(j) => { print(j.raw); print("\n"); },
+    match Json::parse("{\"x\":1}") {
+        Ok(j) => { print(j.to_string()); print("\n"); },
         Err(_) => { print("json-err\n"); },
     }
     0
@@ -703,7 +703,7 @@ fn main() -> i32 {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(
         stdout,
-        "42\n10\n9\nkonlina\nwrite-ok\nhello std::fs|\nmissing-err\nraw\n",
+        "42\n10\n9\nkonlina\nwrite-ok\nhello std::fs|\nmissing-err\n{\"x\":1}\n",
         "std 模块输出不符"
     );
     assert_eq!(out.status.code(), Some(0));
@@ -1728,5 +1728,178 @@ fn main() -> i32 {
 "#;
     let (code, out) = build_and_run_std("itercollect", src);
     assert_eq!(out, "2 2 4 \n4 9\n0 true\n3 0:10 2:12\n3 3 20\n");
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn std_json_parse_access_and_stringify() {
+    let src = r#"
+use std::json::Json;
+use std::gc::collect;
+
+fn main() -> i32 {
+    let text = "{\"name\":\"konlina\",\"ok\":true,\"n\":-42,\"big\":2147483647,\"min\":-2147483648,\"nil\":null,\"arr\":[1,2,3],\"nested\":{\"a\":[true,false,null],\"s\":\"hi\\n\\\"q\\\"\\\\\"}}";
+    match Json::parse(text) {
+        Ok(j) => {
+            collect();
+            print(j.len()); print("|");
+            match j.get("name") { Some(v) => { match v.as_str() { Some(s) => print(s), None => print("x") }; }, None => print("x") };
+            print("|");
+            match j.get("ok") { Some(v) => { match v.as_bool() { Some(b) => print(b), None => print("x") }; }, None => print("x") };
+            print("|");
+            match j.get("n") { Some(v) => { match v.as_i32() { Some(n) => print(n), None => print("x") }; }, None => print("x") };
+            print("|");
+            match j.get("big") { Some(v) => { match v.as_i32() { Some(n) => print(n), None => print("x") }; }, None => print("x") };
+            print("|");
+            match j.get("min") { Some(v) => { match v.as_i32() { Some(n) => print(n), None => print("x") }; }, None => print("x") };
+            print("|");
+            match j.get("nil") { Some(v) => print(v.is_null()), None => print("x") };
+            print("|");
+            match j.get("missing") { Some(_) => print("some"), None => print("none") };
+            print("|");
+            match j.get("arr") {
+                Some(a) => {
+                    print(a.len()); print(":");
+                    match a.at(0) { Some(v) => { match v.as_i32() { Some(n) => print(n), None => print("x") }; }, None => print("x") };
+                    print(",");
+                    match a.at(2) { Some(v) => { match v.as_i32() { Some(n) => print(n), None => print("x") }; }, None => print("x") };
+                    print(",");
+                    match a.at(5) { Some(_) => print("some"), None => print("none") };
+                },
+                None => print("x")
+            };
+            print("|");
+            match j.get("nested") {
+                Some(n) => {
+                    match n.get("s") {
+                        Some(v) => { match v.as_str() { Some(s) => { print(s.len()); print(":"); print(s); }, None => print("x") }; },
+                        None => print("x")
+                    };
+                    print("|");
+                    match n.get("a") {
+                        Some(arr) => {
+                            let i = 0;
+                            while i < arr.len() {
+                                match arr.at(i) { Some(x) => { print(x.to_string()); print(" "); }, None => {} };
+                                i = i + 1;
+                            };
+                        },
+                        None => print("x")
+                    };
+                },
+                None => print("x")
+            };
+            print("|");
+            print(j.to_string() == text);
+            print("|");
+            print(j.to_string());
+            print("\n");
+        },
+        Err(e) => { print("ERR: "); print(e.message); print("\n"); }
+    };
+
+    match Json::parse("  { \"a\" : [ ] , \"b\" : { } }  ") {
+        Ok(v) => { print(v.to_string()); print("\n"); },
+        Err(e) => { print("ERR: "); print(e.message); print("\n"); }
+    };
+    match Json::parse("\"\\u0041\\u4e2d\"") {
+        Ok(v) => { match v.as_str() { Some(s) => { print(s.len()); print(":"); print(s); }, None => print("x") }; print("\n"); },
+        Err(e) => { print("ERR: "); print(e.message); print("\n"); }
+    };
+    match Json::parse("-0") {
+        Ok(v) => { match v.as_i32() { Some(n) => print(n), None => print("x") }; print("\n"); },
+        Err(e) => { print("ERR: "); print(e.message); print("\n"); }
+    };
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("jsonok", src);
+    let expected = "8|konlina|true|-42|2147483647|-2147483648|true|none|3:1,3,none|7:hi\n\"q\"\\|true false null |true|{\"name\":\"konlina\",\"ok\":true,\"n\":-42,\"big\":2147483647,\"min\":-2147483648,\"nil\":null,\"arr\":[1,2,3],\"nested\":{\"a\":[true,false,null],\"s\":\"hi\\n\\\"q\\\"\\\\\"}}\n{\"a\":[],\"b\":{}}\n4:A中\n0\n";
+    assert_eq!(out, expected);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn std_json_rejects_invalid_input() {
+    let src = r#"
+use std::json::Json;
+
+fn check(text: String) {
+    match Json::parse(text) {
+        Ok(v) => { print("OK: "); print(v.to_string()); print("\n"); },
+        Err(e) => { print("ERR: "); print(e.message); print("\n"); }
+    };
+}
+
+fn main() -> i32 {
+    check("");
+    check("   ");
+    check("{\"a\":1} x");
+    check("01");
+    check("-");
+    check("2147483648");
+    check("-2147483649");
+    check("1.5");
+    check("[1,]");
+    check("{\"a\":}");
+    check("{a:1}");
+    check("tru");
+    check("\"abc");
+    check("\"\\q\"");
+    check("\"\\u12\"");
+    check("\"\\uD83D\"");
+    check("\"\\u0000\"");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("jsonbad", src);
+    let expected = "\
+ERR: json: empty input at byte 0
+ERR: json: empty input at byte 3
+ERR: json: trailing characters at byte 8
+ERR: json: leading zeros are not allowed at byte 2
+ERR: json: invalid number at byte 1
+ERR: json: number out of range for i32 at byte 10
+ERR: json: number out of range for i32 at byte 11
+ERR: json: floating point numbers are not supported at byte 1
+ERR: json: unexpected character at byte 3
+ERR: json: unexpected character at byte 5
+ERR: json: expected string key in object at byte 1
+ERR: json: invalid literal at byte 0
+ERR: json: unterminated string at byte 4
+ERR: json: invalid escape at byte 3
+ERR: json: invalid hex digit in \\u escape at byte 5
+ERR: json: surrogate pair in \\u escape is not supported at byte 7
+ERR: json: NUL character is not supported in strings at byte 7
+";
+    assert_eq!(out, expected);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn tuple_fields_survive_gc() {
+    let src = r#"
+use std::gc::collect;
+use std::vec::Vec;
+
+fn main() -> i32 {
+    let v: Vec<(String, String)> = Vec::new();
+    v.push(("key" + "1", "val" + "1"));
+    v.push(("key" + "2", "val" + "2"));
+    collect();
+    let i = 0;
+    while i < v.len() {
+        match v.get(i) {
+            Some((k, val)) => { print(k); print("="); print(val); print(" "); },
+            None => {}
+        };
+        i = i + 1;
+    };
+    print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("tuplegc", src);
+    assert_eq!(out, "key1=val1 key2=val2 \n");
     assert_eq!(code, 0);
 }
