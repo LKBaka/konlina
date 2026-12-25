@@ -2048,7 +2048,7 @@ fn main() -> i32 {
 }
 
 #[test]
-fn std_ordmap_sorted_insert_get_remove_and_iterate() {
+fn std_ordmap_preserves_insertion_order_and_updates_in_place() {
     let src = r#"
 use std::ordmap::OrdMap;
 
@@ -2060,14 +2060,10 @@ fn main() -> i32 {
     m.insert(2, "b");
     m.insert(0, "z");
     m.insert(4, "d");
-    // 覆盖返回旧值
+    // 覆盖保持原位置
     match m.insert(2, "B") { Some(old) => print(old), None => print("none") };
-    print(" ");
-    print(m.get(2).unwrap_or("x")); print(" ");
-    print(m.get(9).unwrap_or("x")); print(" ");
-    print(m.contains_key(4)); print(" ");
-    print(m.len()); print("\n");
-    // keys / values 升序
+    print(" "); print(m.get(2).unwrap_or("x")); print(" "); print(m.get(9).unwrap_or("x")); print(" ");
+    print(m.contains_key(4)); print(" "); print(m.len()); print("\n");
     let ks = m.keys();
     let i = 0;
     while i < ks.len() {
@@ -2086,14 +2082,23 @@ fn main() -> i32 {
     print(" ");
     match m.last_key_value() { Some((k, v)) => { print(k); print("="); print(v); }, None => print("none") };
     print("\n");
-    // 删除
+    // 删除中间键，其余保持相对顺序
     match m.remove(2) { Some(v) => print(v), None => print("none") };
     print(" ");
     print(m.contains_key(2)); print(" ");
     match m.remove(2) { Some(v) => print(v), None => print("none") };
     print(" ");
     print(m.len()); print("\n");
-    // for-in 升序
+    // 重新插入 2 应追加到末尾
+    m.insert(2, "new");
+    let ks2 = m.keys();
+    let t = 0;
+    while t < ks2.len() {
+        match ks2.get(t) { Some(k) => { print(k); print(" "); }, None => {} };
+        t = t + 1;
+    };
+    print("\n");
+    // for-in 按插入顺序
     let sum = 0;
     for (k, v) in m {
         print(k); print(":"); print(v); print(" ");
@@ -2108,15 +2113,16 @@ fn main() -> i32 {
 }
 "#;
     let (code, out) = build_and_run_std("ordmap1", src);
-    let expected = "0 true\nb B x true 5\n0 1 2 3 4 \nz a B c d \n0=z 4=d\nB false none 4\n0:z 1:a 3:c 4:d | 8\n0 true\nnone\n";
+    let expected = "0 true\nb B x true 5\n3 1 2 0 4 \nc a B z d \n3=c 4=d\nB false none 4\n3 1 0 4 2 \n3:c 1:a 0:z 4:d 2:new | 10\n0 true\nnone\n";
     assert_eq!(out, expected);
     assert_eq!(code, 0);
 }
 
 #[test]
-fn std_ordmap_string_char_bool_i64_keys_and_reverse_insert() {
+fn std_ordmap_string_keys_gc_and_bulk_remove_rebuilds_index() {
     let src = r#"
 use std::ordmap::OrdMap;
+use std::gc::collect;
 
 fn main() -> i32 {
     let sm: OrdMap<String, i32> = OrdMap::new();
@@ -2124,86 +2130,69 @@ fn main() -> i32 {
     sm.insert("apple", 2);
     sm.insert("cherry", 3);
     sm.insert("app", 4);
+    // 覆盖 apple 位置不变
+    match sm.insert("apple", 20) { Some(old) => print(old), None => print("none") };
+    print(" ");
+    // 删除 banana 后其余保持相对顺序
+    match sm.remove("banana") { Some(v) => print(v), None => print("none") };
+    print(" ");
+    collect();
     let ks = sm.keys();
     let i = 0;
     while i < ks.len() {
         match ks.get(i) { Some(k) => { print(k); print(" "); }, None => {} };
         i = i + 1;
     };
-    print("| "); print(sm.get("apple").unwrap_or(-1)); print(" "); print(sm.get("ap").unwrap_or(-1)); print("\n");
+    print("| ");
+    print(sm.get("apple").unwrap_or(-1)); print(" ");
+    print(sm.get("app").unwrap_or(-1)); print(" ");
+    print(sm.get("banana").unwrap_or(-1)); print("\n");
 
-    // 逆序插入 20 个键
-    let rm: OrdMap<i32, i32> = OrdMap::new();
-    let j = 20;
-    while j > 0 {
-        rm.insert(j, j * 2);
-        j = j - 1;
+    // 200 键插入顺序 + 删除中间 50 个 + 校验顺序与索引
+    let nm: OrdMap<i32, i32> = OrdMap::new();
+    let j = 0;
+    while j < 200 {
+        nm.insert(j, j * 10);
+        j = j + 1;
     };
-    print(rm.len()); print(" ");
-    match rm.first_key_value() { Some((k, v)) => { print(k); print(":"); print(v); }, None => print("none") };
-    print(" ");
-    match rm.last_key_value() { Some((k, v)) => { print(k); print(":"); print(v); }, None => print("none") };
-    print("\n");
-
-    let cm: OrdMap<char, i32> = OrdMap::new();
-    cm.insert('z', 26);
-    cm.insert('a', 1);
-    cm.insert('m', 13);
-    let cks = cm.keys();
-    let t = 0;
-    while t < cks.len() {
-        match cks.get(t) { Some(c) => { print(c); print(" "); }, None => {} };
-        t = t + 1;
+    let d = 50;
+    while d < 100 {
+        let _r = nm.remove(d);
+        d = d + 1;
     };
-    print("| "); print(cm.get('m').unwrap_or(-1)); print("\n");
-
-    let bm: OrdMap<bool, i32> = OrdMap::new();
-    bm.insert(true, 1);
-    bm.insert(false, 0);
-    let bks = bm.keys();
-    let u = 0;
-    while u < bks.len() {
-        match bks.get(u) { Some(b) => { print(b); print(" "); }, None => {} };
-        u = u + 1;
-    };
-    print("| "); print(bm.get(true).unwrap_or(-1)); print("\n");
-
-    let lm: OrdMap<i64, i32> = OrdMap::new();
-    lm.insert(3 as i64, 1);
-    lm.insert(-7 as i64, 2);
-    lm.insert(100 as i64, 3);
-    let lks = lm.keys();
-    let w = 0;
-    while w < lks.len() {
-        match lks.get(w) { Some(k) => { print(k); print(" "); }, None => {} };
-        w = w + 1;
-    };
-    print("\n");
+    print(nm.len()); print(" ");
+    let nks = nm.keys();
+    print(nks.get(0).unwrap_or(-1)); print(" ");
+    print(nks.get(50).unwrap_or(-1)); print(" ");
+    print(nks.get(nm.len() - 1).unwrap_or(-1)); print(" ");
+    print(nm.get(49).unwrap_or(-1)); print(" ");
+    print(nm.get(100).unwrap_or(-1)); print(" ");
+    print(nm.get(75).unwrap_or(-1)); print("\n");
     0
 }
 "#;
     let (code, out) = build_and_run_std("ordmap2", src);
-    let expected = "app apple banana cherry | 2 -1\n20 1:2 20:40\na m z | 13\nfalse true | 1\n-7 3 100 \n";
+    let expected = "2 1 apple cherry app | 20 4 -1\n150 0 100 199 490 1000 -1\n";
     assert_eq!(out, expected);
     assert_eq!(code, 0);
 }
 
 #[test]
-fn std_ordmap_struct_keys_with_custom_ord_survive_gc() {
+fn std_ordmap_struct_keys_with_hash_eq_survive_gc() {
     let src = r#"
 use std::ordmap::OrdMap;
-use std::ord::{Ord, Ordering};
+use std::hash::Hash;
 use std::gc::collect;
 
 struct P { x: i32, y: i32 }
-impl Ord for P {
-    fn cmp(self: &Self, other: Self) -> Ordering {
-        if self.x < other.x { return Ordering::Less; };
-        if self.x > other.x { return Ordering::Greater; };
-        if self.y < other.y { return Ordering::Less; };
-        if self.y > other.y { return Ordering::Greater; };
-        Ordering::Equal
+impl Hash for P {
+    fn hash(self: &P) -> i32 {
+        let h: i64 = (self.x.hash() as i64) * (31 as i64) + (self.y.hash() as i64);
+        (h % (1000000007 as i64)) as i32
     }
+}
+impl Eq for P {
+    fn eq(self: &P, other: P) -> bool { self.x == other.x && self.y == other.y }
 }
 fn main() -> i32 {
     let m: OrdMap<P, i32> = OrdMap::new();
@@ -2237,7 +2226,7 @@ fn main() -> i32 {
 }
 "#;
     let (code, out) = build_and_run_std("ordmap3", src);
-    let expected = "(1,1) (1,2) (2,1) (3,0) \n12 -1 true 12 3\n";
+    let expected = "(2,1) (1,2) (1,1) (3,0) \n12 -1 true 12 3\n";
     assert_eq!(out, expected);
     assert_eq!(code, 0);
 }

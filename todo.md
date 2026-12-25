@@ -453,13 +453,14 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - **已知边界**：`Hash` 返回值约定非负（哈希表已容错负值）；无 `iter()`/迭代器适配器（`ToIter` 一次性导出 `Vec<(K,V)>`）；无 `entry` API / `HashMap` 的 `Clone`/`Eq`；`Eq` trait 需显式提供 `fn eq(self: &Self, other: Self) -> bool`（空 `impl Eq for P {}` 暂不支持）。
 - **测试**：e2e `std_hashmap_basic_ops_grow_remove_and_iterate`、`std_hashmap_string_bool_char_and_struct_keys_survive_gc`；semantic `hashmap_generic_methods_typecheck`。全量 159 项通过。
 
-## 2026-12-25 续：`std::ordmap` + `std::ord`（纯 Konlina）
+## 2026-12-25 续：`std::ordmap`（插入顺序字典，IndexMap 语义）+ `std::ord`
 
-- **`std/ord.kon`**：`pub enum Ordering { Less, Equal, Greater }` + `pub trait Ord { fn cmp(self: &Self, other: Self) -> Ordering; }`，实现 `i32/i64/bool/char/String`（String 按字节字典序，前缀短者小）。
-- **`std/ordmap.kon`**：按 key 升序的 `OrdMap<K, V>`（`Vec<(K, V)>` 存储 + 二分查找）
-  - `impl<K: Ord, V> OrdMap<K, V>`：`new/len/is_empty/lower_bound/get/contains_key/insert/remove/clear/first_key_value/last_key_value/entries/keys/values`；`insert` 覆盖返回旧值、否则保持升序插入；`remove` 删除并返回旧值；`entries/keys/values/for-in` 天然升序（`ToIter` → `VecIter<(K, V)>`）。
-  - **`std/vec.kon`**：新增 `Vec::insert(i, v)`（越界等价 push）与 `Vec::remove(i) -> Option<T>`，供 OrdMap 维护有序数组。
+- **`std/ordmap.kon`**：保持插入顺序的 `OrdMap<K, V>`（参考 Rust `indexmap::IndexMap`）
+  - 结构：`items: Vec<(K, V)>` 按插入顺序保存条目；`index: HashMap<K, i32>` 记录键 → `items` 下标（复用 `std::hashmap`）。
+  - `impl<K: Eq + Hash, V> OrdMap<K, V>`：`new/len/is_empty/get/contains_key/insert/remove/clear/first_key_value/last_key_value/entries/keys/values`；`insert` 键已存在时**原位覆盖**（位置不变）返回旧值，新键追加到末尾；`remove` 删除后左移并重建后缀下标（保持其余键相对顺序），再插入则追加到末尾；`entries/keys/values/for-in` 按插入顺序输出（`ToIter` → `VecIter<(K, V)>`）。
+  - 平均 O(1) 查找/覆盖（内部哈希索引），`remove` 为 O(n) 移动 + 索引重建。
+  - **`std/vec.kon`**：新增 `Vec::insert(i, v)`（越界等价 push）与 `Vec::remove(i) -> Option<T>`（OrdMap 删除/移位使用）。
   - `std/mod.kon` 注册 `pub mod ord; pub mod ordmap;`。
-- **与内建 `Ord` 的关系**：typeck 的内建 trait 名单仍有 `Ord`；`impl Ord for Pt { fn lt(...) }`（内建运算符风格，未 `use std::ord::Ord`）行为不变，`use std::ord::{Ord, Ordering}` 后 `impl Ord for P { fn cmp(...) }` 走 std trait 校验。`OrdMap` 内部只调用 `k.cmp(key)`，不依赖 `<` 运算符派发。
-- **已知边界**：插入/删除为 O(n) 移动（查找 O(log n)）；无 `range`/`entry` API；无 `OrdMap` 的 `Clone`/`Eq`；自定义键需实现 `std::ord::Ord::cmp`（运算符 `<` 仍走 `lt/le/gt/ge` 方法约定）。
-- **测试**：e2e `std_ordmap_sorted_insert_get_remove_and_iterate`、`std_ordmap_string_char_bool_i64_keys_and_reverse_insert`、`std_ordmap_struct_keys_with_custom_ord_survive_gc`；semantic `ordmap_generic_methods_typecheck`。全量 163 项通过。
+- **`std/ord.kon`**：保留通用比较抽象 `Ordering { Less, Equal, Greater }` + `pub trait Ord { fn cmp(self: &Self, other: Self) -> Ordering; }`（i32/i64/bool/char/String 实现）；不再被 OrdMap 使用。与 typeck 内建 trait 名 `Ord` 共存：未导入 `std::ord::Ord` 的 `impl Ord for Pt { fn lt }` 仍走内建运算符风格（o4 探针 + 原 e2e 通过）。
+- **已知边界**：`remove` 需重建后缀索引（O(n)）；无 `swap_remove` / `range` / `entry` API；无 `Clone`/`Eq` 实现；键需 `Eq + Hash`（自定义键实现 `Hash::hash` 与 `Eq::eq`）。
+- **测试**：e2e `std_ordmap_preserves_insertion_order_and_updates_in_place`（插入顺序/原位覆盖/删除保序/重插追加/for-in/clear）、`std_ordmap_string_keys_gc_and_bulk_remove_rebuilds_index`（String 键 GC 后存活 + 200 键删中间 50 个校验顺序与索引）、`std_ordmap_struct_keys_with_hash_eq_survive_gc`（自定义结构体键）；semantic `ordmap_generic_methods_typecheck`。全量 163 项通过。

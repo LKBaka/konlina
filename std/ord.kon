@@ -1,6 +1,6 @@
 //! `std::ord`：全序比较 trait `Ord` 与 `Ordering`。
 //!
-//! `OrdMap` 等有序容器通过 `K: Ord` 的 `cmp` 排序键；
+//! 通用比较抽象（例如排序/比较逻辑可用 `K: Ord` 的 `cmp`）；
 //! 自定义结构体键实现 `impl Ord for T { fn cmp(self: &Self, other: Self) -> Ordering { ... } }` 即可。
 
 pub enum Ordering {
