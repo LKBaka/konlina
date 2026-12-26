@@ -43,6 +43,10 @@ impl Ty {
     pub fn is_never(&self) -> bool {
         matches!(self, Ty::Never)
     }
+
+    pub fn is_error(&self) -> bool {
+        matches!(self, Ty::Error)
+    }
 }
 
 impl Ty {

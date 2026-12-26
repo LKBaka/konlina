@@ -176,6 +176,9 @@ pub struct HirImpl {
     /// 目标类型的泛型实参模式（如 `impl<T> Foo for Wrap<T>` 的 `[T]`），用于 overlap 检测。
     pub target_args: Vec<HType>,
     pub generics: Vec<String>,
+    /// impl 块泛型参数的 trait 约束（如 `impl<T: Eq> ...` 的 `[("T", ["Eq"])]`），
+    /// 用于在 `satisfies` 中按实际类型实参校验约束是否满足。
+    pub generic_bounds: Vec<(String, Vec<String>)>,
     /// 该 impl 是否定义在标准库 `std` 模块树内（orphan 规则用：std 自身的 impl 放行）。
     pub in_std: bool,
     /// 关联类型绑定 `type Item = ...;`。

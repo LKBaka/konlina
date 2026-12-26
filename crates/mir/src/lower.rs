@@ -189,7 +189,7 @@ impl<'a> ModuleCtx<'a> {
                 "u8" | "i8" | "bool" => Ok(1),
                 "u16" | "i16" => Ok(2),
                 "u32" | "i32" | "char" => Ok(4),
-                "u64" | "i64" | "f64" => Ok(8),
+                "u64" | "i64" | "f64" | "f32" => Ok(8),
                 "String" => Ok(8),
                 other => Err(err(
                     format!("指针算术暂不支持指向类型 `{}`（仅支持标量/指针/堆对象）", other),
@@ -225,7 +225,7 @@ impl<'a> ModuleCtx<'a> {
                 "i64" => Ok((MirTy::I64, 8, true)),
                 "bool" => Ok((MirTy::Bool, 1, false)),
                 "char" => Ok((MirTy::Char, 4, false)),
-                "f64" => Ok((MirTy::F64, 8, true)),
+                "f32" | "f64" => Ok((MirTy::F64, 8, true)),
                 "String" => Ok((MirTy::Str, 8, false)),
                 other => Err(err(
                     format!("指针解引用暂不支持指向类型 `{}`", other),
@@ -262,7 +262,7 @@ impl<'a> ModuleCtx<'a> {
                 "i64" => Ok((MirTy::I64, 8)),
                 "bool" => Ok((MirTy::Bool, 1)),
                 "char" => Ok((MirTy::Char, 4)),
-                "f64" => Ok((MirTy::F64, 8)),
+                "f32" | "f64" => Ok((MirTy::F64, 8)),
                 "String" => Ok((MirTy::Str, 8)),
                 other => Err(err(
                     format!("指针写入暂不支持指向类型 `{}`", other),

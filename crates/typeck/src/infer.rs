@@ -172,6 +172,8 @@ struct ImplInfo {
     target_args: Vec<HType>,
     /// impl 块的泛型参数名（如 `impl<T> ...` 的 `["T"]`）。
     generics: Vec<String>,
+    /// impl 块泛型参数的 trait 约束（与 `generics` 一一对应）。
+    generic_bounds: Vec<(String, Vec<String>)>,
     in_std: bool,
     assoc_types: Vec<(String, HType)>,
     methods: Vec<String>,
@@ -403,6 +405,7 @@ impl Inferencer {
                         target: im.target.clone(),
                         target_args: im.target_args.clone(),
                         generics: im.generics.clone(),
+                        generic_bounds: im.generic_bounds.clone(),
                         in_std: im.in_std,
                         assoc_types: im.assoc_types.clone(),
                         methods: im.methods.clone(),
@@ -1386,7 +1389,16 @@ impl Inferencer {
                 let env2 = apply_env(&env1, &s2);
                 match els {
                     Some(e) => {
-                        let (s3, t_else) = self.infer_expect(&env2, e, expected.cloned())?;
+                        // 无外部期望时，用 then 分支已定型的类型作为 else 的期望
+                        // （如 `if c { u32值 } else { 0 }` 中的字面量按 u32 定型）。
+                        let else_exp = expected.cloned().or_else(|| {
+                            if t_then.is_never() || t_then.is_error() {
+                                None
+                            } else {
+                                Some(t_then.clone())
+                            }
+                        });
+                        let (s3, t_else) = self.infer_expect(&env2, e, else_exp)?;
                         let then_ty = t_then.apply(&s3);
                         let else_ty = t_else.apply(&s3);
                         let (s_join, joined) = self.join_branches(&then_ty, &else_ty, span)?;
@@ -1422,7 +1434,18 @@ impl Inferencer {
                         sub = compose(&sub, &compose(&sg, &sb));
                         env_arm = apply_env(&env_arm, &sb);
                     }
-                    let (sa, ta) = self.infer_expect(&env_arm, &arm.body, expected.cloned())?;
+                    // 无外部期望时，用前面分支已合并出的类型作为本臂的期望
+                    // （如 `match o { Some(v) => v / (2 as u32), None => 0 }` 中字面量 0 按 u32 定型）。
+                    let arm_exp = expected.cloned().or_else(|| {
+                        result_ty.as_ref().and_then(|t| {
+                            if t.is_never() || t.is_error() {
+                                None
+                            } else {
+                                Some(t.clone())
+                            }
+                        })
+                    });
+                    let (sa, ta) = self.infer_expect(&env_arm, &arm.body, arm_exp)?;
                     sub = compose(&sub, &sa);
                     let ta = ta.apply(&sub);
                     match &result_ty {
@@ -1574,7 +1597,9 @@ impl Inferencer {
                 let sub = compose(&s1, &s2);
                 let elem = self.fresh_ty();
                 let expected = Ty::App("List".into(), vec![elem.clone()]);
-                let su = unify(&t_base.apply(&sub), &expected)
+                // 与字段访问一致：`&List<T>` 上的下标自动解引用（MIR 侧本就剥离引用）。
+                let base_ty = strip_refs(&t_base.apply(&sub));
+                let su = unify(&base_ty, &expected)
                     .map_err(|e| InferError::Unify(e, span))?;
                 let si = unify(&t_idx.apply(&sub), &Ty::int())
                     .map_err(|e| InferError::Unify(e, span))?;
@@ -1608,12 +1633,9 @@ impl Inferencer {
 
             HirExprKind::Array(items) => {
                 let mut sub = Subst::new();
-                // 期望为 List<T> / Vec<T> 时，用元素类型作为各元素的期望类型。
+                // 期望为 List<T> 时，用元素类型作为各元素的期望类型。
                 let exp_elem: Option<Ty> = match expected {
-                    Some(Ty::App(n, args))
-                        if args.len() == 1
-                            && (n == "List" || n == "Vec" || n.ends_with("::Vec")) =>
-                    {
+                    Some(Ty::App(n, args)) if args.len() == 1 && n == "List" => {
                         Some(args[0].clone())
                     }
                     _ => None,
@@ -1766,17 +1788,26 @@ impl Inferencer {
             }
             Ty::Ref(inner) => self.satisfies(inner, tr),
             Ty::App(name, args) => {
-                // 先看显式 impl（如 std::iter 为 List<T> 实现的 ToIter），再退回元素级判断
+                // 显式 impl（如 std 为 Option<T> 实现的 Eq）：还需按实际类型实参校验 impl 的
+                // 泛型约束（`impl<T: Eq> Eq for Option<T>` 仅当实参类型满足 Eq 时才成立）。
                 if self
                     .user_impls
                     .get(name)
                     .map(|ts| ts.iter().any(|t| self.trait_implies(t, tr)))
                     .unwrap_or(false)
                 {
-                    return true;
-                }
-                if name == "List" || self.enum_defs.contains_key(name) {
-                    return args.iter().all(|a| self.satisfies(a, tr));
+                    let ok = self.impls.iter().enumerate().any(|(idx, im)| {
+                        im.target == *name
+                            && im
+                                .trait_name
+                                .as_deref()
+                                .map(|tn| self.trait_implies(tn, tr))
+                                .unwrap_or(false)
+                            && self.impl_bounds_hold(idx, im, args)
+                    });
+                    if ok {
+                        return true;
+                    }
                 }
                 is_builtin_impl(name, tr)
             }
@@ -1797,6 +1828,31 @@ impl Inferencer {
             ),
             Ty::Fun(..) | Ty::Tuple(_) => false,
         }
+    }
+
+    /// impl 的泛型约束在实际类型实参下是否全部满足（无约束直接放行）。
+    fn impl_bounds_hold(&self, idx: usize, im: &ImplInfo, args: &[Ty]) -> bool {
+        if im.generic_bounds.iter().all(|(_, bs)| bs.is_empty()) {
+            return true;
+        }
+        let pattern = self.impl_target_pattern(im, idx);
+        let actual = Ty::App(im.target.clone(), args.to_vec());
+        let Ok(sub) = unify(&pattern, &actual) else {
+            return false;
+        };
+        let base = 100_000u32 + (idx as u32) * 64;
+        for (g, bounds) in &im.generic_bounds {
+            let Some(vi) = im.generics.iter().position(|x| x == g) else {
+                continue;
+            };
+            let ty = Ty::Var(base + vi as TyVar).apply(&sub);
+            for b in bounds {
+                if !self.satisfies(&ty, b) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// 比较运算符（`< <= > >=`）的约束：数值与字符可比较；泛型要求 `Ord`/`Num` 边界。
@@ -2290,7 +2346,13 @@ impl Inferencer {
     ) -> IResult<(Subst, Ty)> {
         let is_arith = matches!(
             op,
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+            BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Mod
+                | BinOp::BitAnd
+                | BinOp::BitOr
         );
         // 算术运算在期望为数值类型时，把期望传给首个操作数（如 `let x: i64 = 1 + 2;`）。
         let first_exp: Option<Ty> = if is_arith {
@@ -2396,10 +2458,18 @@ impl Inferencer {
                 Ok((compose(&sub, &compose(&su1, &su2)), Ty::bool()))
             }
             BinOp::BitAnd | BinOp::BitOr => {
-                let su1 = unify(&a, &Ty::int()).map_err(|e| InferError::Unify(e, span))?;
-                let su2 = unify(&b.apply(&su1), &Ty::int())
-                    .map_err(|e| InferError::Unify(e, span))?;
-                Ok((compose(&sub, &compose(&su1, &su2)), Ty::int()))
+                // 位运算要求两侧为同一整数类型（不再硬编码 i32）。
+                let su = unify(&a, &b).map_err(|e| InferError::Unify(e, span))?;
+                let ty = a.apply(&su);
+                let ok = int_type_name(&ty).is_some()
+                    || matches!(ty, Ty::Var(_) | Ty::Rigid(_) | Ty::Error | Ty::Never);
+                if !ok {
+                    return Err(InferError::Custom(
+                        format!("位运算 `&`/`|` 只支持整数类型，实际为 {:?}", ty),
+                        span,
+                    ));
+                }
+                Ok((compose(&sub, &su), ty))
             }
             BinOp::Coalesce => unreachable!("handled above"),
             BinOp::Range | BinOp::RangeInclusive => {
@@ -2503,6 +2573,15 @@ impl Inferencer {
                 if let Some(ty) = self.builtin_app_method(type_name, &args, name) {
                     return Ok(ty);
                 }
+                if self.struct_fields.contains_key(type_name)
+                    || self.enum_defs.contains_key(type_name)
+                {
+                    return Err(InferError::BadField {
+                        ty: Ty::App(type_name.clone(), args.clone()),
+                        field: name.to_string(),
+                        span,
+                    });
+                }
                 Ok(self.fresh_ty())
             }
             Ty::Con(type_name) => {
@@ -2522,7 +2601,16 @@ impl Inferencer {
                 if let Some(ty) = self.builtin_con_method(type_name, name) {
                     return Ok(ty);
                 }
-                Ok(self.fresh_ty())
+                if let Some(ty) =
+                    self.trait_default_method(type_name, &Ty::Con(type_name.clone()), name)?
+                {
+                    return Ok(ty);
+                }
+                Err(InferError::BadField {
+                    ty: Ty::Con(type_name.clone()),
+                    field: name.to_string(),
+                    span,
+                })
             }
             Ty::Tuple(elems) => {
                 let idx = name.parse::<usize>().map_err(|_| InferError::BadField {
@@ -2550,7 +2638,11 @@ impl Inferencer {
                     "is_null" => return Ok(Ty::Fun(Vec::new(), Box::new(Ty::bool()))),
                     _ => {}
                 }
-                Ok(self.fresh_ty())
+                Err(InferError::BadField {
+                    ty: bare.clone(),
+                    field: name.to_string(),
+                    span,
+                })
             }
             Ty::Rigid(v) | Ty::Var(v) => {
                 if let Some(ty) = self.generic_bound_method(*v, name)? {

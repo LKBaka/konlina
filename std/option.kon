@@ -47,3 +47,19 @@ impl<T> Option<T> {
         }
     }
 }
+
+/// 结构相等：`Some(a) == Some(b)` 当且仅当 `a == b`，`None == None`。
+impl<T: Eq> Eq for Option<T> {
+    fn eq(self: &Option<T>, other: Option<T>) -> bool {
+        match self {
+            Some(a) => match other {
+                Some(b) => a == b,
+                None => false
+            },
+            None => match other {
+                Some(_) => false,
+                None => true
+            }
+        }
+    }
+}

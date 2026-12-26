@@ -161,3 +161,23 @@ impl<T> Vec<T> {
         self.n = 0;
     }
 }
+
+/// `List<T>`（数组/切片）的结构相等：长度相同且逐元素 `==`。
+impl<T: Eq> Eq for List<T> {
+    fn eq(self: &List<T>, other: List<T>) -> bool {
+        let n = self.len();
+        if n != other.len() {
+            return false;
+        };
+        let i = 0;
+        while i < n {
+            let a = self[i];
+            let b = other[i];
+            if a != b {
+                return false;
+            };
+            i = i + 1;
+        };
+        true
+    }
+}

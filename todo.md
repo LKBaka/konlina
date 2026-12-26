@@ -556,3 +556,19 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - **`crates/runtime/src/lib.rs`**：新增 `konlina_rt_print_u32` / `konlina_rt_print_u64`。
 - **修复的旧限制**：`(3000000000 as u32) as i64` 现为 `3000000000`（此前 `-1294967296`）；`u32` 除法/取余/比较/打印/`as f64` 全部按无符号语义；`(0 as u32) - (1 as u32)` 打印 `4294967295`；`(0 as u64) - (1 as u64)` 打印 `18446744073709551615`；u8/i8 算术溢出按位宽回绕（`200u8+100u8=44`、`100i8+100i8=-56`）。
 - **测试**：MIR `unsigned_types_are_tracked_in_mir`（Cast/Binary 的 MirTy 标记）；e2e `unsigned_integer_semantics`；原 `lowers_raw_pointer_alloc_deref_store_and_offset` 断言 `PtrSet.ty` 由 `I32` 改为 `U8`。全量 182 项通过。
+
+
+## 2026-12-26 续：主动找 bug / 找特判（第二轮）
+
+- **`crates/typeck/src/infer.rs`**：
+  - `infer_binary`：`BinOp::BitAnd/BitOr` 不再硬编码 `Ty::int()`，改为 `unify(a, b)` + 两侧为整数类型（支持 `u8 & u8`、`i64 | i64` 等）；并加入 `is_arith` 参与期望类型传播。
+  - `satisfies`：删除 `Ty::App` 的「`List` 或任意枚举名 → 元素全满足即满足」结构化兜底；改为查显式 `impl` 并**按实际类型实参校验 impl 的泛型约束**（新增 `impl_bounds_hold`，配合 `HirImpl/ImplInfo.generic_bounds`，修 `Option<无Eq类型> ==` 被类型检查放行、到 MIR 才报「不支持运算符 Eq」）。
+  - `lookup_field`：已知 struct/enum 找不到字段、`Ty::Con` 找不到方法、`Ty::Ptr` 找不到方法不再返回 `fresh_ty()` 静默接受，改为 `InferError::BadField`（`Ty::Con` 分支同时补查 `trait_default_method`）。
+  - `HirExprKind::Index`：先 `strip_refs` 基类型再合一（修 `&List<T>` 上的 `self[i]`，如 `impl<T: Eq> Eq for List<T>`）。
+  - `Array` 字面量期望类型只认 `List`，删掉残留的 `Vec` / `*::Vec` 特判（`Vec<T>` 已是 std 结构体，数组字面量与之本就类型不匹配）。
+  - `Match` / `If` 分支：无外部期望时，后续分支用前面已合并/已定型的类型作为期望类型，修 `match o { Some(v) => v / (2 as u32), None => 0 }`、`if c { u32值 } else { 0 }` 报 `u32 vs i32`；新增 `Ty::is_error()`。
+- **`crates/typeck/src/hir.rs` / `lower.rs`**：`HirImpl` / `ImplInfo` 增加 `generic_bounds: Vec<(String, Vec<String>)>`，由 impl 泛型参数的 bounds 解析而来。
+- **`crates/mir/src/lower.rs`**：`ptr_elem_size`/`ptr_load_info`/`ptr_store_info` 补 `"f32"`（此前 `f32 as i64` 生成的 `*self` 解引用报「暂不支持指向类型 f32」，也阻塞 `Hash for f32`）。
+- **`std/`**：`option.kon` 增 `impl<T: Eq> Eq for Option<T>`；`result.kon` 增 `impl<T: Eq, E: Eq> Eq for Result<T, E>`；`vec.kon` 增 `impl<T: Eq> Eq for List<T>`（逐元素比较）；`hash.kon` 顶部 `use std::option::Option;` 并补 `Hash` for i8/i16/u8/u16/u32/u64/f32/f64/Option<T>/List<T>`。
+- **测试**：semantic 新增 4 项（`bitwise_ops_require_matching_integer_types`、`unknown_field_and_method_on_known_types_are_errors`、`container_equality_respects_element_bounds`、`match_and_if_arm_literals_inherit_previous_arm_type`）；e2e 新增 2 项（`unsigned_containers_fields_enums_and_std_impls`、`match_and_if_branches_inherit_expected_type_from_prior_arm`）。全量 188 项通过。
+- **保留的设计行为**：`List::len`、`f64/f32::sqrt`、`Ty::Ptr` 的 `offset/is_null` 内建；元组暂未实现 `Eq`（`satisfies` 对 `Ty::Tuple` 为 false，待定）。

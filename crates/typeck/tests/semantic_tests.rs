@@ -991,3 +991,45 @@ fn float_remainder_and_large_int_literal_casts_typecheck() {
     checked_ok("fn f() -> f64 { 5000000000 as f64 }");
     checked_ok("fn f() -> i32 { 5000000000 as i32 }");
 }
+
+#[test]
+fn bitwise_ops_require_matching_integer_types() {
+    // 位运算不再硬编码 i32：要求两侧同一整数类型
+    checked_ok("fn f(a: u8, b: u8) -> u8 { a & b }");
+    checked_ok("fn f(a: i64, b: i64) -> i64 { a | b }");
+    checked_ok("fn f() -> u16 { (7 as u16) & (3 as u16) }");
+    let msg = check_err("fn f(a: u8, b: i32) -> i32 { (a & b) as i32 }");
+    assert!(msg.contains("mismatch"), "{}", msg);
+}
+
+#[test]
+fn unknown_field_and_method_on_known_types_are_errors() {
+    // 已知结构体缺字段/缺方法不能再静默接受
+    let msg = check_err("struct P { x: i32 }\nfn f(p: P) -> i32 { p.y }");
+    assert!(msg.contains("no field") || msg.contains("y"), "{}", msg);
+    let msg = check_err("struct P { x: i32 }\nfn f(p: P) -> i32 { p.nope() }");
+    assert!(msg.contains("nope") || msg.contains("no field") || msg.contains("method"), "{}", msg);
+    let msg = check_err("fn f(p: *mut i32) -> i32 { p.whatever() }");
+    assert!(msg.contains("whatever") || msg.contains("no field") || msg.contains("method"), "{}", msg);
+}
+
+#[test]
+fn container_equality_respects_element_bounds() {
+    checked_ok("fn f(a: Option<i32>, b: Option<i32>) -> bool { a == b }");
+    checked_ok("fn f(a: Result<i32, i32>, b: Result<i32, i32>) -> bool { a == b }");
+    checked_ok("fn f(a: List<i32>, b: List<i32>) -> bool { a == b }");
+    checked_ok("use std::hashmap::HashMap;\nfn f(m: HashMap<u32, i32>) -> bool { m.contains_key(1 as u32) }");
+    checked_ok("use std::hashmap::HashMap;\nuse std::option::Option;\nfn f(m: HashMap<Option<i32>, i32>) -> bool { m.contains_key(Some(1)) }");
+    // 元素类型不满足 Eq 时 Option<Q> 不应被当作满足 Eq
+    let msg = check_err(
+        "struct Q { v: i32 }\nuse std::option::Option;\nfn f(a: Option<Q>, b: Option<Q>) -> bool { a == b }",
+    );
+    assert!(msg.contains("Eq"), "{}", msg);
+}
+
+#[test]
+fn match_and_if_arm_literals_inherit_previous_arm_type() {
+    checked_ok("use std::option::Option;\nfn f(o: Option<u32>) -> u32 { match o { Some(v) => v / (2 as u32), None => 0 } }");
+    checked_ok("fn f(x: u32) -> u32 { if true { x } else { 0 } }");
+    checked_ok("fn f(x: i64) -> i64 { match true { true => x, false => 0 } }");
+}

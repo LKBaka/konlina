@@ -243,3 +243,12 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 - `crates/codegen/src/lib.rs`：`cl_ty` 覆盖新类型；`binary` 无符号用 udiv/urem/无符号 icmp，小整数结果规范化；`cast` 按符号性 uextend/sextend、规范化窄化目标、f64 用 fcvt_from_uint/uint_sat；新增 `normalize_int`；注册 print_u32/u64。
 - `crates/runtime/src/lib.rs`：新增 `konlina_rt_print_u32/u64`。
 - 测试：MIR `unsigned_types_are_tracked_in_mir`、e2e `unsigned_integer_semantics`，更新 1 处旧断言；全量 182 项通过。
+
+
+## 2026-12-26 续：主动找 bug / 找特判（第二轮）
+
+- `crates/typeck/src/infer.rs`：BitAnd/BitOr 改 `unify(a,b)` + 整数检查（不再硬编码 i32）；`satisfies` 删除 `Ty::App` 的结构化兜底并新增 `impl_bounds_hold` 校验 impl 泛型约束（配合 `HirImpl/ImplInfo.generic_bounds`）；`lookup_field` 未知字段/方法改报 `BadField`；`Index` 先 `strip_refs`；`Array` 删除 `Vec`/`::Vec` 残留特判；`Match`/`If` 后续分支继承前面分支类型作为期望；`Ty::is_error()`。
+- `crates/typeck/src/hir.rs` / `lower.rs`：`HirImpl`/`ImplInfo` 新增 `generic_bounds`。
+- `crates/mir/src/lower.rs`：指针读/写/步长补 `f32`。
+- `std/option.kon`、`std/result.kon`、`std/vec.kon`：补 `Eq` 实现；`std/hash.kon`：补数值/Option/List 的 `Hash`。
+- 测试：semantic 4、e2e 2；全量 188 项通过。

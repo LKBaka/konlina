@@ -47,3 +47,19 @@ impl<T, E> Result<T, E> {
         }
     }
 }
+
+/// 结构相等：同为 `Ok`/`Err` 且载荷相等。
+impl<T: Eq, E: Eq> Eq for Result<T, E> {
+    fn eq(self: &Result<T, E>, other: Result<T, E>) -> bool {
+        match self {
+            Ok(a) => match other {
+                Ok(b) => a == b,
+                Err(_) => false
+            },
+            Err(a) => match other {
+                Err(b) => a == b,
+                Ok(_) => false
+            }
+        }
+    }
+}

@@ -2652,3 +2652,88 @@ fn main() -> i32 {
     );
     assert_eq!(code, 0);
 }
+
+#[test]
+fn unsigned_containers_fields_enums_and_std_impls() {
+    let src = r#"
+use std::vec::Vec;
+use std::hashmap::HashMap;
+use std::ordmap::OrdMap;
+
+struct S { a: u8, b: i8, c: u32 }
+
+enum E { A(u8), B { x: u32 } }
+
+fn same<T: Eq>(a: T, b: T) -> bool { a == b }
+
+fn main() -> i32 {
+    let bs: Vec<u8> = Vec::new();
+    bs.push(200);
+    bs.push(255);
+    bs.push(300 as u8);
+    let g0 = match bs.get(0) { Some(v) => v as i32, None => -1 };
+    print(bs.len()); print(" "); print(g0); print("\n");
+
+    let us: Vec<u32> = Vec::new();
+    us.push(3000000000 as u32);
+    us.push(4000000000 as u32);
+    let g1 = match us.get(1) { Some(v) => v / (2 as u32), None => 0 };
+    print(us.len()); print(" "); print(g1); print("\n");
+
+    let mut s = S { a: 250, b: -100, c: 3000000000 as u32 };
+    print(s.a as i32); print(" "); print(s.b as i32); print(" "); print(s.c); print("\n");
+    s.a = 7;
+    s.b = -5;
+    s.c = 4000000000 as u32;
+    print(s.a as i32); print(" "); print(s.b as i32); print(" "); print(s.c); print("\n");
+
+    let e = E::A(200);
+    match e { E::A(v) => { print(v as i32); print("\n"); }, E::B { x } => { print(x); print("\n"); } }
+    let e2 = E::B { x: 3500000000 as u32 };
+    match e2 { E::A(v) => { print(v as i32); print("\n"); }, E::B { x } => { print(x); print("\n"); } }
+
+    print(same(Some(1), Some(1))); print(" ");
+    print(same([1, 2], [1, 2])); print(" ");
+    let r1: Result<i32, i32> = Ok(2);
+    let r2: Result<i32, i32> = Err(2);
+    print(same(r1, r2)); print("\n");
+
+    let hm: HashMap<u64, i32> = HashMap::new();
+    hm.insert(9000000000000000000 as u64, 5);
+    match hm.get(9000000000000000000 as u64) { Some(v) => print(v), None => print(-1) }; print("\n");
+
+    let om: OrdMap<u32, i32> = OrdMap::new();
+    om.insert(7 as u32, 1);
+    om.insert(3 as u32, 2);
+    for (k, v) in om { print(k); print("="); print(v); print(" "); }
+    print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("unsigned_std", src);
+    assert_eq!(
+        out,
+        "3 200\n2 2000000000\n250 -100 3000000000\n7 -5 4000000000\n200\n3500000000\ntrue true false\n5\n7=1 3=2 \n"
+    );
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn match_and_if_branches_inherit_expected_type_from_prior_arm() {
+    let src = r#"
+fn main() -> i32 {
+    let o: Option<u32> = Some(4000000000 as u32);
+    let v = match o { Some(x) => x / (2 as u32), None => 0 };
+    print(v); print("\n");
+    let w = if true { v } else { 0 };
+    print(w); print("\n");
+    let z: i64 = 10000000000;
+    let q = if true { z } else { 0 };
+    print(q); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("arm_expected", src);
+    assert_eq!(out, "2000000000\n2000000000\n10000000000\n");
+    assert_eq!(code, 0);
+}

@@ -1,6 +1,8 @@
 //! `std::hash`：可哈希键的 `Hash` trait 与内建类型实现。
 //!
 //! 哈希值统一为非负 `i32`（由 64 位乘法/取模混合得到），供 `std::hashmap` 取桶下标。
+use std::option::Option;
+
 pub trait Hash {
     fn hash(self: &Self) -> i32;
 }
@@ -46,6 +48,86 @@ impl Hash for String {
         while i < n {
             let b: i64 = self.byte_at(i) as i64;
             h = (h * (31 as i64) + b + (1 as i64)) % (1000000007 as i64);
+            i = i + 1;
+        };
+        h as i32
+    }
+}
+
+impl Hash for i8 {
+    fn hash(self: &Self) -> i32 {
+        let v: i32 = *self as i32;
+        v.hash()
+    }
+}
+
+impl Hash for i16 {
+    fn hash(self: &Self) -> i32 {
+        let v: i32 = *self as i32;
+        v.hash()
+    }
+}
+
+impl Hash for u8 {
+    fn hash(self: &Self) -> i32 {
+        let v: i32 = *self as i32;
+        v.hash()
+    }
+}
+
+impl Hash for u16 {
+    fn hash(self: &Self) -> i32 {
+        let v: i32 = *self as i32;
+        v.hash()
+    }
+}
+
+impl Hash for u32 {
+    fn hash(self: &Self) -> i32 {
+        let v: i64 = *self as i64;
+        v.hash()
+    }
+}
+
+impl Hash for u64 {
+    fn hash(self: &Self) -> i32 {
+        let v: i64 = *self as i64;
+        v.hash()
+    }
+}
+
+impl Hash for f32 {
+    fn hash(self: &Self) -> i32 {
+        let v: i64 = *self as i64;
+        v.hash()
+    }
+}
+
+impl Hash for f64 {
+    fn hash(self: &Self) -> i32 {
+        let v: i64 = *self as i64;
+        v.hash()
+    }
+}
+
+
+impl<T: Hash> Hash for Option<T> {
+    fn hash(self: &Option<T>) -> i32 {
+        match self {
+            Some(v) => v.hash() * 31 + 1,
+            None => 0
+        }
+    }
+}
+
+impl<T: Hash> Hash for List<T> {
+    fn hash(self: &List<T>) -> i32 {
+        let h: i64 = 17;
+        let n = self.len();
+        let i = 0;
+        while i < n {
+            let e = self[i];
+            h = (h * 31 + (e.hash() as i64) + 1) % (1000000007 as i64);
             i = i + 1;
         };
         h as i32

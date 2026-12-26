@@ -445,6 +445,18 @@ impl<'a> LowerCtx<'a> {
                 Item::Impl(im) => {
                     let generics: Vec<String> =
                         im.generics.iter().map(|g| g.name.clone()).collect();
+                    let generic_bounds: Vec<(String, Vec<String>)> = im
+                        .generics
+                        .iter()
+                        .map(|g| {
+                            let bs = g
+                                .bounds
+                                .iter()
+                                .map(|b| self.resolve_trait_name(b))
+                                .collect::<LResult<Vec<_>>>()?;
+                            Ok((g.name.clone(), bs))
+                        })
+                        .collect::<LResult<Vec<_>>>()?;
                     let gset: HashSet<&str> = generics.iter().map(|x| x.as_str()).collect();
                     let (target, target_args) = match &im.target {
                         Type::Named { path, args, .. } => {
@@ -540,6 +552,7 @@ impl<'a> LowerCtx<'a> {
                         target,
                         target_args,
                         generics,
+                        generic_bounds,
                         in_std,
                         assoc_types,
                         methods,
