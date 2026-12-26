@@ -439,3 +439,19 @@ fn parses_raw_pointer_type_syntax() {
     let ExprKind::Cast { expr: inner, .. } = &expr.kind else { panic!("expected cast, got {:?}", expr.kind) };
     assert!(matches!(inner.kind, ExprKind::Unary { op: UnOp::Deref, .. }));
 }
+
+#[test]
+fn coalesce_operator_is_right_associative() {
+    let f = first_fn("fn f(a: Option<i32>, b: Option<i32>, c: i32) -> i32 { a ?? b ?? c }");
+    let Stmt::Expr { expr, .. } = &f.body.stmts[0] else { panic!("expected expr stmt") };
+    match &expr.kind {
+        ExprKind::Binary { op: BinOp::Coalesce, lhs, rhs } => {
+            assert!(matches!(lhs.kind, ExprKind::Ident(ref n) if n == "a"));
+            assert!(matches!(
+                rhs.kind,
+                ExprKind::Binary { op: BinOp::Coalesce, .. }
+            ));
+        }
+        other => panic!("expected coalesce, got {:?}", other),
+    }
+}

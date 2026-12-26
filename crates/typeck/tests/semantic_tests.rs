@@ -929,3 +929,44 @@ fn method_call_wins_over_non_function_field() {
          fn h() -> i32 { let s = S { f: g }; s.f(1) }",
     );
 }
+
+#[test]
+fn exhaustiveness_handles_projected_scrutinee_and_recursive_enums() {
+    // for-in 脱糖后的 scrutinee 是关联类型投影，穷尽性检查前需先归约，否则元组模式误报非穷尽
+    checked_ok(
+        "use std::vec::Vec;\n\
+         fn f(xs: Vec<(i32, i32)>) -> i32 {\n\
+             let mut s = 0;\n\
+             for p in xs { match p { (a, b) => { s = s + a + b; } } }\n\
+             s\n\
+         }",
+    );
+    // 递归枚举在穷尽性检查中不能无限展开
+    checked_ok(
+        "enum Nat { Z, S(Nat) }\n\
+         fn f(n: Nat) -> i32 { match n { Nat::Z => 0, Nat::S(p) => 1 + f(p) } }",
+    );
+    checked_ok(
+        "enum Nat { Z, S(Nat) }\n\
+         fn f(n: Nat) -> i32 { if let Nat::S(p) = n { 1 + f(p) } else { 0 } }",
+    );
+    // 真正缺失分支仍需报错
+    let msg = check_err(
+        "enum Nat { Z, S(Nat) }\n\
+         fn f(n: Nat) -> i32 { match n { Nat::S(p) => 1 + f(p) } }",
+    );
+    assert!(msg.contains("Nat::Z") || msg.contains("non-exhaustive") || msg.contains("不穷尽") || msg.contains("未覆盖"), "{}", msg);
+}
+
+#[test]
+fn cast_literals_in_small_int_range_and_coalesce_right_assoc() {
+    // 范围内字面量按默认 i32 定型再由 `as` 截断，不应报范围错误
+    checked_ok("fn f() -> i32 { (200 as i8) as i32 + (300 as u8) as i32 + (-1 as u16) as i32 }");
+    // 右结合：a ?? (b ?? c)
+    checked_ok(
+        "fn f(a: Option<i32>, b: Option<i32>, c: i32) -> i32 { a ?? b ?? c }",
+    );
+    // 左结合会要求 b ?? c 的结果为 Option<i32>，这里应能通过（右结合语义）
+    let msg = check_err("fn f(a: Option<i32>, b: i32, c: i32) -> i32 { a ?? b ?? c }");
+    assert!(msg.contains("Option") || msg.contains("??"), "{}", msg);
+}

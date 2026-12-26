@@ -2465,3 +2465,55 @@ fn main() -> i32 {
     assert_eq!(out, "100\nhas\n2\n42\n7\nboom\nboom\n");
     assert_eq!(code, 0);
 }
+
+#[test]
+fn bugfixes_recursive_enum_while_let_coalesce_and_small_int_casts() {
+    let src = r#"
+use std::vec::Vec;
+use std::iter::range;
+
+enum Nat { Z, S(Nat) }
+
+fn to_i32(n: Nat) -> i32 {
+    match n {
+        Nat::Z => 0,
+        Nat::S(p) => 1 + to_i32(p),
+    }
+}
+
+fn opt(flag: bool) -> Option<i32> { if flag { Some(7) } else { None } }
+
+fn main() -> i32 {
+    let n = Nat::S(Nat::S(Nat::S(Nat::Z)));
+    print(to_i32(n)); print("\n");
+
+    let xs: Vec<(i32, i32)> = Vec::new();
+    xs.push((1, 2));
+    xs.push((3, 4));
+    let mut acc = 0;
+    for p in xs {
+        match p { (a, b) => { acc = acc + a * b; } }
+    }
+    print(acc); print("\n");
+
+    let mut it = range(1, 5);
+    let mut sum = 0;
+    while let Some(v) = it.next() {
+        sum = sum + v;
+    }
+    print(sum); print("\n");
+
+    let none: Option<i32> = None;
+    print((none ?? opt(false) ?? 9)); print("\n");
+    print((none ?? opt(true) ?? 9)); print("\n");
+
+    print((300 as u8) as i32); print("\n");
+    print((200 as i8) as i32); print("\n");
+    print((-1 as u16) as i32); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("bugfixes", src);
+    assert_eq!(out, "3\n14\n10\n9\n7\n44\n-56\n65535\n");
+    assert_eq!(code, 0);
+}

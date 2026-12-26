@@ -205,3 +205,14 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 - `crates/syntax/src/parser.rs`：新增 `parse_struct_expr()`（括号组/元组、调用实参、数组、索引恢复 `allow_struct_lit`）与 `with_struct_lit()`（`parse_block` 拆 `parse_block_body`、`match` 分支拆 `parse_match_arms`、`if let`/`while let`/`for` pattern 恢复允许）；修复 `match m.get(P { x: 1 }) { .. }` 报 `expected RParen, found LBrace`。
 - `crates/typeck/src/infer.rs`：新增 `infer_field_callee`（`Field` 形态被调：先字段/方法混合查并把结果写入 callee 的 `expr_types` 供 MIR 判定 `is_field`；字段类型非 `Fun` 时回退方法）与 `lookup_method_only`（只查 impl/trait 默认/内建/Ptr/泛型边界方法，不含字段）；修复 `Error::message()` 被字段 `message` 遮蔽。`Call` 分支只调用辅助方法，不增大 `infer_inner` 栈帧。
 - 测试：parser `allows_struct_literals_inside_delimited_condition_contexts`、semantic `method_call_wins_over_non_function_field`、e2e `struct_literal_in_condition_call_args_and_error_message_method`；全量 171 项通过。
+
+
+## 2026-12-26 续：主动找 bug（6 个修复 + 3 个已知未修）
+
+- `crates/typeck/src/infer.rs`：`check_body_matches` 的 Match 分支先 `normalize_ty(&scrut_ty)` 再 `analyze_match`（修复 `for p in xs { match p { (a,b) => .. } }` 误报非穷尽）；`Cast` 分支仅 >i32 范围的整数字面量按目标定型（修复 `200 as i8` / `-1 as u16` 误报范围）。
+- `crates/typeck/src/exhaust.rs`：`missing()` 在通配行存在时先走 `default_matrix`（修复递归枚举穷尽性检查无限展开栈溢出）。
+- `crates/typeck/src/lower.rs`：`WhileLet` 改为先 `push_scope` 降级 pattern/插绑定/降级 body/`pop_scope`，再脱糖为 `loop { match expr { pat => body, _ => break } }`。
+- `crates/syntax/src/parser/precedence.rs`：`??` 改 `bin(50, 50)` 右结合。
+- `crates/mir/src/lower.rs`：新增 `truncate_small_int`，`Cast` 同 MirTy（I32）分支与异 MirTy 转换后均做 u8/i8/u16/i16 截断+符号扩展（修复 `300 as u8`）。
+- 测试：parser `coalesce_operator_is_right_associative`、semantic 2 项、e2e `bugfixes_recursive_enum_while_let_coalesce_and_small_int_casts`；全量 175 项通过。
+- 已知未修：`t.0` 元组字段访问（parser/typeck/MIR 三层均缺）、`Vec<fn(..)>`（`MirTy::Fn` 不支持指针算术）、浮点 `%`（codegen 无 fmod）。

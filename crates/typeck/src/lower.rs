@@ -952,31 +952,30 @@ impl<'a> LowerCtx<'a> {
             }
             ExprKind::WhileLet { pat, expr, body } => {
                 let scrutinee = self.lower_expr(expr)?;
+                // 先建立模式绑定作用域再降级循环体，否则体内引用绑定变量会报“未绑定标识符”。
+                self.push_scope();
                 let pat = self.lower_pattern(pat)?;
-                let body = self.lower_block(body)?;
-                let break_e = self.expr(HirExprKind::Break, body.span);
                 let mut binds = Vec::new();
                 pat.binds(&mut binds);
-                self.push_scope();
                 for b in binds {
                     self.insert_local(b);
                 }
-                let arm = HirArm { pat, guard: None, body, span };
-                let match_e = self.expr(
-                    HirExprKind::Match { scrutinee: Box::new(scrutinee), arms: vec![arm] },
-                    span,
-                );
+                let body = self.lower_block(body)?;
                 self.pop_scope();
-                let then_e = self.expr(HirExprKind::Tuple(Vec::new()), span);
-                let if_e = self.expr(
-                    HirExprKind::If {
-                        cond: Box::new(match_e),
-                        then: Box::new(then_e),
-                        els: Some(Box::new(break_e)),
+                let break_e = self.expr(HirExprKind::Break, body.span);
+                // 降级为：loop { match expr { pat => body, _ => break } }
+                // 绑定变量必须在 match 臂体（即循环体）作用域内可见。
+                let wild = HirPat { kind: HirPatKind::Wildcard, span };
+                let arm = HirArm { pat, guard: None, body, span };
+                let fallback = HirArm { pat: wild, guard: None, body: break_e, span };
+                let match_e = self.expr(
+                    HirExprKind::Match {
+                        scrutinee: Box::new(scrutinee),
+                        arms: vec![arm, fallback],
                     },
                     span,
                 );
-                HirExprKind::Loop(Box::new(if_e))
+                HirExprKind::Loop(Box::new(match_e))
             }
             ExprKind::For { pat, iter, body } => {
                 // `for pat in expr { body }` 降级为：

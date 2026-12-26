@@ -992,6 +992,68 @@ impl<'a> FnLower<'a> {
             .ok_or_else(|| err("内部错误：局部变量未分配 MIR 槽位", span))
     }
 
+    /// 把机器层 I32 值按目标小整数类型（i8/i16/u8/u16）截断/符号扩展：
+    /// `300 as u8` → 44、`200 as i8` → -56。机器层这些小类型统一映射为 I32，
+    /// 因此 `as` 到它们时必须在 MIR 里显式做掩码（与符号位扩展）。
+    fn truncate_small_int(&mut self, op: MirOperand, to_ty: &Ty) -> MResult<MirOperand> {
+        let name = match to_ty {
+            Ty::Con(n) => n.as_str(),
+            _ => return Ok(op),
+        };
+        let (mask, sign) = match name {
+            "u8" => (0xff_i64, 0_i64),
+            "i8" => (0xff_i64, 0x80_i64),
+            "u16" => (0xffff_i64, 0_i64),
+            "i16" => (0xffff_i64, 0x8000_i64),
+            _ => return Ok(op),
+        };
+        let t = self.temp(MirTy::I32);
+        self.emit_stmt(MirStmt::Assign {
+            dest: t,
+            value: MirRvalue::Binary {
+                op: MirBinOp::BitAnd,
+                ty: MirTy::I32,
+                lhs: op.clone(),
+                rhs: MirOperand::Const(MirConst::Int(mask)),
+            },
+        });
+        if sign == 0 {
+            return Ok(MirOperand::Copy(t));
+        }
+        // 符号扩展：x - 2 * (v & sign)
+        let s = self.temp(MirTy::I32);
+        self.emit_stmt(MirStmt::Assign {
+            dest: s,
+            value: MirRvalue::Binary {
+                op: MirBinOp::BitAnd,
+                ty: MirTy::I32,
+                lhs: op,
+                rhs: MirOperand::Const(MirConst::Int(sign)),
+            },
+        });
+        let twice = self.temp(MirTy::I32);
+        self.emit_stmt(MirStmt::Assign {
+            dest: twice,
+            value: MirRvalue::Binary {
+                op: MirBinOp::Mul,
+                ty: MirTy::I32,
+                lhs: MirOperand::Copy(s),
+                rhs: MirOperand::Const(MirConst::Int(2)),
+            },
+        });
+        let r = self.temp(MirTy::I32);
+        self.emit_stmt(MirStmt::Assign {
+            dest: r,
+            value: MirRvalue::Binary {
+                op: MirBinOp::Sub,
+                ty: MirTy::I32,
+                lhs: MirOperand::Copy(t),
+                rhs: MirOperand::Copy(twice),
+            },
+        });
+        Ok(MirOperand::Copy(r))
+    }
+
     fn field_get(&mut self, base: &MirOperand, ty: MirTy, offset: u32) -> MirOperand {
         if ty == MirTy::Unit {
             return MirOperand::Const(MirConst::Unit);
@@ -1462,7 +1524,12 @@ impl<'a> FnLower<'a> {
                 let from_mir = self.ctx.mir_ty(&from_ty, inner.span)?;
                 let to_mir = self.ctx.mir_ty(&to_ty, span)?;
                 let op = self.lower_expr(inner)?;
+                // 小整数目标（i8/u8/i16/u16）在机器层同为 I32：必须按位宽截断/符号扩展，
+                // 否则 `300 as u8` 会原样保留 300。同宽（I32→I32）也要处理。
                 if from_mir == to_mir {
+                    if to_mir == MirTy::I32 {
+                        return self.truncate_small_int(op, &to_ty);
+                    }
                     return Ok(op);
                 }
                 // String 值在机器层就是指向 NUL 结尾字节块的指针：与原始指针同为 8 字节字，
@@ -1492,7 +1559,7 @@ impl<'a> FnLower<'a> {
                         operand: op,
                     },
                 });
-                Ok(MirOperand::Copy(d))
+                self.truncate_small_int(MirOperand::Copy(d), &to_ty)
             }
 
             HirExprKind::Closure { params, body } => self.lower_closure(e, params, body),

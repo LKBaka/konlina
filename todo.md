@@ -504,3 +504,19 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
   - 新增 `infer_field_callee`（`Call` 的 `Field` 形态被调）：先按字段/方法混合查一次，结果写入 callee 的 `expr_types`（供 MIR 判定 `is_field`）；字段类型不是函数值时用新增的 `lookup_method_only`（只查 impl 方法/trait 默认方法/内建方法/Ptr/泛型边界，不含字段）回退同名方法。
   - `infer_inner` 的 `Call` 分支只调用该方法，避免新增局部变量撑大 debug 栈帧（首次实现直接内联导致 MIR 测试栈溢出）。
 - **测试**：parser `allows_struct_literals_inside_delimited_condition_contexts`；semantic `method_call_wins_over_non_function_field`；e2e `struct_literal_in_condition_call_args_and_error_message_method`（`HashMap<P,i32>` 的 `match m.get(P {..})`、`if m.contains_key(P {..})`、数组/索引、`if match ..`、`error("boom").message()` 与字段访问）。全量 171 项通过。
+
+
+## 2026-12-26 续：主动找 bug —— 修复 6 个（穷尽性/递归枚举/while let/`??`/小整数 `as`）
+
+- **穷尽性检查未归约投影（`crates/typeck/src/infer.rs`）**：`check_body_matches` 的 Match 分支在 `analyze_match` 前加 `let scrut_ty = self.normalize_ty(&scrut_ty);`；`for p in xs { match p { (a, b) => .. } }` 的 scrutinee 类型是 `__proj__Item(..)` 投影，未归约导致元组模式误报 non-exhaustive。
+- **递归枚举穷尽性检查栈溢出（`crates/typeck/src/exhaust.rs`）**：`missing()` 开头若矩阵存在通配行，先走 `default_matrix` 再递归，避免对递归枚举（`enum N { Z, S(N) }`）逐构造子 specialize 无限展开。
+- **`while let` 绑定不可见 / 脱糖错误（`crates/typeck/src/lower.rs`）**：改为先 `push_scope` → 降级 pattern/插绑定 → 降级 body → `pop_scope`，再脱糖为 `loop { match expr { pat => body, _ => break } }`（带通配兜底臂）；修复 `while let Some(v) = it.next() { .. v .. }` 报未绑定 `v`。
+- **`??` 右结合（`crates/syntax/src/parser/precedence.rs`）**：`QuestionQuestion` 从 `bin(50, 51)` 改为 `bin(50, 50)`，`a ?? b ?? c` 解析为 `a ?? (b ?? c)`。
+- **小整数 `as` 未截断（`crates/mir/src/lower.rs`）**：小整数类型（i8/i16/u8/u16）在 MIR 均映射 `MirTy::I32`，同 MirTy 的 `Cast` 原先直接透传；新增 `truncate_small_int(op, to_ty)`（u8/i8 掩码 `0xff`、u16/i16 掩码 `0xffff`，有符号再符号扩展），`Cast` 同 MirTy 分支与异 MirTy 转换后均调用；修复 `300 as u8` 输出 300（现为 44）。
+- **`as` 字面量范围误报（`crates/typeck/src/infer.rs`）**：`Cast` 分支仅当整数字面量超出 i32 范围时才按目标类型定型（`5000000000 as i64`），范围内字面量（`200 as i8`、`-1 as u16`）按默认 i32 定型再由 `as` 截断，不再报「字面量超出范围」。
+- **测试**：parser `coalesce_operator_is_right_associative`；semantic `exhaustiveness_handles_projected_scrutinee_and_recursive_enums`、`cast_literals_in_small_int_range_and_coalesce_right_assoc`；e2e `bugfixes_recursive_enum_while_let_coalesce_and_small_int_casts`。全量 175 项通过。
+- **已发现未修（记录备查）**：
+  - 元组字段访问 `t.0`：parser `parse_postfix` 在 `.` 后 `expect_ident()` 遇数字 token 报 `expected identifier, found Int`；typeck `lookup_field` 无 `Ty::Tuple` 分支；MIR `Field` 只支持 `Ty::App` 结构体字段。
+  - `Vec<fn(..)>`：`mir_ty` 对 `Ty::Fun` 返回 `MirTy::Fn`，但指针算术只支持标量/指针/堆对象，`Vec::with_capacity` 的 `offset(1)` 报「指针算术暂不支持指向类型 Fun」。
+  - 浮点 `%`：codegen 报「浮点数不支持运算 Rem」（未实现 fmod，也无诊断前置拦截）。
+  - `5000000000 as u8` 仍报超出 u8 范围（>i32 字面量按目标定型后范围检查触发）。

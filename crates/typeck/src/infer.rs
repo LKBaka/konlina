@@ -991,6 +991,9 @@ impl Inferencer {
                 }
                 let scrut_ty =
                     self.expr_types.get(&scrutinee.id).cloned().unwrap_or(Ty::Error);
+                // 归约关联类型投影：`for p in xs` 脱糖出的 `Some(p)` 中 p 的类型是
+                // `__proj__Item(iter)`，不归约会把元组/枚举模式误判为非穷尽。
+                let scrut_ty = self.normalize_ty(&scrut_ty);
                 let analysis = analyze_match(&scrut_ty, arms, &|ty| self.constructors_of(ty));
                 if let Err(witness) = analysis.completeness {
                     return Err(InferError::NonExhaustive { witness, span: expr.span });
@@ -1643,12 +1646,21 @@ impl Inferencer {
 
             HirExprKind::Cast { expr: inner, ty } => {
                 let target = self.resolve_current_ht(ty);
-                // 数值字面量直接 `as` 到目标数值类型时，按目标类型定型字面量
-                // （如 `2654435761 as i64`；超出目标范围仍报错）。
-                let (s, _) = if is_numeric_literal_expr(inner) && num_type_name(&target).is_some() {
-                    self.infer_expect(env, inner, Some(target.clone()))?
-                } else {
-                    self.infer(env, inner)?
+                // 超出 i32 范围的整数字面量直接 `as` 到数值类型时，按目标类型定型
+                // （如 `2654435761 as i64`、`3000000000 as u32`）；范围内的字面量
+                // （如 `200 as i8`、`-1 as u16`）仍按默认 i32 定型再由 `as` 截断，
+                // 否则会因“字面量超出目标类型范围”误报。
+                let (s, _) = match &inner.kind {
+                    HirExprKind::Lit(Literal::Int(v))
+                        if *v < i32::MIN as i64 || *v > i32::MAX as i64 =>
+                    {
+                        if num_type_name(&target).is_some() {
+                            self.infer_expect(env, inner, Some(target.clone()))?
+                        } else {
+                            self.infer(env, inner)?
+                        }
+                    }
+                    _ => self.infer(env, inner)?,
                 };
                 Ok((s, target))
             }

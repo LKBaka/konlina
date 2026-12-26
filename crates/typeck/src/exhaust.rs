@@ -305,6 +305,17 @@ fn missing(
     }
     let ty = &tys[0];
     let rest = &tys[1..];
+    // 第一列存在通配行：该列已被完全覆盖，缺失只可能出现在其余列。
+    // 必须先走 default_matrix：否则递归枚举（`enum N { Z, S(N) }`）在 Wild 行上
+    // 逐构造子 specialize 会永远展开（`S(_)` 的字段又是 `N`），造成无限递归。
+    if matrix.iter().any(|row| matches!(row[0], Pat::Wild)) {
+        let def = default_matrix(matrix);
+        return missing(&def, rest, ctors_of).map(|w| {
+            let mut out = vec!["_".to_string()];
+            out.extend(w);
+            out
+        });
+    }
     match ctors_of(ty) {
         Some(cs) if !cs.is_empty() => {
             for c in &cs {

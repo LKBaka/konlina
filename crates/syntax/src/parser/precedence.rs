@@ -42,7 +42,7 @@ pub(crate) fn table() -> HashMap<TokenKind, InfixEntry> {
     m.insert(Pipe, bin(35, 36)); // 按位或 / or-pattern 分隔符
     m.insert(AndAnd, bin(40, 41));
     m.insert(Amp, bin(45, 46));
-    m.insert(QuestionQuestion, bin(50, 51));
+    m.insert(QuestionQuestion, bin(50, 50)); // 右结合：`a ?? b ?? c` = `a ?? (b ?? c)`
     for k in [EqEq, NotEq, Lt, Le, Gt, Ge] {
         m.insert(k, bin(60, 61));
     }
