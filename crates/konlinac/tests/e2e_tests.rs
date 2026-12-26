@@ -2425,3 +2425,43 @@ fn main() -> i32 {
     assert_eq!(out, expected);
     assert_eq!(code, 0);
 }
+
+#[test]
+fn struct_literal_in_condition_call_args_and_error_message_method() {
+    let src = r#"
+use std::hashmap::HashMap;
+use std::hash::Hash;
+use std::error::{new as error, Error};
+
+struct P { x: i32, y: i32 }
+
+impl Hash for P {
+    fn hash(self: &P) -> i32 { self.x * 31 + self.y }
+}
+impl Eq for P {
+    fn eq(self: &P, other: P) -> bool { self.x == other.x && self.y == other.y }
+}
+
+fn take(p: P) -> i32 { p.x }
+
+fn main() -> i32 {
+    let m: HashMap<P, i32> = HashMap::new();
+    m.insert(P { x: 1, y: 2 }, 100);
+    let a = match m.get(P { x: 1, y: 2 }) { Some(v) => v, None => -1 };
+    print(a); print("\n");
+    if m.contains_key(P { x: 1, y: 2 }) { print("has\n"); } else { print("no\n"); }
+    let arr = [P { x: 1, y: 1 }, P { x: 2, y: 2 }];
+    print(arr[1].x); print("\n");
+    let d = if match m.get(P { x: 1, y: 2 }) { Some(v) => v > 50, None => false } { 42 } else { 0 };
+    print(d); print("\n");
+    print(take(P { x: 7, y: 8 })); print("\n");
+    let e = error("boom");
+    print(e.message()); print("\n");
+    print(e.message); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("struct_lit_cond", src);
+    assert_eq!(out, "100\nhas\n2\n42\n7\nboom\nboom\n");
+    assert_eq!(code, 0);
+}

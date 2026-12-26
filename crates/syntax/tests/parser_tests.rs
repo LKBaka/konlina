@@ -235,6 +235,55 @@ fn parses_struct_literal_array_tuple_and_index() {
 }
 
 #[test]
+fn allows_struct_literals_inside_delimited_condition_contexts() {
+    // `if`/`match` 条件禁止顶层结构体字面量，但括号组、参数列表、数组、索引等
+    // 分隔上下文里要恢复（否则 `match m.get(P { x: 1 }) { .. }` 报 expected RParen）。
+    let f = first_fn(
+        "fn t(m: Map, xs: List<P>) -> i32 {
+             let a = match m.get(P { x: 1 }) { Some(v) => v, None => 0 };
+             if m.contains_key(P { x: 1 }) { return 1; }
+             let b = [P { x: 1 }, P { x: 2 }];
+             let c = xs[P { x: 1 }.x];
+             if (P { x: 1 }).x == 1 { return 2; }
+             0
+         }",
+    );
+    assert_eq!(f.body.stmts.len(), 6);
+    let vals: Vec<&Expr> = f
+        .body
+        .stmts
+        .iter()
+        .filter_map(|s| match s {
+            Stmt::Let { value: Some(v), .. } => Some(v),
+            _ => None,
+        })
+        .collect();
+    // match m.get(P { x: 1 }) { .. }：scrutinee 是调用，实参是结构体字面量
+    let ExprKind::Match { scrutinee, .. } = &vals[0].kind else {
+        panic!("expected match, got {:?}", vals[0].kind)
+    };
+    let ExprKind::Call { args, .. } = &scrutinee.kind else {
+        panic!("expected call, got {:?}", scrutinee.kind)
+    };
+    assert!(matches!(args[0].kind, ExprKind::StructLit { .. }));
+    // if m.contains_key(P { x: 1 })：条件里调用实参可以是结构体字面量
+    let Stmt::Expr { expr, .. } = &f.body.stmts[1] else {
+        panic!("expected if expr, got {:?}", f.body.stmts[1])
+    };
+    let ExprKind::If { cond, .. } = &expr.kind else {
+        panic!("expected if, got {:?}", expr.kind)
+    };
+    let ExprKind::Call { args: cargs, .. } = &cond.kind else {
+        panic!("expected call, got {:?}", cond.kind)
+    };
+    assert!(matches!(cargs[0].kind, ExprKind::StructLit { .. }));
+    // 数组元素、索引表达式里的结构体字面量
+    assert!(matches!(&vals[1].kind, ExprKind::Array(items) if items.len() == 2
+        && matches!(items[0].kind, ExprKind::StructLit { .. })));
+    assert!(matches!(vals[2].kind, ExprKind::Index { .. }));
+}
+
+#[test]
 fn parses_control_flow() {
     let f = first_fn(
         "fn t(xs: List<i32>) {

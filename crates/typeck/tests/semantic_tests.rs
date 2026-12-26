@@ -909,3 +909,23 @@ fn bigint_operators_and_methods_typecheck() {
     );
     assert!(msg.contains("mismatch") || msg.contains("Mismatch"), "{}", msg);
 }
+
+#[test]
+fn method_call_wins_over_non_function_field() {
+    // 字段 `message: String` 与方法 `message()` 同名：调用按方法解析，字段访问仍取字段
+    checked_ok(
+        "use std::error::{new as error, Error};\n\
+         fn f() -> String {\n\
+             let e = error(\"x\");\n\
+             let a = e.message();\n\
+             let b = e.message;\n\
+             a + b\n\
+         }",
+    );
+    // 函数类型的结构体字段仍按函数值调用
+    checked_ok(
+        "struct S { f: fn(i32) -> i32 }\n\
+         fn g(x: i32) -> i32 { x + 1 }\n\
+         fn h() -> i32 { let s = S { f: g }; s.f(1) }",
+    );
+}

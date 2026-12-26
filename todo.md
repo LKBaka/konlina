@@ -435,7 +435,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
   - `crates/mir/tests/lower_tests.rs`：`mir()` 辅助改用 `check_annotated`（std 里用了 `?`，需脱糖）；元组分配 kind 断言改 7。
 - **已知缺口（其中前两条已在后续修复，见文末 2026-12-25 续）**：
   - ~~整数字面量固定按 i32，`let x: i64 = 10;` 不通过（std 内一律 `as i64`）；字面量 `2147483648` 会溢出成 i32 负数（JSON 里用 `2147483647 + 1`）。~~ → 已支持按期望类型定型（`let x: i64 = 10;`、`2147483648` 作为 i64 合法、越界报错；std 里的 `as i64` 保留兼容）。
-  - `Error::message()` 被字段 `message` 遮蔽，调用方需写 `e.message`（待修）。
+  - ~~`Error::message()` 被字段 `message` 遮蔽，调用方需写 `e.message`。~~ → 已修（2026-12-26）：typeck 对 `Field` 形态被调在字段非函数类型时回退同名方法，字段访问仍取字段。
   - debug 构建下 `infer_inner` 单帧栈占用大（约 50KB），深嵌套函数（原 `parse_string` 的 else-if 链深度 38）会撑爆 2MB 测试线程栈；已拆 `parse_escape`/`parse_unicode_escape` 把最大深度降到 30（后续又把闭包/`let`/调用实参/结构体字面量分支拆出 `infer_inner`，缓解帧膨胀）。
   - JSON 暂不支持浮点/指数数字与 `\u` 代理对（明确报错）；`Json::Num` 为 `i32`。
 - **测试**：e2e `std_json_parse_access_and_stringify`（含 `gc_collect` 后访问、转义、`\u`、`to_string` 往返）、`std_json_rejects_invalid_input`（17 种非法输入）、`tuple_fields_survive_gc`；更新 `stdlib_modules_compile_and_run` 与 `examples/std_demo.kon` 用 `j.to_string()`。全量 156 项通过。
@@ -492,3 +492,15 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - **顺带修复**：`check_const` 把 `const` 标注类型作为初值期望类型（`const N: i64 = 10;` 不再把字面量默认成 i32 而报错）；MIR 侧暂不支持 `const` 引用，故 bigint 内用局部 `let base: i64 = 1000000000;` 而非模块 const。
 - **栈深度**：把 `mul_mag`/`div_rem_mag`/`to_i64`/`parse` 拆出 `mul_add_row`/`div_digit`/`mag_to_i64_pos`/`mag_to_i64_neg`/`parse_digits`，避免块内语句链过深导致 debug 2MB 测试线程栈溢出（typeck 单元测试无需额外加栈即可通过）。
 - **测试**：e2e `std_bigint_arithmetic_parse_and_to_string`（20!/50!/2^128、大数四则与 div_rem、负号截断除法、i64 边界与 to_i64、比较、解析错误、除零）、`std_bigint_hashmap_keys_gc_and_large_division`（`HashMap<BigInt,i32>` 键、GC 后 100! 与 10^60 除法、40! 反复运算 + GC）；semantic `bigint_operators_and_methods_typecheck`。随机 40 组 add/sub/mul/div/rem 与恒等式验证通过。全量 168 项通过。
+
+
+## 2026-12-26：两个遗留 bug 修复（结构体字面量实参 + `Error::message()` 遮蔽）
+
+- **结构体字面量实参（`crates/syntax/src/parser.rs`）**：`allow_struct_lit` 在 `if`/`while`/`match`/`for` 头部条件解析时置 false，但进入分隔上下文后没有恢复，导致 `match m.get(P { x: 1 }) { .. }` 报 `expected RParen, found LBrace`。按 Rust `NO_STRUCT_LITERAL` 的限制传播规则修复：
+  - 新增 `parse_struct_expr()`（分隔上下文恢复 true 后解析表达式）用于括号组/元组、调用实参列表、数组字面量、索引表达式；
+  - 新增 `with_struct_lit()`（保存/置 true/恢复）用于块体（`parse_block` 拆出 `parse_block_body`）、`match` 分支（拆出 `parse_match_arms`）、`if let`/`while let`/`for` 的 pattern 解析；
+  - 顶层 `if P { .. } == x` 这类歧义形态仍被禁止（限制只沿非分隔符链传播）。
+- **`Error::message()` 被字段遮蔽（`crates/typeck/src/infer.rs`）**：`lookup_field` 对 `Ty::App` 字段优先，`Call` 分支先 `infer(callee)` 得到字段类型 `String` 再与 `Fun` 合一 → 报错；而 MIR `lower_call` 早已是「字段存在且类型为 Fun 才走函数值调用，否则方法派发」。typeck 对齐：
+  - 新增 `infer_field_callee`（`Call` 的 `Field` 形态被调）：先按字段/方法混合查一次，结果写入 callee 的 `expr_types`（供 MIR 判定 `is_field`）；字段类型不是函数值时用新增的 `lookup_method_only`（只查 impl 方法/trait 默认方法/内建方法/Ptr/泛型边界，不含字段）回退同名方法。
+  - `infer_inner` 的 `Call` 分支只调用该方法，避免新增局部变量撑大 debug 栈帧（首次实现直接内联导致 MIR 测试栈溢出）。
+- **测试**：parser `allows_struct_literals_inside_delimited_condition_contexts`；semantic `method_call_wins_over_non_function_field`；e2e `struct_literal_in_condition_call_args_and_error_message_method`（`HashMap<P,i32>` 的 `match m.get(P {..})`、`if m.contains_key(P {..})`、数组/索引、`if match ..`、`error("boom").message()` 与字段访问）。全量 171 项通过。

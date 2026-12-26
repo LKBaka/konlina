@@ -1338,7 +1338,15 @@ impl Inferencer {
                         Ty::App("std::option::Option".into(), vec![u]),
                     ));
                 }
-                let (mut s1, t_callee) = self.infer(env, callee)?;
+                // 字段与方法同名（如 `Error::message()` 与字段 `message`）：
+                // 被调为 `Field` 形态时先按字段/方法混合查一次（结果记作 callee 类型，
+                // 与 MIR lower_call 的 is_field 判定一致）；字段类型不是函数值则回退到同名方法。
+                let (mut s1, t_callee) = match &callee.kind {
+                    HirExprKind::Field { base, name, safe: false } => {
+                        self.infer_field_callee(env, callee, base, name, span)?
+                    }
+                    _ => self.infer(env, callee)?,
+                };
                 // 调用结果的期望类型先与返回类型合一，让泛型构造器/泛型函数的类型变量先确定
                 // （如 `let o: Option<i64> = Some(10);`、`let z: i64 = id(10);`）。
                 if let Some(exp) = expected {
@@ -2084,6 +2092,38 @@ impl Inferencer {
 
     /// 调用实参：已具形的被调类型（具体函数/方法）用形参类型作为实参的期望类型；
     /// 泛型函数的形参可能是未定变量，此时字面量按默认 i32 推导。
+    /// `Field` 形态的被调（`base.name(args)`）类型推导：先按字段/方法混合查一次，
+    /// 结果记作 callee 节点类型（与 MIR `lower_call` 的 `is_field` 判定一致）；
+    /// 字段类型不是函数值时回退到同名方法（方法优先于非函数同名字段，如 `Error::message()`）。
+    fn infer_field_callee(
+        &mut self,
+        env: &Env,
+        callee: &HirExpr,
+        base: &HirExpr,
+        name: &str,
+        span: Span,
+    ) -> IResult<(Subst, Ty)> {
+        let (s0, t_base) = self.infer(env, base)?;
+        let base_ty = self.normalize_ty(&t_base.apply(&s0));
+        let field_ty = self.lookup_field(&base_ty, name, span).map_err(|_| InferError::BadField {
+            ty: base_ty.clone(),
+            field: name.to_string(),
+            span,
+        })?;
+        let field_ty = self.normalize_ty(&field_ty);
+        // 只调用 `infer(callee)` 会写入该类型；手动记录，供 MIR 判定 is_field。
+        self.expr_types.insert(callee.id, field_ty.clone());
+        let call_ty = if matches!(strip_refs(&field_ty), Ty::Fun(..)) {
+            field_ty
+        } else {
+            match self.lookup_method_only(&base_ty, name, span)? {
+                Some(mt) => self.normalize_ty(&mt),
+                None => field_ty,
+            }
+        };
+        Ok((s0, call_ty))
+    }
+
     fn infer_call_args(
         &mut self,
         env: Env,
@@ -2494,6 +2534,75 @@ impl Inferencer {
                 return self.lookup_field(inner, name, span);
             }
             _ => Ok(self.fresh_ty()),
+        }
+    }
+
+    /// 仅按方法查找（impl 方法、trait 默认方法、内建方法），不含结构体字段。
+    /// 用于 `e.message()` 这类字段与方法同名的调用：字段类型不是函数值时方法优先。
+    fn lookup_method_only(&mut self, base: &Ty, name: &str, span: Span) -> IResult<Option<Ty>> {
+        let bare = strip_refs(base);
+        match &bare {
+            Ty::App(type_name, args) => {
+                let args = args.clone();
+                if let Some(fn_name) =
+                    self.impl_methods.get(type_name).and_then(|m| m.get(name)).cloned()
+                {
+                    if let Some(ty) = self.impl_method_callable(
+                        &fn_name,
+                        &Ty::App(type_name.clone(), args.clone()),
+                        span,
+                    )? {
+                        return Ok(Some(ty));
+                    }
+                }
+                if let Some(ty) = self.trait_default_method(
+                    type_name,
+                    &Ty::App(type_name.clone(), args.clone()),
+                    name,
+                )? {
+                    return Ok(Some(ty));
+                }
+                if let Some(ty) = self.builtin_app_method(type_name, &args, name) {
+                    return Ok(Some(ty));
+                }
+                Ok(None)
+            }
+            Ty::Con(type_name) => {
+                if let Some(fn_name) =
+                    self.impl_methods.get(type_name).and_then(|m| m.get(name)).cloned()
+                {
+                    if let Some(ty) =
+                        self.impl_method_callable(&fn_name, &Ty::Con(type_name.clone()), span)?
+                    {
+                        return Ok(Some(ty));
+                    }
+                }
+                if let Some(ty) = self.builtin_con_method(type_name, name) {
+                    return Ok(Some(ty));
+                }
+                Ok(None)
+            }
+            Ty::Ptr(inner, mutable) => {
+                match name {
+                    "offset" => {
+                        return Ok(Some(Ty::Fun(
+                            vec![Ty::int()],
+                            Box::new(Ty::Ptr(inner.clone(), *mutable)),
+                        )));
+                    }
+                    "is_null" => return Ok(Some(Ty::Fun(Vec::new(), Box::new(Ty::bool())))),
+                    _ => {}
+                }
+                Ok(None)
+            }
+            Ty::Rigid(v) | Ty::Var(v) => self.generic_bound_method(*v, name),
+            Ty::Constrained(inner, bounds) => {
+                if let Some(ty) = self.bounds_method(inner, bounds, name)? {
+                    return Ok(Some(ty));
+                }
+                self.lookup_method_only(inner, name, span)
+            }
+            _ => Ok(None),
         }
     }
 

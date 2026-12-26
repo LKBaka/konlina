@@ -159,6 +159,26 @@ impl Parser {
         result
     }
 
+    /// 分隔上下文（括号组、参数列表、数组、索引）里解析表达式：恢复允许结构体字面量。
+    /// 限制只在非分隔符链上传播（与 Rust 的 NO_STRUCT_LITERAL 一致），
+    /// 否则 `match m.get(P { x: 1 }) { ... }` 会因条件里置 false 而报错。
+    fn parse_struct_expr(&mut self) -> PResult<Expr> {
+        let old = self.allow_struct_lit;
+        self.allow_struct_lit = true;
+        let result = self.parse_expr(0);
+        self.allow_struct_lit = old;
+        result
+    }
+
+    /// 在允许结构体字面量的状态下执行解析闭包（块体、match 分支等）。
+    fn with_struct_lit<T>(&mut self, f: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
+        let old = self.allow_struct_lit;
+        self.allow_struct_lit = true;
+        let result = f(self);
+        self.allow_struct_lit = old;
+        result
+    }
+
     // ==================================================================
     // 程序与顶层项
     // ==================================================================
@@ -1043,6 +1063,10 @@ impl Parser {
     // ==================================================================
 
     fn parse_block(&mut self) -> PResult<Block> {
+        self.with_struct_lit(|p| p.parse_block_body())
+    }
+
+    fn parse_block_body(&mut self) -> PResult<Block> {
         let start = self.expect(TokenKind::LBrace)?.span;
         let mut stmts = Vec::new();
         while !self.check(TokenKind::RBrace) && !self.check(TokenKind::Eof) {
@@ -1162,7 +1186,7 @@ impl Parser {
                 let span = Span::join(e.span, self.prev_span());
                 e = Expr { kind: ExprKind::Call { callee: Box::new(e), args }, span };
             } else if self.eat(TokenKind::LBracket) {
-                let index = self.parse_expr(0)?;
+                let index = self.parse_struct_expr()?;
                 let end = self.expect(TokenKind::RBracket)?.span;
                 let base_span = e.span;
                 e = Expr {
@@ -1235,7 +1259,7 @@ impl Parser {
     fn parse_arg_list(&mut self) -> PResult<Vec<Expr>> {
         let mut args = Vec::new();
         while !self.check(TokenKind::RParen) && !self.check(TokenKind::Eof) {
-            args.push(self.parse_expr(0)?);
+            args.push(self.parse_struct_expr()?);
             if !self.eat(TokenKind::Comma) {
                 break;
             }
@@ -1252,7 +1276,7 @@ impl Parser {
                 span: Span::join(start, self.prev_span()),
             });
         }
-        let first = self.parse_expr(0)?;
+        let first = self.parse_struct_expr()?;
         let had_comma = self.eat(TokenKind::Comma);
         if !had_comma {
             self.expect(TokenKind::RParen)?;
@@ -1260,7 +1284,7 @@ impl Parser {
         }
         let mut items = vec![first];
         while !self.check(TokenKind::RParen) && !self.check(TokenKind::Eof) {
-            items.push(self.parse_expr(0)?);
+            items.push(self.parse_struct_expr()?);
             if !self.eat(TokenKind::Comma) {
                 break;
             }
@@ -1273,7 +1297,7 @@ impl Parser {
         let start = self.expect(TokenKind::LBracket)?.span;
         let mut items = Vec::new();
         while !self.check(TokenKind::RBracket) && !self.check(TokenKind::Eof) {
-            items.push(self.parse_expr(0)?);
+            items.push(self.parse_struct_expr()?);
             if !self.eat(TokenKind::Comma) {
                 break;
             }
@@ -1336,7 +1360,7 @@ impl Parser {
         let start = self.expect(TokenKind::If)?.span;
 
         if self.eat(TokenKind::Let) {
-            let pat = self.parse_pattern()?;
+            let pat = self.with_struct_lit(|p| p.parse_pattern())?;
             self.expect(TokenKind::Eq)?;
             let scrutinee = self.parse_no_struct_expr()?;
             let then_branch = self.parse_block()?;
@@ -1380,8 +1404,17 @@ impl Parser {
         let start = self.expect(TokenKind::Match)?.span;
         let scrutinee = self.parse_no_struct_expr()?;
         self.expect(TokenKind::LBrace)?;
-        let mut arms = Vec::new();
+        // 分支体不受条件位置的结构体字面量限制（`if match x { _ => P { .. } } { }`）。
+        let arms = self.with_struct_lit(|p| p.parse_match_arms())?;
+        let end = self.expect(TokenKind::RBrace)?.span;
+        Ok(Expr {
+            kind: ExprKind::Match { scrutinee: Box::new(scrutinee), arms },
+            span: Span::join(start, end),
+        })
+    }
 
+    fn parse_match_arms(&mut self) -> PResult<Vec<MatchArm>> {
+        let mut arms = Vec::new();
         while !self.check(TokenKind::RBrace) && !self.check(TokenKind::Eof) {
             if self.eat(TokenKind::Comma) {
                 continue;
@@ -1409,12 +1442,7 @@ impl Parser {
                 break;
             }
         }
-
-        let end = self.expect(TokenKind::RBrace)?.span;
-        Ok(Expr {
-            kind: ExprKind::Match { scrutinee: Box::new(scrutinee), arms },
-            span: Span::join(start, end),
-        })
+        Ok(arms)
     }
 
     fn parse_loop_expr(&mut self) -> PResult<Expr> {
@@ -1427,7 +1455,7 @@ impl Parser {
     fn parse_while_expr(&mut self) -> PResult<Expr> {
         let start = self.expect(TokenKind::While)?.span;
         if self.eat(TokenKind::Let) {
-            let pat = self.parse_pattern()?;
+            let pat = self.with_struct_lit(|p| p.parse_pattern())?;
             self.expect(TokenKind::Eq)?;
             let expr = self.parse_no_struct_expr()?;
             let body = self.parse_block()?;
@@ -1448,7 +1476,7 @@ impl Parser {
 
     fn parse_for_expr(&mut self) -> PResult<Expr> {
         let start = self.expect(TokenKind::For)?.span;
-        let pat = self.parse_pattern()?;
+        let pat = self.with_struct_lit(|p| p.parse_pattern())?;
         self.expect(TokenKind::In)?;
         let iter = self.parse_no_struct_expr()?;
         let body = self.parse_block()?;

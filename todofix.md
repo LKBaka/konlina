@@ -198,3 +198,10 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 - 幅值运算：`add_mag/sub_mag/mul_small/mul_mag/div_rem_mag`（学校乘法、逐位长除 + 商位二分 `div_digit`）；`mul_add_row`/`div_digit`/`mag_to_i64_pos`/`mag_to_i64_neg`/`parse_digits` 拆函数控制块内语句链深度，debug 2MB 栈测试通过。
 - `crates/typeck/src/infer.rs`：`check_const` 将 `const` 标注作为初值期望类型（`const N: i64 = 10;`）。
 - 测试：e2e `std_bigint_arithmetic_parse_and_to_string`、`std_bigint_hashmap_keys_gc_and_large_division`；semantic `bigint_operators_and_methods_typecheck`；随机 40 组四则/恒等式验证；全量 168 项通过。
+
+
+## 2026-12-26：结构体字面量实参 + `Error::message()` 遮蔽
+
+- `crates/syntax/src/parser.rs`：新增 `parse_struct_expr()`（括号组/元组、调用实参、数组、索引恢复 `allow_struct_lit`）与 `with_struct_lit()`（`parse_block` 拆 `parse_block_body`、`match` 分支拆 `parse_match_arms`、`if let`/`while let`/`for` pattern 恢复允许）；修复 `match m.get(P { x: 1 }) { .. }` 报 `expected RParen, found LBrace`。
+- `crates/typeck/src/infer.rs`：新增 `infer_field_callee`（`Field` 形态被调：先字段/方法混合查并把结果写入 callee 的 `expr_types` 供 MIR 判定 `is_field`；字段类型非 `Fun` 时回退方法）与 `lookup_method_only`（只查 impl/trait 默认/内建/Ptr/泛型边界方法，不含字段）；修复 `Error::message()` 被字段 `message` 遮蔽。`Call` 分支只调用辅助方法，不增大 `infer_inner` 栈帧。
+- 测试：parser `allows_struct_literals_inside_delimited_condition_contexts`、semantic `method_call_wins_over_non_function_field`、e2e `struct_literal_in_condition_call_args_and_error_message_method`；全量 171 项通过。
