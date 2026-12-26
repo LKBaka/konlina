@@ -252,3 +252,10 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 - `crates/mir/src/lower.rs`：指针读/写/步长补 `f32`。
 - `std/option.kon`、`std/result.kon`、`std/vec.kon`：补 `Eq` 实现；`std/hash.kon`：补数值/Option/List 的 `Hash`。
 - 测试：semantic 4、e2e 2；全量 188 项通过。
+
+
+## 2026-12-26 续：std::string 补全 + HashSet
+
+- `std/string.kon`：`substring/contains/starts_with/ends_with/trim/split/parse_i32/parse_i64`、`from_i64`。
+- `std/hashset.kon`：`HashSet<K>`（基于 `HashMap<K, ()>`）+ `ToIter`；`std/mod.kon` 注册。
+- 确认 `HashMap`/`OrdMap` 已有 `ToIter`；补 e2e `std_string_methods_hashset_and_map_iterators`，全量 190 项通过。

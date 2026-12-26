@@ -2761,3 +2761,75 @@ fn main() -> i32 {
     assert_eq!(out, "mono ok 499500\n");
     assert_eq!(code, 0);
 }
+
+#[test]
+fn std_string_methods_hashset_and_map_iterators() {
+    let src = r#"
+use std::string::from_i64;
+use std::hashset::HashSet;
+use std::hashmap::HashMap;
+use std::ordmap::OrdMap;
+use std::iter::{ToIter, Iterator};
+use std::option::Option;
+
+fn main() -> i32 {
+    let t = "  hello, world, konlina  ".trim();
+    print(t); print("|"); print(t.contains("world")); print("|");
+    print(t.starts_with("hello")); print("|"); print(t.ends_with("lina")); print("|");
+    print(t.substring(7, 12)); print("|");
+    let parts = t.split(", ");
+    print(parts.len()); print(":");
+    for p in parts { print("["); print(p); print("]"); }
+    print("\n");
+
+    print("42".parse_i32().unwrap_or(-1)); print(" ");
+    print("-2147483648".parse_i32().unwrap_or(0)); print(" ");
+    print("2147483648".parse_i32().unwrap_or(-1)); print(" ");
+    print("x".parse_i32().unwrap_or(-1)); print(" ");
+    print("-9223372036854775808".parse_i64().unwrap_or(0)); print(" ");
+    print("9223372036854775807".parse_i64().unwrap_or(0)); print(" ");
+    print("9223372036854775808".parse_i64().unwrap_or(-1)); print("\n");
+    print(from_i64(-9223372036854775807 - 1)); print(" ");
+    print(from_i64(123)); print("\n");
+
+    let set: HashSet<i32> = HashSet::new();
+    print(set.insert(1)); print(" ");
+    print(set.insert(2)); print(" ");
+    print(set.insert(1)); print(" ");
+    print(set.len()); print(" ");
+    print(set.contains(2)); print(" ");
+    print(set.remove(2)); print(" ");
+    print(set.contains(2)); print(" ");
+    set.insert(3);
+    set.insert(4);
+    let mut sum = 0;
+    for x in set { sum = sum + x; }
+    print(sum); print("\n");
+
+    let hm: HashMap<i32, i32> = HashMap::new();
+    hm.insert(1, 10);
+    hm.insert(2, 20);
+    hm.insert(3, 30);
+    let mut acc = 0;
+    for (k, v) in hm { acc = acc + k * v; }
+    print(acc); print(" ");
+    print(hm.to_iter().map(|p| p.0 + p.1).fold(0, |a, b| a + b)); print(" ");
+    let om: OrdMap<i32, i32> = OrdMap::new();
+    om.insert(2, 5);
+    om.insert(1, 7);
+    for (k, v) in om { print(k); print(":"); print(v); print(" "); }
+    print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("std_string_hashset", src);
+    assert_eq!(
+        out,
+        "hello, world, konlina|true|true|true|world|3:[hello][world][konlina]\n\
+         42 -2147483648 -1 -1 -9223372036854775808 9223372036854775807 -1\n\
+         -9223372036854775808 123\n\
+         true true false 2 true true false 8\n\
+         140 66 2:5 1:7 \n"
+    );
+    assert_eq!(code, 0);
+}

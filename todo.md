@@ -572,3 +572,11 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - **`std/`**：`option.kon` 增 `impl<T: Eq> Eq for Option<T>`；`result.kon` 增 `impl<T: Eq, E: Eq> Eq for Result<T, E>`；`vec.kon` 增 `impl<T: Eq> Eq for List<T>`（逐元素比较）；`hash.kon` 顶部 `use std::option::Option;` 并补 `Hash` for i8/i16/u8/u16/u32/u64/f32/f64/Option<T>/List<T>`。
 - **测试**：semantic 新增 4 项（`bitwise_ops_require_matching_integer_types`、`unknown_field_and_method_on_known_types_are_errors`、`container_equality_respects_element_bounds`、`match_and_if_arm_literals_inherit_previous_arm_type`）；e2e 新增 2 项（`unsigned_containers_fields_enums_and_std_impls`、`match_and_if_branches_inherit_expected_type_from_prior_arm`）。全量 188 项通过。
 - **保留的设计行为**：`List::len`、`f64/f32::sqrt`、`Ty::Ptr` 的 `offset/is_null` 内建；元组暂未实现 `Eq`（`satisfies` 对 `Ty::Tuple` 为 false，待定）。
+
+
+## 2026-12-26 续：std::string 补全 + HashSet（HashMap/OrdMap 已有 ToIter）
+
+- **`std/string.kon`**：新增 `String::substring/contains/starts_with/ends_with/trim/split/parse_i32/parse_i64` 与 `from_i64`（`i64::MIN` 正确处理）；`split` 保留空段，空分隔符返回单元素；`parse_*` 允许首尾空白与前导 `+`/`-`，溢出/非法返回 `None`。
+- **`std/hashset.kon`（新）**：`HashSet<K>` 基于 `HashMap<K, ()>`，提供 `new/with_capacity/len/is_empty/insert/contains/remove/clear/keys/to_vec`，`insert`/`remove` 返回是否改变集合；`impl<K: Eq + Hash> ToIter for HashSet<K>`（`VecIter<K>`）；`std/mod.kon` 注册 `pub mod hashset;`。
+- **核对**：`HashMap`/`OrdMap` 的 `impl ToIter` 早已存在（`VecIter<(K,V)>`，走 `entries()`），实测 `for (k,v) in hm`、`hm.to_iter().map(..).fold(..)`、`HashMap<i32,()>` 均正常，本轮补 e2e 回归覆盖。
+- **测试**：e2e `std_string_methods_hashset_and_map_iterators`；全量 190 项通过。

@@ -4,6 +4,9 @@
 // 编译器只为字符串字面量保留最小原语 `konlina_rt_lit_bytes`（分配并复制字节 + NUL）。
 // 长度、拼接、内容比较、as_str_ptr 等全部在这里用原始指针读写实现；
 // 拼接/比较等运算符在 MIR 中降级为调用本模块 `impl String` 的 `concat` / `equals`。
+use std::option::Option;
+use std::vec::Vec;
+
 extern "C" {
     fn konlina_rt_raw_alloc(size: i64) -> *mut u8;
 }
@@ -79,6 +82,239 @@ impl String {
         *(dst.offset(total)) = 0 as u8;
         dst as String
     }
+
+    /// 子串 `[start, end)`（下标越界自动夹紧；`end <= start` 返回空串）。
+    pub fn substring(self: &String, start: i32, end: i32) -> String {
+        let n = self.len();
+        let s = if start < 0 { 0 } else { start };
+        let e = if end > n { n } else { end };
+        if e <= s {
+            return "";
+        };
+        let base = self as *const u8;
+        from_buf(base.offset(s), e - s)
+    }
+
+    /// 是否包含子串 `sub`（空串视为包含）。
+    pub fn contains(self: &String, sub: String) -> bool {
+        let sn = sub.len();
+        if sn == 0 {
+            return true;
+        };
+        let n = self.len();
+        if sn > n {
+            return false;
+        };
+        let a = self as *const u8;
+        let b = sub as *const u8;
+        let i = 0;
+        while i + sn <= n {
+            let ok = true;
+            let j = 0;
+            while j < sn {
+                if *(a.offset(i + j)) != *(b.offset(j)) {
+                    ok = false;
+                    break;
+                };
+                j = j + 1;
+            };
+            if ok {
+                return true;
+            };
+            i = i + 1;
+        };
+        false
+    }
+
+    /// 是否以 `prefix` 开头。
+    pub fn starts_with(self: &String, prefix: String) -> bool {
+        let pn = prefix.len();
+        if pn > self.len() {
+            return false;
+        };
+        let a = self as *const u8;
+        let b = prefix as *const u8;
+        let i = 0;
+        while i < pn {
+            if *(a.offset(i)) != *(b.offset(i)) {
+                return false;
+            };
+            i = i + 1;
+        };
+        true
+    }
+
+    /// 是否以 `suffix` 结尾。
+    pub fn ends_with(self: &String, suffix: String) -> bool {
+        let sn = suffix.len();
+        let n = self.len();
+        if sn > n {
+            return false;
+        };
+        let a = self as *const u8;
+        let b = suffix as *const u8;
+        let i = 0;
+        while i < sn {
+            if *(a.offset(n - sn + i)) != *(b.offset(i)) {
+                return false;
+            };
+            i = i + 1;
+        };
+        true
+    }
+
+    /// 去掉首尾 ASCII 空白（空格、`\t`、`\n`、`\r`、`\x0b`、`\x0c`）。
+    pub fn trim(self: &String) -> String {
+        let n = self.len();
+        let base = self as *const u8;
+        let s = 0;
+        while s < n && is_space(*(base.offset(s))) {
+            s = s + 1;
+        };
+        let e = n;
+        while e > s && is_space(*(base.offset(e - 1))) {
+            e = e - 1;
+        };
+        from_buf(base.offset(s), e - s)
+    }
+
+    /// 按分隔符 `sep` 切分为 `Vec<String>`（保留空段，如 `"a,,b".split(",")` 得 `["a","","b"]`；
+    /// `sep` 为空串时返回只含自身的单元素列表）。
+    pub fn split(self: &String, sep: String) -> Vec<String> {
+        let out: Vec<String> = Vec::new();
+        let n = self.len();
+        let sn = sep.len();
+        if sn == 0 {
+            out.push(from_buf(self as *const u8, n));
+            return out;
+        };
+        let a = self as *const u8;
+        let b = sep as *const u8;
+        let start = 0;
+        let i = 0;
+        while i + sn <= n {
+            let ok = true;
+            let j = 0;
+            while j < sn {
+                if *(a.offset(i + j)) != *(b.offset(j)) {
+                    ok = false;
+                    break;
+                };
+                j = j + 1;
+            };
+            if ok {
+                out.push(from_buf(a.offset(start), i - start));
+                i = i + sn;
+                start = i;
+            } else {
+                i = i + 1;
+            };
+        };
+        out.push(from_buf(a.offset(start), n - start));
+        out
+    }
+
+    /// 解析十进制 `i32`（允许首尾空白与前导 `+`/`-`；非法或溢出返回 `None`）。
+    pub fn parse_i32(self: &String) -> Option<i32> {
+        let s = self.trim();
+        let n = s.len();
+        if n == 0 {
+            return None;
+        };
+        let base = s as *const u8;
+        let mut i = 0;
+        let mut neg = false;
+        let first = *(base.offset(0));
+        if first == (45 as u8) {
+            neg = true;
+            i = 1;
+        } else if first == (43 as u8) {
+            i = 1;
+        };
+        if i >= n {
+            return None;
+        };
+        let mut acc: i64 = 0;
+        while i < n {
+            let c = *(base.offset(i)) as i32;
+            if c < 48 || c > 57 {
+                return None;
+            };
+            acc = acc * (10 as i64) + ((c - 48) as i64);
+            if acc > (2147483648 as i64) {
+                return None;
+            };
+            i = i + 1;
+        };
+        if neg {
+            Some(((0 as i64) - acc) as i32)
+        } else {
+            if acc > (2147483647 as i64) {
+                return None;
+            };
+            Some(acc as i32)
+        }
+    }
+
+    /// 解析十进制 `i64`（允许首尾空白与前导 `+`/`-`；非法或溢出返回 `None`）。
+    pub fn parse_i64(self: &String) -> Option<i64> {
+        let s = self.trim();
+        let n = s.len();
+        if n == 0 {
+            return None;
+        };
+        let base = s as *const u8;
+        let mut i = 0;
+        let mut neg = false;
+        let first = *(base.offset(0));
+        if first == (45 as u8) {
+            neg = true;
+            i = 1;
+        } else if first == (43 as u8) {
+            i = 1;
+        };
+        if i >= n {
+            return None;
+        };
+        let mut acc: u64 = 0;
+        while i < n {
+            let c = *(base.offset(i)) as i32;
+            if c < 48 || c > 57 {
+                return None;
+            };
+            let d = (c - 48) as u64;
+            if acc > (922337203685477580 as u64) {
+                return None;
+            };
+            if acc == (922337203685477580 as u64) {
+                if neg {
+                    if d > (8 as u64) {
+                        return None;
+                    };
+                } else {
+                    if d > (7 as u64) {
+                        return None;
+                    };
+                };
+            };
+            acc = acc * (10 as u64) + d;
+            i = i + 1;
+        };
+        if neg {
+            Some(((0 as u64) - acc) as i64)
+        } else {
+            Some(acc as i64)
+        }
+    }
+}
+
+fn is_space(b: u8) -> bool {
+    b == (32 as u8)
+        || b == (9 as u8)
+        || b == (10 as u8)
+        || b == (13 as u8)
+        || b == (11 as u8)
+        || b == (12 as u8)
 }
 
 /// 从任意字节缓冲区复制 `len` 字节创建 String（尾部补 NUL；负长度按 0）。
@@ -107,6 +343,37 @@ pub fn from_i32(n: i32) -> String {
     let i = 0;
     let x = v;
     while x > (0 as i64) {
+        let d = (x % ten) as i32;
+        *(tmp.offset(i)) = (48 + d) as u8;
+        x = x / ten;
+        i = i + 1;
+    };
+    if neg {
+        *(tmp.offset(i)) = 45 as u8;
+        i = i + 1;
+    };
+    let out = konlina_rt_raw_alloc((i + 1) as i64);
+    let j = 0;
+    while j < i {
+        *(out.offset(j)) = *(tmp.offset(i - 1 - j));
+        j = j + 1;
+    };
+    *(out.offset(i)) = 0 as u8;
+    out as String
+}
+
+/// 把 i64 转成十进制 String（含负号；`i64::MIN` 也正确）。
+pub fn from_i64(n: i64) -> String {
+    if n == (0 as i64) {
+        return "0";
+    };
+    let neg = n < (0 as i64);
+    let v: u64 = if neg { (0 as u64) - (n as u64) } else { n as u64 };
+    let ten: u64 = 10 as u64;
+    let tmp = konlina_rt_raw_alloc(24 as i64);
+    let i = 0;
+    let x = v;
+    while x > (0 as u64) {
         let d = (x % ten) as i32;
         *(tmp.offset(i)) = (48 + d) as u8;
         x = x / ten;

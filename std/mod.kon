@@ -11,6 +11,7 @@ pub mod vec;
 pub mod iter;
 pub mod hash;
 pub mod hashmap;
+pub mod hashset;
 pub mod ord;
 pub mod ordmap;
 pub mod bigint;

@@ -1,0 +1,67 @@
+//! `std::hashset`：基于 `HashMap<K, ()>` 的无序集合。
+//!
+//! 键类型需满足 `Eq + Hash`；`insert`/`remove` 返回是否改变了集合；
+//! `for x in set` 走 `ToIter`（顺序为内部哈希桶顺序，不保证稳定）。
+use std::hash::Hash;
+use std::hashmap::HashMap;
+use std::iter::{ToIter, VecIter};
+use std::option::Option;
+use std::vec::Vec;
+
+pub struct HashSet<K> {
+    map: HashMap<K, ()>,
+}
+
+impl<K: Eq + Hash> HashSet<K> {
+    pub fn new() -> HashSet<K> {
+        HashSet { map: HashMap::new() }
+    }
+
+    pub fn with_capacity(cap: i32) -> HashSet<K> {
+        HashSet { map: HashMap::with_capacity(cap) }
+    }
+
+    pub fn len(self: &HashSet<K>) -> i32 {
+        self.map.len()
+    }
+
+    pub fn is_empty(self: &HashSet<K>) -> bool {
+        self.map.is_empty()
+    }
+
+    /// 插入元素：新加入返回 true，已存在返回 false。
+    pub fn insert(self: &HashSet<K>, key: K) -> bool {
+        self.map.insert(key, ()).is_none()
+    }
+
+    /// 元素是否存在。
+    pub fn contains(self: &HashSet<K>, key: K) -> bool {
+        self.map.contains_key(key)
+    }
+
+    /// 删除元素：存在并删除返回 true，否则 false。
+    pub fn remove(self: &HashSet<K>, key: K) -> bool {
+        self.map.remove(key).is_some()
+    }
+
+    pub fn clear(self: &HashSet<K>) {
+        self.map.clear()
+    }
+
+    /// 导出所有元素为 `Vec<K>`（哈希桶顺序）。
+    pub fn keys(self: &HashSet<K>) -> Vec<K> {
+        self.map.keys()
+    }
+
+    /// `keys` 的别名。
+    pub fn to_vec(self: &HashSet<K>) -> Vec<K> {
+        self.map.keys()
+    }
+}
+
+impl<K: Eq + Hash> ToIter for HashSet<K> {
+    type Iter = VecIter<K>;
+    fn to_iter(self: Self) -> VecIter<K> {
+        self.keys().to_iter()
+    }
+}
