@@ -69,6 +69,15 @@ pub extern "C" fn konlina_rt_fmod(a: f64, b: f64) -> f64 {
     a % b
 }
 
+/// 单调时钟：自首次调用以来的纳秒数（用于计时/基准测试）。
+#[no_mangle]
+pub extern "C" fn konlina_rt_now_ns() -> i64 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_nanos() as i64
+}
+
 /// FFI 示例：整数绝对值（`extern "C"` 可声明调用）。
 #[no_mangle]
 pub extern "C" fn konlina_rt_abs_i32(v: i32) -> i32 {

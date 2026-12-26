@@ -1,0 +1,81 @@
+// 基准测试示例：朴素递归 fib(35)/fib(40) 与迭代版对照。
+// 编译：konlinac --std std examples/bench_fib.kon -o bench_fib.exe
+// 运行：bench_fib.exe
+use std::time::now_ns;
+
+/// 朴素递归（指数级调用次数：fib(n) 约 φ^n 次函数调用）。
+fn fib(n: i32) -> i64 {
+    if n < 2 {
+        n as i64
+    } else {
+        fib(n - 1) + fib(n - 2)
+    }
+}
+
+/// 迭代版（线性时间）。
+fn fib_iter(n: i32) -> i64 {
+    let mut a: i64 = 0;
+    let mut b: i64 = 1;
+    let mut i = 0;
+    while i < n {
+        let t = a + b;
+        a = b;
+        b = t;
+        i = i + 1;
+    }
+    a
+}
+
+/// 类似 `timeit`：跑 `rounds` 轮，打印每轮耗时、最优与平均。
+/// `div`/`unit` 决定展示单位（如 1000000 + "ms"、1 + "ns"）。
+fn timeit(
+    name: String,
+    f: fn(i32) -> i64,
+    n: i32,
+    rounds: i32,
+    div: i64,
+    unit: String,
+) -> i64 {
+    print(name);
+    print("(");
+    print(n);
+    print("): ");
+    let mut best: i64 = -1;
+    let mut total: i64 = 0;
+    let mut last: i64 = 0;
+    let mut r = 0;
+    while r < rounds {
+        let t0 = now_ns();
+        last = f(n);
+        let dt = now_ns() - t0;
+        print(dt / div);
+        print(unit);
+        print(" ");
+        if best < 0 || dt < best {
+            best = dt;
+        }
+        total = total + dt;
+        r = r + 1;
+    }
+    print("=> ");
+    print(last);
+    print("  best=");
+    print(best / div);
+    print(unit);
+    print("  avg=");
+    print(total / (rounds as i64) / div);
+    print(unit);
+    print("\n");
+    last
+}
+
+fn main() -> i32 {
+    print("== naive recursive fib ==\n");
+    timeit("fib", fib, 35, 3, 1000000 as i64, "ms");
+    timeit("fib", fib, 40, 2, 1000000 as i64, "ms");
+
+    print("== iterative fib ==\n");
+    timeit("fib_iter", fib_iter, 35, 5, 1 as i64, "ns");
+    timeit("fib_iter", fib_iter, 40, 5, 1 as i64, "ns");
+    0
+}

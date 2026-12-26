@@ -2737,3 +2737,27 @@ fn main() -> i32 {
     assert_eq!(out, "2000000000\n2000000000\n10000000000\n");
     assert_eq!(code, 0);
 }
+
+#[test]
+fn std_time_now_ns_is_monotonic() {
+    let src = r#"
+use std::time::{now_ns, now_ms};
+fn main() -> i32 {
+    let a = now_ns();
+    let mut i = 0;
+    let mut acc = 0;
+    while i < 1000 { acc = acc + i; i = i + 1; }
+    let b = now_ns();
+    if b >= a { print("mono"); } else { print("bad"); }
+    print(" ");
+    if now_ms() >= (0 as i64) { print("ok"); } else { print("bad"); }
+    print(" ");
+    print(acc);
+    print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("std_time", src);
+    assert_eq!(out, "mono ok 499500\n");
+    assert_eq!(code, 0);
+}

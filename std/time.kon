@@ -1,0 +1,24 @@
+// 标准库：单调时钟（运行时提供 `konlina_rt_now_ns`，这里只做单位换算）。
+extern "C" {
+    fn konlina_rt_now_ns() -> i64;
+}
+
+/// 自首次调用以来的单调纳秒数。
+pub fn now_ns() -> i64 {
+    konlina_rt_now_ns()
+}
+
+/// 自首次调用以来的单调微秒数。
+pub fn now_us() -> i64 {
+    konlina_rt_now_ns() / (1000 as i64)
+}
+
+/// 自首次调用以来的单调毫秒数。
+pub fn now_ms() -> i64 {
+    konlina_rt_now_ns() / (1000000 as i64)
+}
+
+/// 自首次调用以来的单调秒数（浮点）。
+pub fn now_s() -> f64 {
+    (konlina_rt_now_ns() as f64) / (1000000000 as f64)
+}
