@@ -73,6 +73,7 @@ fn main() -> i32 {
     print("== naive recursive fib ==\n");
     timeit("fib", fib, 35, 3, 1000000 as i64, "ms");
     timeit("fib", fib, 40, 2, 1000000 as i64, "ms");
+    timeit("fib", fib, 42, 2, 1000000 as i64, "ms");
 
     print("== iterative fib ==\n");
     timeit("fib_iter", fib_iter, 35, 5, 1 as i64, "ns");
