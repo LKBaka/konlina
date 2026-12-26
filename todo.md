@@ -580,3 +580,10 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - **`std/hashset.kon`（新）**：`HashSet<K>` 基于 `HashMap<K, ()>`，提供 `new/with_capacity/len/is_empty/insert/contains/remove/clear/keys/to_vec`，`insert`/`remove` 返回是否改变集合；`impl<K: Eq + Hash> ToIter for HashSet<K>`（`VecIter<K>`）；`std/mod.kon` 注册 `pub mod hashset;`。
 - **核对**：`HashMap`/`OrdMap` 的 `impl ToIter` 早已存在（`VecIter<(K,V)>`，走 `entries()`），实测 `for (k,v) in hm`、`hm.to_iter().map(..).fold(..)`、`HashMap<i32,()>` 均正常，本轮补 e2e 回归覆盖。
 - **测试**：e2e `std_string_methods_hashset_and_map_iterators`；全量 190 项通过。
+
+
+## 2026-12-26 续：std::iter 补 filter_map
+
+- **`std/iter.kon`**：`Iterator::filter_map<B>(self, f: fn(Self::Item) -> Option<B>) -> FilterMapIter<Self, B>`；新增 `FilterMapIter<I, Out>`（`Item = Out`，`next` 循环拉取内层直到 `f` 返回 `Some` 或内层耗尽）。
+- **注意**：`split` 等返回 `Vec<T>`，链式适配器需先 `.to_iter()`（`Iterator` 方法接收的是迭代器自身）。
+- **测试**：e2e `std_iter_filter_map`（闭包/函数值、与 map/filter/take 链式组合、全过滤、Vec 迭代、字符串 parse 过滤、for_each/count/last/fold）；全量 191 项通过。

@@ -116,6 +116,11 @@ pub trait Iterator {
         FilterIter { inner: self, f: f }
     }
 
+    /// 同时映射与过滤：`f(item)` 为 `Some(v)` 时产出 `v`，为 `None` 时跳过。
+    fn filter_map<B>(self: Self, f: fn(Self::Item) -> Option<B>) -> FilterMapIter<Self, B> {
+        FilterMapIter { inner: self, f: f }
+    }
+
     /// 最多取前 `n` 个元素。
     fn take(self: Self, n: i32) -> TakeIter<Self> {
         TakeIter { inner: self, remaining: n }
@@ -184,6 +189,35 @@ impl<I: Iterator> Iterator for FilterIter<I> {
                         out = Some(v);
                         done = true;
                     };
+                },
+                None => { done = true; }
+            }
+        };
+        out
+    }
+}
+
+/// `filter_map` 适配器：`Item = Out`。
+pub struct FilterMapIter<I, Out> {
+    inner: I,
+    f: fn(I::Item) -> Option<Out>,
+}
+
+impl<I: Iterator, Out> Iterator for FilterMapIter<I, Out> {
+    type Item = Out;
+    fn next(self: &Self) -> Option<Out> {
+        let done = false;
+        let out = None;
+        while !done {
+            match self.inner.next() {
+                Some(v) => {
+                    match self.f(v) {
+                        Some(mapped) => {
+                            out = Some(mapped);
+                            done = true;
+                        },
+                        None => {}
+                    }
                 },
                 None => { done = true; }
             }

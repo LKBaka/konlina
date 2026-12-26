@@ -2833,3 +2833,65 @@ fn main() -> i32 {
     );
     assert_eq!(code, 0);
 }
+
+#[test]
+fn std_iter_filter_map() {
+    let src = r#"
+use std::iter::{ToIter, Iterator, range};
+use std::vec::Vec;
+use std::option::Option;
+
+fn half_even(x: i32) -> Option<i32> {
+    if x % 2 == 0 { Some(x / 2) } else { None }
+}
+
+fn main() -> i32 {
+    let a = range(0, 10).filter_map(|x| if x % 2 == 0 { Some(x * x) } else { None }).collect();
+    print(a.len()); print(":");
+    for v in a { print(v); print(" "); }
+    print("\n");
+
+    let b = range(0, 10).filter_map(half_even).collect();
+    for v in b { print(v); print(" "); }
+    print("\n");
+
+    let c = range(0, 20).filter_map(|x| if x % 3 == 0 { Some(x) } else { None })
+        .map(|x| x + 1).filter(|x| x > 3).take(3).collect();
+    for v in c { print(v); print(" "); }
+    print("\n");
+
+    let d = range(0, 5).filter_map(|x| if x > 100 { Some(x) } else { None }).collect();
+    print(d.len()); print(" "); print(d.is_empty()); print("\n");
+
+    let xs: Vec<i32> = Vec::new();
+    xs.push(10); xs.push(-3); xs.push(0); xs.push(7); xs.push(25);
+    let pos = xs.to_iter().filter_map(|x| if x > 0 { Some(x * 10) } else { None }).collect();
+    for v in pos { print(v); print(" "); }
+    print("\n");
+
+    let parsed = "12 x 34 y 56 z".split(" ").to_iter().filter_map(|t| t.parse_i32()).collect();
+    for v in parsed { print(v); print(" "); }
+    print("\n");
+
+    let mut acc = 0;
+    range(1, 7).filter_map(|x| if x % 2 == 1 { Some(x) } else { None }).for_each(|v| { acc = acc + v; });
+    print(acc); print(" ");
+    print(range(0, 10).filter_map(half_even).count()); print(" ");
+    print(range(0, 10).filter_map(half_even).last().unwrap_or(-1)); print(" ");
+    print(range(0, 10).filter_map(half_even).fold(0, |a, b| a + b)); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("iter_filter_map", src);
+    assert_eq!(
+        out,
+        "5:0 4 16 36 64 \n\
+         0 1 2 3 4 \n\
+         4 7 10 \n\
+         0 true\n\
+         100 70 250 \n\
+         12 34 56 \n\
+         9 5 4 10\n"
+    );
+    assert_eq!(code, 0);
+}

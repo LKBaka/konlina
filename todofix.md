@@ -259,3 +259,8 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 - `std/string.kon`：`substring/contains/starts_with/ends_with/trim/split/parse_i32/parse_i64`、`from_i64`。
 - `std/hashset.kon`：`HashSet<K>`（基于 `HashMap<K, ()>`）+ `ToIter`；`std/mod.kon` 注册。
 - 确认 `HashMap`/`OrdMap` 已有 `ToIter`；补 e2e `std_string_methods_hashset_and_map_iterators`，全量 190 项通过。
+
+
+## 2026-12-26 续：std::iter 补 filter_map
+
+- `std/iter.kon`：新增 `Iterator::filter_map` 与 `FilterMapIter<I, Out>`；e2e `std_iter_filter_map`；全量 191 项通过。
