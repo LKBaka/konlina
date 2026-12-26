@@ -520,7 +520,7 @@ fn std_iter_is_a_plain_trait_with_assoc_types() {
 
 #[test]
 fn std_to_iter_trait_on_vec() {
-    // Vec<T> 实现 ToIter，to_iter 返回关联类型 Iter（归约为 VecIter<T>）
+    // Vec<T> 实现 ToIter，to_iter 返回关联类型 Iter（归约为 VecIntoIter<T>）
     checked_ok(
         "use std::iter::{ToIter, Iterator};\n\
          use std::vec::Vec;\n\

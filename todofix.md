@@ -264,3 +264,9 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 ## 2026-12-26 续：std::iter 补 filter_map
 
 - `std/iter.kon`：新增 `Iterator::filter_map` 与 `FilterMapIter<I, Out>`；e2e `std_iter_filter_map`；全量 191 项通过。
+
+
+## 2026-12-26 续：迭代器类型去 Iter 后缀
+
+- std/iter.kon：MapIter→Map、FilterIter→Filter、FilterMapIter→FilterMap、TakeIter→Take、SkipIter→Skip、EnumerateIter→Enumerate、ZipIter→Zip、VecIter→VecIntoIter、ListIter→ListIntoIter；hashmap/hashset/ordmap 同步。
+- typeck/lower.rs：is_builtin_type 删残留占位 "Map"。全量 191 项通过。

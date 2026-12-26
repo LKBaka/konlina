@@ -587,3 +587,10 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - **`std/iter.kon`**：`Iterator::filter_map<B>(self, f: fn(Self::Item) -> Option<B>) -> FilterMapIter<Self, B>`；新增 `FilterMapIter<I, Out>`（`Item = Out`，`next` 循环拉取内层直到 `f` 返回 `Some` 或内层耗尽）。
 - **注意**：`split` 等返回 `Vec<T>`，链式适配器需先 `.to_iter()`（`Iterator` 方法接收的是迭代器自身）。
 - **测试**：e2e `std_iter_filter_map`（闭包/函数值、与 map/filter/take 链式组合、全过滤、Vec 迭代、字符串 parse 过滤、for_each/count/last/fold）；全量 191 项通过。
+
+
+## 2026-12-26 续：迭代器类型去 `Iter` 后缀（对齐 Rust 命名）
+
+- `std/iter.kon`：适配器 `MapIter/FilterIter/FilterMapIter/TakeIter/SkipIter/EnumerateIter/ZipIter` → `Map/Filter/FilterMap/Take/Skip/Enumerate/Zip`；集合迭代器 `VecIter/ListIter` → `VecIntoIter/ListIntoIter`（Rust 叫 `IntoIter`，本模块 Vec/List 两个都要，前缀区分）。`std/hashmap.kon`/`hashset.kon`/`ordmap.kon` 同步改 `VecIntoIter`。
+- `crates/typeck/src/lower.rs`：`is_builtin_type` 删掉残留占位名 `"Map"`（否则 std 里新结构体 `Map` 的构造被当内置类型报 arity 0）。
+- 全量 191 项通过。

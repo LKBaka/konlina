@@ -79,7 +79,6 @@ fn is_builtin_type(name: &str) -> bool {
             | "Unit"
             | "Never"
             | "List"
-            | "Map"
             | "Future"
             | "Self"
     )
@@ -524,7 +523,7 @@ impl<'a> LowerCtx<'a> {
                                     span: tm.span,
                                 };
                                 let mname = format!("{}::{}", target, tm.name);
-                                // 默认方法签名/方法体里的类型（如 `MapIter`）属于 trait 所在模块，
+                                // 默认方法签名/方法体里的类型（如 `Map`）属于 trait 所在模块，
                                 // 合成时临时切到该模块解析，否则用户 impl 会按自己的模块解析失败。
                                 let trait_mod: Vec<String> = tn
                                     .rsplit_once("::")

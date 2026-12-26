@@ -2870,7 +2870,7 @@ impl Inferencer {
             let params: Vec<Ty> = mi.params.iter().map(|h| resolve_hty(h, &vars)).collect();
             let ret = mi.ret.as_ref().map(|h| resolve_hty(h, &vars)).unwrap_or_else(Ty::unit);
             // 把 impl 的泛型变量（7000 段）与真实接收者类型合一，使默认方法也能在泛型目标上
-            // （如 `MapIter<Range, i32>.map(...)`）得到正确的 `Self` 替换。
+            // （如 `Map<Range, i32>.map(...)`）得到正确的 `Self` 替换。
             let su = unify(&impl_self_ty(im, 7000), &strip_refs(receiver))
                 .unwrap_or_else(|_| Subst::new());
             let rest: Vec<Ty> = if params.is_empty() {

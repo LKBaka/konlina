@@ -107,38 +107,38 @@ pub trait Iterator {
     // `it.fold(0, |a, b| a + b)`。
 
     /// 把每个元素映射为 `f(item)`。
-    fn map<B>(self: Self, f: fn(Self::Item) -> B) -> MapIter<Self, B> {
-        MapIter { inner: self, f: f }
+    fn map<B>(self: Self, f: fn(Self::Item) -> B) -> Map<Self, B> {
+        Map { inner: self, f: f }
     }
 
     /// 只保留使 `f(item)` 为真的元素。
-    fn filter(self: Self, f: fn(Self::Item) -> bool) -> FilterIter<Self> {
-        FilterIter { inner: self, f: f }
+    fn filter(self: Self, f: fn(Self::Item) -> bool) -> Filter<Self> {
+        Filter { inner: self, f: f }
     }
 
     /// 同时映射与过滤：`f(item)` 为 `Some(v)` 时产出 `v`，为 `None` 时跳过。
-    fn filter_map<B>(self: Self, f: fn(Self::Item) -> Option<B>) -> FilterMapIter<Self, B> {
-        FilterMapIter { inner: self, f: f }
+    fn filter_map<B>(self: Self, f: fn(Self::Item) -> Option<B>) -> FilterMap<Self, B> {
+        FilterMap { inner: self, f: f }
     }
 
     /// 最多取前 `n` 个元素。
-    fn take(self: Self, n: i32) -> TakeIter<Self> {
-        TakeIter { inner: self, remaining: n }
+    fn take(self: Self, n: i32) -> Take<Self> {
+        Take { inner: self, remaining: n }
     }
 
     /// 跳过前 `n` 个元素。
-    fn skip(self: Self, n: i32) -> SkipIter<Self> {
-        SkipIter { inner: self, to_skip: n }
+    fn skip(self: Self, n: i32) -> Skip<Self> {
+        Skip { inner: self, to_skip: n }
     }
 
     /// 为每个元素配上从 0 开始的序号：`(i32, Item)`。
-    fn enumerate(self: Self) -> EnumerateIter<Self> {
-        EnumerateIter { inner: self, idx: 0 }
+    fn enumerate(self: Self) -> Enumerate<Self> {
+        Enumerate { inner: self, idx: 0 }
     }
 
     /// 与另一个迭代器逐对拉链：`(Self::Item, U::Item)`，任一耗尽即结束。
-    fn zip<U>(self: Self, other: U) -> ZipIter<Self, U> {
-        ZipIter { inner: self, other: other }
+    fn zip<U>(self: Self, other: U) -> Zip<Self, U> {
+        Zip { inner: self, other: other }
     }
 
     /// 消耗迭代器，把所有元素收集进 `Vec<Self::Item>`。
@@ -156,12 +156,12 @@ pub trait Iterator {
 }
 
 /// `map` 适配器：`Item = B`。
-pub struct MapIter<I, Out> {
+pub struct Map<I, Out> {
     inner: I,
     f: fn(I::Item) -> Out,
 }
 
-impl<I: Iterator, Out> Iterator for MapIter<I, Out> {
+impl<I: Iterator, Out> Iterator for Map<I, Out> {
     type Item = Out;
     fn next(self: &Self) -> Option<Out> {
         match self.inner.next() {
@@ -172,12 +172,12 @@ impl<I: Iterator, Out> Iterator for MapIter<I, Out> {
 }
 
 /// `filter` 适配器：`Item = I::Item`。
-pub struct FilterIter<I> {
+pub struct Filter<I> {
     inner: I,
     f: fn(I::Item) -> bool,
 }
 
-impl<I: Iterator> Iterator for FilterIter<I> {
+impl<I: Iterator> Iterator for Filter<I> {
     type Item = I::Item;
     fn next(self: &Self) -> Option<I::Item> {
         let done = false;
@@ -198,12 +198,12 @@ impl<I: Iterator> Iterator for FilterIter<I> {
 }
 
 /// `filter_map` 适配器：`Item = Out`。
-pub struct FilterMapIter<I, Out> {
+pub struct FilterMap<I, Out> {
     inner: I,
     f: fn(I::Item) -> Option<Out>,
 }
 
-impl<I: Iterator, Out> Iterator for FilterMapIter<I, Out> {
+impl<I: Iterator, Out> Iterator for FilterMap<I, Out> {
     type Item = Out;
     fn next(self: &Self) -> Option<Out> {
         let done = false;
@@ -227,12 +227,12 @@ impl<I: Iterator, Out> Iterator for FilterMapIter<I, Out> {
 }
 
 /// `take` 适配器：最多产出前 `remaining` 个元素。
-pub struct TakeIter<I> {
+pub struct Take<I> {
     inner: I,
     remaining: i32,
 }
 
-impl<I: Iterator> Iterator for TakeIter<I> {
+impl<I: Iterator> Iterator for Take<I> {
     type Item = I::Item;
     fn next(self: &Self) -> Option<I::Item> {
         if self.remaining <= 0 { return None; };
@@ -247,12 +247,12 @@ impl<I: Iterator> Iterator for TakeIter<I> {
 }
 
 /// `skip` 适配器：先丢弃 `to_skip` 个元素再产出。
-pub struct SkipIter<I> {
+pub struct Skip<I> {
     inner: I,
     to_skip: i32,
 }
 
-impl<I: Iterator> Iterator for SkipIter<I> {
+impl<I: Iterator> Iterator for Skip<I> {
     type Item = I::Item;
     fn next(self: &Self) -> Option<I::Item> {
         let done = false;
@@ -278,12 +278,12 @@ impl<I: Iterator> Iterator for SkipIter<I> {
 }
 
 /// `enumerate` 适配器：`Item = (i32, I::Item)`。
-pub struct EnumerateIter<I> {
+pub struct Enumerate<I> {
     inner: I,
     idx: i32,
 }
 
-impl<I: Iterator> Iterator for EnumerateIter<I> {
+impl<I: Iterator> Iterator for Enumerate<I> {
     type Item = (i32, I::Item);
     fn next(self: &Self) -> Option<(i32, I::Item)> {
         match self.inner.next() {
@@ -298,12 +298,12 @@ impl<I: Iterator> Iterator for EnumerateIter<I> {
 }
 
 /// `zip` 适配器：`Item = (I::Item, J::Item)`。
-pub struct ZipIter<I, J> {
+pub struct Zip<I, J> {
     inner: I,
     other: J,
 }
 
-impl<I: Iterator, J: Iterator> Iterator for ZipIter<I, J> {
+impl<I: Iterator, J: Iterator> Iterator for Zip<I, J> {
     type Item = (I::Item, J::Item);
     fn next(self: &Self) -> Option<(I::Item, J::Item)> {
         match self.inner.next() {
@@ -371,12 +371,12 @@ impl ToIter for RangeInclusive {
 }
 
 /// `Vec<T>` 的顺序迭代器（持有 Vec 句柄与游标，原地推进）。
-pub struct VecIter<T> {
+pub struct VecIntoIter<T> {
     vec: Vec<T>,
     idx: i32,
 }
 
-impl<T> Iterator for VecIter<T> {
+impl<T> Iterator for VecIntoIter<T> {
     type Item = T;
     fn next(self: &Self) -> Option<T> {
         match self.vec.get(self.idx) {
@@ -390,9 +390,9 @@ impl<T> Iterator for VecIter<T> {
 }
 
 impl<T> ToIter for Vec<T> {
-    type Iter = VecIter<T>;
-    fn to_iter(self: Self) -> VecIter<T> {
-        VecIter { vec: self, idx: 0 }
+    type Iter = VecIntoIter<T>;
+    fn to_iter(self: Self) -> VecIntoIter<T> {
+        VecIntoIter { vec: self, idx: 0 }
     }
 }
 
@@ -420,12 +420,12 @@ impl ToIter for String {
 }
 
 /// `List<T>` 的顺序迭代器（持有列表句柄与游标）。
-pub struct ListIter<T> {
+pub struct ListIntoIter<T> {
     xs: List<T>,
     idx: i32,
 }
 
-impl<T> Iterator for ListIter<T> {
+impl<T> Iterator for ListIntoIter<T> {
     type Item = T;
     fn next(self: &Self) -> Option<T> {
         if self.idx >= self.xs.len() { return None; };
@@ -436,8 +436,8 @@ impl<T> Iterator for ListIter<T> {
 }
 
 impl<T> ToIter for List<T> {
-    type Iter = ListIter<T>;
-    fn to_iter(self: Self) -> ListIter<T> {
-        ListIter { xs: self, idx: 0 }
+    type Iter = ListIntoIter<T>;
+    fn to_iter(self: Self) -> ListIntoIter<T> {
+        ListIntoIter { xs: self, idx: 0 }
     }
 }

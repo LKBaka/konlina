@@ -8,7 +8,7 @@
 //! 键类型需满足 `Eq + Hash`（复用 `std::hash` 的 `Hash` trait）。
 use std::hash::Hash;
 use std::hashmap::HashMap;
-use std::iter::{ToIter, VecIter};
+use std::iter::{ToIter, VecIntoIter};
 use std::option::Option;
 use std::vec::Vec;
 
@@ -151,8 +151,8 @@ impl<K: Eq + Hash, V> OrdMap<K, V> {
 }
 
 impl<K: Eq + Hash, V> ToIter for OrdMap<K, V> {
-    type Iter = VecIter<(K, V)>;
-    fn to_iter(self: Self) -> VecIter<(K, V)> {
+    type Iter = VecIntoIter<(K, V)>;
+    fn to_iter(self: Self) -> VecIntoIter<(K, V)> {
         self.entries().to_iter()
     }
 }

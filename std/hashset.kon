@@ -4,7 +4,7 @@
 //! `for x in set` 走 `ToIter`（顺序为内部哈希桶顺序，不保证稳定）。
 use std::hash::Hash;
 use std::hashmap::HashMap;
-use std::iter::{ToIter, VecIter};
+use std::iter::{ToIter, VecIntoIter};
 use std::option::Option;
 use std::vec::Vec;
 
@@ -60,8 +60,8 @@ impl<K: Eq + Hash> HashSet<K> {
 }
 
 impl<K: Eq + Hash> ToIter for HashSet<K> {
-    type Iter = VecIter<K>;
-    fn to_iter(self: Self) -> VecIter<K> {
+    type Iter = VecIntoIter<K>;
+    fn to_iter(self: Self) -> VecIntoIter<K> {
         self.keys().to_iter()
     }
 }
