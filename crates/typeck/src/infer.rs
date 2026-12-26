@@ -2520,6 +2520,21 @@ impl Inferencer {
                 }
                 Ok(self.fresh_ty())
             }
+            Ty::Tuple(elems) => {
+                let idx = name.parse::<usize>().map_err(|_| InferError::BadField {
+                    ty: Ty::Tuple(elems.clone()),
+                    field: name.to_string(),
+                    span,
+                })?;
+                match elems.get(idx) {
+                    Some(ty) => Ok(self.normalize_ty(ty)),
+                    None => Err(InferError::BadField {
+                        ty: Ty::Tuple(elems.clone()),
+                        field: name.to_string(),
+                        span,
+                    }),
+                }
+            }
             Ty::Ptr(inner, mutable) => {
                 match name {
                     "offset" => {

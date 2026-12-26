@@ -121,6 +121,28 @@ impl Parser {
         }
     }
 
+    /// 字段名：标识符，或元组下标（`.0`、`.1`）。
+    /// 注意 `t.0.1` 会被词法切成 `t` `.` `0.1`（Float），这里拆成两段下标。
+    fn parse_field_names(&mut self) -> PResult<Vec<String>> {
+        if self.check(TokenKind::Float) {
+            let lex = self.cur().lexeme.clone();
+            if let Some((a, b)) = lex.split_once('.') {
+                let ok = !a.is_empty()
+                    && !b.is_empty()
+                    && a.bytes().all(|c| c.is_ascii_digit())
+                    && b.bytes().all(|c| c.is_ascii_digit());
+                if ok {
+                    self.advance();
+                    return Ok(vec![a.to_string(), b.to_string()]);
+                }
+            }
+        }
+        if self.check(TokenKind::Int) {
+            return Ok(vec![self.advance().lexeme]);
+        }
+        Ok(vec![self.expect_ident()?])
+    }
+
     fn expect_ident(&mut self) -> PResult<String> {
         if self.check(TokenKind::Ident) {
             Ok(self.advance().lexeme)
@@ -1174,13 +1196,20 @@ impl Parser {
                 let span = Span::join(e.span, self.prev_span());
                 e = Expr { kind: ExprKind::Try(Box::new(e)), span };
             } else if self.eat(TokenKind::Dot) {
-                let name = self.expect_ident()?;
-                let span = Span::join(e.span, self.prev_span());
-                e = Expr { kind: ExprKind::Field { base: Box::new(e), name, safe: false }, span };
+                let names = self.parse_field_names()?;
+                for name in names {
+                    let span = Span::join(e.span, self.prev_span());
+                    e = Expr { kind: ExprKind::Field { base: Box::new(e), name, safe: false }, span };
+                }
             } else if self.eat(TokenKind::QuestionDot) {
-                let name = self.expect_ident()?;
-                let span = Span::join(e.span, self.prev_span());
-                e = Expr { kind: ExprKind::Field { base: Box::new(e), name, safe: true }, span };
+                let names = self.parse_field_names()?;
+                for (i, name) in names.into_iter().enumerate() {
+                    let span = Span::join(e.span, self.prev_span());
+                    e = Expr {
+                        kind: ExprKind::Field { base: Box::new(e), name, safe: i == 0 },
+                        span,
+                    };
+                }
             } else if self.eat(TokenKind::LParen) {
                 let args = self.parse_arg_list()?;
                 let span = Span::join(e.span, self.prev_span());

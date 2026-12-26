@@ -455,3 +455,24 @@ fn coalesce_operator_is_right_associative() {
         other => panic!("expected coalesce, got {:?}", other),
     }
 }
+
+#[test]
+fn parses_tuple_index_field_access() {
+    let f = first_fn("fn f(t: (i32, i32), p: ((i32, i32), bool)) -> i32 { t.0 + p.0.1 }");
+    let Stmt::Expr { expr, .. } = &f.body.stmts[0] else { panic!("expected expr stmt") };
+    let ExprKind::Binary { op: BinOp::Add, lhs, rhs } = &expr.kind else {
+        panic!("expected add, got {:?}", expr.kind)
+    };
+    assert!(matches!(lhs.kind, ExprKind::Field { ref name, .. } if name == "0"));
+    match &rhs.kind {
+        ExprKind::Field { base, name, .. } => {
+            assert_eq!(name, "1");
+            assert!(matches!(base.kind, ExprKind::Field { ref name, .. } if name == "0"));
+        }
+        other => panic!("expected nested tuple field, got {:?}", other),
+    }
+    // 非数字的 `.name` 仍按字段解析
+    let g = first_fn("fn g(s: S) -> i32 { s.x }");
+    let Stmt::Expr { expr, .. } = &g.body.stmts[0] else { panic!("expected expr stmt") };
+    assert!(matches!(expr.kind, ExprKind::Field { ref name, .. } if name == "x"));
+}

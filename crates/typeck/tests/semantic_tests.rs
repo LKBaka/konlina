@@ -970,3 +970,15 @@ fn cast_literals_in_small_int_range_and_coalesce_right_assoc() {
     let msg = check_err("fn f(a: Option<i32>, b: i32, c: i32) -> i32 { a ?? b ?? c }");
     assert!(msg.contains("Option") || msg.contains("??"), "{}", msg);
 }
+
+#[test]
+fn tuple_field_access_typechecks_and_rejects_out_of_range() {
+    checked_ok(
+        "struct P { x: i32 }\n\
+         fn f(p: &(i32, P), q: ((i32, i32), bool)) -> i32 { p.0 + p.1.x + q.0.1 }",
+    );
+    let msg = check_err("fn f(t: (i32, i32)) -> i32 { t.5 }");
+    assert!(msg.contains("no field `5`") || msg.contains("超出范围"), "{}", msg);
+    let msg = check_err("fn f(t: (i32, i32)) -> i32 { t.x }");
+    assert!(msg.contains("no field `x`") || msg.contains("元组"), "{}", msg);
+}

@@ -2517,3 +2517,74 @@ fn main() -> i32 {
     assert_eq!(out, "3\n14\n10\n9\n7\n44\n-56\n65535\n");
     assert_eq!(code, 0);
 }
+
+#[test]
+fn tuple_field_access_and_vec_of_fn_values() {
+    let src = r#"
+use std::vec::Vec;
+use std::gc::collect;
+
+struct Holder { id: i32, pair: (i32, (i32, i32)) }
+
+fn add1(x: i32) -> i32 { x + 1 }
+fn mul2(x: i32) -> i32 { x * 2 }
+fn sum_pair(p: &(i32, i32)) -> i32 { p.0 + p.1 }
+
+fn main() -> i32 {
+    let t = (10, 20, 30);
+    print(t.0); print(" "); print(t.2); print("\n");
+
+    let mut p = (1, (2, 3));
+    print(p.1.0); print(" "); print(p.1.1); print("\n");
+    p.0 = 99;
+    p.1.1 = 77;
+    print(p.0); print(" "); print(p.1.1); print("\n");
+
+    let pair = (add1, 5);
+    print(pair.0(pair.1)); print("\n");
+
+    let s = (4, 5);
+    print(sum_pair(&s)); print("\n");
+
+    let mut h = Holder { id: 1, pair: (10, (20, 30)) };
+    h.pair.1.0 = 25;
+    print(h.pair.1.0); print("\n");
+
+    let n = 100;
+    let fs: Vec<fn(i32) -> i32> = Vec::new();
+    let i = 0;
+    while i < 20 {
+        let k = i;
+        fs.push(|x: i32| x + k + n);
+        i = i + 1;
+    }
+    fs.push(add1);
+    fs.push(mul2);
+    let junk: Vec<String> = Vec::new();
+    let j = 0;
+    while j < 200 {
+        junk.push("garbage");
+        j = j + 1;
+    }
+    collect();
+    print(fs.len()); print("\n");
+    let mut total = 0;
+    let idx = 0;
+    while idx < 20 {
+        match fs.get(idx) { Some(f) => { total = total + f(1); }, None => { total = total - 1; } }
+        idx = idx + 1;
+    }
+    print(total); print("\n");
+    match fs.get(20) { Some(f) => print(f(10)), None => print(-1) }; print("\n");
+    match fs.get(21) { Some(f) => print(f(10)), None => print(-1) }; print("\n");
+    let r = fs.remove(20);
+    match r { Some(f) => print(f(5)), None => print(-1) }; print("\n");
+    let popped = fs.pop();
+    match popped { Some(f) => print(f(6)), None => print(-1) }; print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("tuple_fnvec", src);
+    assert_eq!(out, "10 30\n2 3\n99 77\n6\n9\n25\n22\n2210\n11\n20\n6\n12\n");
+    assert_eq!(code, 0);
+}

@@ -178,7 +178,7 @@ impl<'a> ModuleCtx<'a> {
                     span,
                 )),
             },
-            Ty::Ptr(..) => Ok(8),
+            Ty::Ptr(..) | Ty::Fun(..) => Ok(8),
             other => {
                 let m = self.mir_ty(other, span)?;
                 if is_composite_mir(m) {
@@ -215,6 +215,7 @@ impl<'a> ModuleCtx<'a> {
                 )),
             },
             Ty::Ptr(..) => Ok((MirTy::I64, 8, false)),
+            Ty::Fun(..) => Ok((MirTy::Fn, 8, false)),
             other => {
                 let m = self.mir_ty(other, span)?;
                 if is_composite_mir(m) {
@@ -246,6 +247,7 @@ impl<'a> ModuleCtx<'a> {
                 )),
             },
             Ty::Ptr(..) => Ok((MirTy::I64, 8)),
+            Ty::Fun(..) => Ok((MirTy::Fn, 8)),
             other => {
                 let m = self.mir_ty(other, span)?;
                 if is_composite_mir(m) {
@@ -849,6 +851,20 @@ impl<'a> ModuleCtx<'a> {
         let fty = self.resolve_htype(&decl.fields[idx].1, &vars);
         Ok((idx, fty))
     }
+
+    /// 元组字段下标解析：`t.0` 的字段名是数字，越界/非数字报错。
+    fn tuple_field(&self, elems: &[Ty], name: &str, span: Span) -> MResult<(usize, Ty)> {
+        let idx = name
+            .parse::<usize>()
+            .map_err(|_| err(format!("元组没有字段 `{}`", name), span))?;
+        let fty = elems.get(idx).cloned().ok_or_else(|| {
+            err(
+                format!("元组索引 `{}` 超出范围（元组有 {} 个元素）", idx, elems.len()),
+                span,
+            )
+        })?;
+        Ok((idx, fty))
+    }
 }
 
 /// 把整个程序降级为 MIR：非泛型函数全部生成，泛型函数在调用点按具体类型单态化生成。
@@ -1408,6 +1424,7 @@ impl<'a> FnLower<'a> {
                     Ty::App(struct_name, args) if self.ctx.structs.contains_key(struct_name) => {
                         self.ctx.struct_field(struct_name, name, args, span)?
                     }
+                    Ty::Tuple(elems) => self.ctx.tuple_field(elems, name, span)?,
                     _ => {
                         return Err(err(
                             format!(
@@ -1993,6 +2010,7 @@ impl<'a> FnLower<'a> {
                     Ty::App(struct_name, args) if self.ctx.structs.contains_key(struct_name) => {
                         self.ctx.struct_field(struct_name, name, args, span)?
                     }
+                    Ty::Tuple(elems) => self.ctx.tuple_field(elems, name, span)?,
                     _ => {
                         return Err(err(
                             format!(
@@ -2290,6 +2308,7 @@ impl<'a> FnLower<'a> {
                     .structs
                     .get(struct_name)
                     .map_or(false, |d| d.fields.iter().any(|(n, _)| n == name)),
+                Ty::Tuple(_) => name.parse::<usize>().is_ok(),
                 _ => false,
             };
             if is_field && matches!(strip_refs_ty(&self.expr_ty(callee)?), Ty::Fun(..)) {

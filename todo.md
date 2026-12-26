@@ -520,3 +520,14 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
   - `Vec<fn(..)>`：`mir_ty` 对 `Ty::Fun` 返回 `MirTy::Fn`，但指针算术只支持标量/指针/堆对象，`Vec::with_capacity` 的 `offset(1)` 报「指针算术暂不支持指向类型 Fun」。
   - 浮点 `%`：codegen 报「浮点数不支持运算 Rem」（未实现 fmod，也无诊断前置拦截）。
   - `5000000000 as u8` 仍报超出 u8 范围（>i32 字面量按目标定型后范围检查触发）。
+
+
+## 2026-12-26 续：元组字段访问 `t.0` + `Vec<fn(..)>`
+
+- **元组字段访问（三层补齐）**：
+  - parser（`crates/syntax/src/parser.rs`）：新增 `parse_field_names()`，`.`/`?.` 后接受标识符或整数下标（`TokenKind::Int`）；`t.0.1` 被词法切成 `t` `.` `0.1`（Float），拆成两段下标 `["0","1"]` 依次构造嵌套 `Field`。
+  - typeck（`crates/typeck/src/infer.rs::lookup_field`）：新增 `Ty::Tuple(elems)` 分支，数字字段名按 `usize` 下标取元素并 `normalize_ty`；非数字或越界返回 `InferError::BadField`（调用方显示 `no field ... on Tuple(...)`）。
+  - MIR（`crates/mir/src/lower.rs`）：`ModuleCtx::tuple_field` 统一解析下标与越界错误；`HirExprKind::Field` 读、`field_chain` 写（含 `t.0 = x`、嵌套 `p.1.1 = x`、结构体内元组 `h.pair.1.0 = x`）、`lower_call` 的 `is_field` 判定（支持 `pair.0(args)` 调用元组里的函数值）均支持 `Ty::Tuple`，字段偏移与结构体一致 `16 + idx * 8`。
+- **`Vec<fn(..)>`（`crates/mir/src/lower.rs`）**：`ptr_elem_size`/`ptr_load_info`/`ptr_store_info` 增加 `Ty::Fun(..)`：步长 8、加载/写入机器类型 `MirTy::Fn`（`cl_ty` 映射 I64，函数值本身是闭包环境指针，GC 保守扫描安全）。
+- **测试**：parser `parses_tuple_index_field_access`；semantic `tuple_field_access_typechecks_and_rejects_out_of_range`；e2e `tuple_field_access_and_vec_of_fn_values`（元组读写/嵌套/引用/结构体嵌套/函数值字段调用；`Vec<fn(i32)->i32>` 含捕获闭包、push/grow/get/remove/pop 与 GC 后调用）。全量 178 项通过。
+- **仍未修（次要）**：浮点 `%`（codegen 报「浮点数不支持运算 Rem」）；`5000000000 as u8` 仍报超出 u8 范围。

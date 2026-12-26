@@ -216,3 +216,12 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 - `crates/mir/src/lower.rs`：新增 `truncate_small_int`，`Cast` 同 MirTy（I32）分支与异 MirTy 转换后均做 u8/i8/u16/i16 截断+符号扩展（修复 `300 as u8`）。
 - 测试：parser `coalesce_operator_is_right_associative`、semantic 2 项、e2e `bugfixes_recursive_enum_while_let_coalesce_and_small_int_casts`；全量 175 项通过。
 - 已知未修：`t.0` 元组字段访问（parser/typeck/MIR 三层均缺）、`Vec<fn(..)>`（`MirTy::Fn` 不支持指针算术）、浮点 `%`（codegen 无 fmod）。
+
+
+## 2026-12-26 续：元组字段 `t.0` + `Vec<fn(..)>`
+
+- `crates/syntax/src/parser.rs`：`parse_field_names()` 支持 `.`/`?.` 后整数下标与 Float `0.1` 拆分为两段下标；`parse_postfix` 构造嵌套 `Field`。
+- `crates/typeck/src/infer.rs::lookup_field`：新增 `Ty::Tuple(elems)` 分支，数字下标取元素，非数字/越界报 `BadField`。
+- `crates/mir/src/lower.rs`：新增 `ModuleCtx::tuple_field`；`Field` 读、`field_chain` 写、`lower_call` 的 `is_field` 判定均支持 `Ty::Tuple`（偏移 `16 + idx*8`）。
+- `crates/mir/src/lower.rs`：`ptr_elem_size`/`ptr_load_info`/`ptr_store_info` 支持 `Ty::Fun`（步长 8，`MirTy::Fn`）。
+- 测试：parser 1、semantic 1、e2e 1；全量 178 项通过。
