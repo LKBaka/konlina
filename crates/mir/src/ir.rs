@@ -12,10 +12,18 @@ pub type BlockId = u32;
 pub type LocalId = u32;
 
 /// 后端支持的类型。复合类型在机器层统一表示为 GC 对象指针（`I64`）。
+/// 小整数（I8/I16/U8/U16）与 I32/U32 在机器层都占 32 位槽（`I32`），
+/// 但保留独立的类型标记以决定符号扩展、无符号除法/比较与打印方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MirTy {
+    I8,
+    I16,
     I32,
     I64,
+    U8,
+    U16,
+    U32,
+    U64,
     F64,
     Bool,
     Char,

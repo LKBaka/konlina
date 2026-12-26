@@ -455,7 +455,7 @@ fn main() -> i32 {
     assert!(
         stmts.iter().any(|s| matches!(
             s,
-            MirStmt::PtrSet { size: 1, ty: MirTy::I32, .. }
+            MirStmt::PtrSet { size: 1, ty: MirTy::U8, .. }
         )),
         "*p = ... as u8 应按 1 字节写入"
     );
@@ -483,4 +483,72 @@ fn with_std(mut program: konlina_syntax::ast::Program) -> konlina_syntax::ast::P
         program.items.push(std_item);
     }
     program
+}
+
+#[test]
+fn unsigned_types_are_tracked_in_mir() {
+    let src = r#"
+fn widen(x: u32) -> i64 { x as i64 }
+fn narrow(x: i32) -> u8 { x as u8 }
+fn cmp(a: u32, b: u32) -> bool { a < b }
+fn div(a: u32, b: u32) -> u32 { a / b }
+fn small(a: u8, b: u8) -> u8 { a + b }
+"#;
+    let m = mir(src).unwrap();
+    let find = |name: &str| m.functions.iter().find(|f| f.name == name).unwrap();
+
+    let widen = find("widen");
+    assert_eq!(widen.locals[widen.params[0] as usize].ty, MirTy::U32);
+    assert!(
+        widen.blocks.iter().flat_map(|b| b.stmts.iter()).any(|s| matches!(
+            s,
+            MirStmt::Assign {
+                value: MirRvalue::Cast { from: MirTy::U32, to: MirTy::I64, .. },
+                ..
+            }
+        )),
+        "u32 -> i64 应生成 Cast(U32, I64)"
+    );
+
+    let narrow = find("narrow");
+    assert!(
+        narrow.blocks.iter().flat_map(|b| b.stmts.iter()).any(|s| matches!(
+            s,
+            MirStmt::Assign {
+                value: MirRvalue::Cast { from: MirTy::I32, to: MirTy::U8, .. },
+                ..
+            }
+        )),
+        "i32 -> u8 应生成 Cast(I32, U8)"
+    );
+
+    let cmp = find("cmp");
+    assert!(cmp.blocks.iter().flat_map(|b| b.stmts.iter()).any(|s| matches!(
+        s,
+        MirStmt::Assign {
+            value: MirRvalue::Binary { op: MirBinOp::Lt, ty: MirTy::U32, .. },
+            ..
+        }
+    )));
+    assert_eq!(cmp.ret, MirTy::Bool);
+
+    let div = find("div");
+    assert!(div.blocks.iter().flat_map(|b| b.stmts.iter()).any(|s| matches!(
+        s,
+        MirStmt::Assign {
+            value: MirRvalue::Binary { op: MirBinOp::Div, ty: MirTy::U32, .. },
+            ..
+        }
+    )));
+    assert_eq!(div.ret, MirTy::U32);
+
+    let small = find("small");
+    assert_eq!(small.locals[small.params[0] as usize].ty, MirTy::U8);
+    assert!(small.blocks.iter().flat_map(|b| b.stmts.iter()).any(|s| matches!(
+        s,
+        MirStmt::Assign {
+            value: MirRvalue::Binary { op: MirBinOp::Add, ty: MirTy::U8, .. },
+            ..
+        }
+    )));
 }

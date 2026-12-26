@@ -234,3 +234,12 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 - `crates/typeck/src/infer.rs` Cast 分支：超出 i32 的整数字面量（含一元负）按 `i64` 定型后 `as` 截断，修 `5000000000 as u8` 误报范围。
 - 测试：semantic 1、e2e 1；全量 180 项通过。
 - 已知未修：`(3000000000 as u32) as i64` 仍按有符号扩展得 `-1294967296`（u32 在 MIR 即 I32，宽化统一 sextend）。
+
+
+## 2026-12-26 续：`MirTy` 无符号类型（I8/I16/U8/U16/U32/U64）
+
+- `crates/mir/src/ir.rs`：`MirTy` 增加 `I8/I16/U8/U16/U32/U64`。
+- `crates/mir/src/lower.rs`：`con_mir_ty`/`ptr_load_info`/`ptr_store_info` 按真实类型映射；删除 `truncate_small_int`，`as` 统一走 `MirRvalue::Cast`（新增 `is_scalar_mir`）；`lower_print` 增加 u32/u64 分支。
+- `crates/codegen/src/lib.rs`：`cl_ty` 覆盖新类型；`binary` 无符号用 udiv/urem/无符号 icmp，小整数结果规范化；`cast` 按符号性 uextend/sextend、规范化窄化目标、f64 用 fcvt_from_uint/uint_sat；新增 `normalize_int`；注册 print_u32/u64。
+- `crates/runtime/src/lib.rs`：新增 `konlina_rt_print_u32/u64`。
+- 测试：MIR `unsigned_types_are_tracked_in_mir`、e2e `unsigned_integer_semantics`，更新 1 处旧断言；全量 182 项通过。

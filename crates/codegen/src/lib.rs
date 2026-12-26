@@ -57,6 +57,8 @@ fn me(e: cranelift_module::ModuleError) -> CodegenError {
 const RUNTIME_FNS: &[(&str, &[MirTy], MirTy)] = &[
     ("konlina_rt_print_i32", &[MirTy::I32], MirTy::Unit),
     ("konlina_rt_print_i64", &[MirTy::I64], MirTy::Unit),
+    ("konlina_rt_print_u32", &[MirTy::U32], MirTy::Unit),
+    ("konlina_rt_print_u64", &[MirTy::U64], MirTy::Unit),
     ("konlina_rt_print_f64", &[MirTy::F64], MirTy::Unit),
     ("konlina_rt_print_bool", &[MirTy::Bool], MirTy::Unit),
     ("konlina_rt_print_char", &[MirTy::Char], MirTy::Unit),
@@ -72,17 +74,25 @@ const RUNTIME_FNS: &[(&str, &[MirTy], MirTy)] = &[
 
 fn cl_ty(t: MirTy) -> Option<Type> {
     match t {
-        MirTy::I32 => Some(types::I32),
-        MirTy::I64 => Some(types::I64),
+        MirTy::I8 | MirTy::I16 | MirTy::I32 | MirTy::U8 | MirTy::U16 | MirTy::U32
+        | MirTy::Char => Some(types::I32),
+        MirTy::I64 | MirTy::U64 => Some(types::I64),
         MirTy::F64 => Some(types::F64),
         MirTy::Bool => Some(types::I8),
-        MirTy::Char => Some(types::I32),
         MirTy::Unit => None,
         // 堆对象统一为指针
         MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum | MirTy::Tuple | MirTy::Fn => {
             Some(types::I64)
         }
     }
+}
+
+/// 是否为无符号整数类（含 char / bool；bool 的 0/1 视为无符号）。
+fn is_unsigned_int(t: MirTy) -> bool {
+    matches!(
+        t,
+        MirTy::U8 | MirTy::U16 | MirTy::U32 | MirTy::U64 | MirTy::Char | MirTy::Bool
+    )
 }
 
 fn link_name(name: &str) -> String {
@@ -437,7 +447,7 @@ impl<'a> BodyGen<'a> {
     fn const_value(&mut self, c: &MirConst, expected: MirTy) -> Value {
         match c {
             MirConst::Int(v) => match expected {
-                MirTy::I64 => self.b.ins().iconst(types::I64, *v),
+                MirTy::I64 | MirTy::U64 => self.b.ins().iconst(types::I64, *v),
                 MirTy::F64 => self.b.ins().f64const(*v as f64),
                 // 负的 i32 常量必须按 u32 位模式零扩展后传入（Cranelift 校验 i32
                 // iconst 的立即数须落在 u32 范围，符号扩展的负值会被判越界）。
@@ -750,14 +760,50 @@ impl<'a> BodyGen<'a> {
         Err(CodegenError::new("指针读取结果的机器类型不匹配"))
     }
 
+    /// 小整数按目标语义宽度规范化：u8/u16 清零高位；i8/i16 符号扩展回 I32。
+    fn normalize_int(&mut self, ty: MirTy, v: Value) -> Value {
+        match ty {
+            MirTy::U8 => {
+                let m = self.b.ins().iconst(types::I32, 0xff);
+                self.b.ins().band(v, m)
+            }
+            MirTy::U16 => {
+                let m = self.b.ins().iconst(types::I32, 0xffff);
+                self.b.ins().band(v, m)
+            }
+            MirTy::I8 => {
+                let t = self.b.ins().ireduce(types::I8, v);
+                self.b.ins().sextend(types::I32, t)
+            }
+            MirTy::I16 => {
+                let t = self.b.ins().ireduce(types::I16, v);
+                self.b.ins().sextend(types::I32, t)
+            }
+            _ => v,
+        }
+    }
+
     /// 标量 `as` 转换：整数/浮点（含 bool/char 的整数表示）。
+    /// 整数间转换按源/目标符号性选择符号扩展或零扩展，并在窄化/小整数目标上做规范化。
     fn cast(&mut self, from: MirTy, to: MirTy, operand: &MirOperand) -> CResult<Value> {
         let v = self.value(operand, from);
         if from == to {
             return Ok(v);
         }
         let int_like = |m: MirTy| {
-            matches!(m, MirTy::I32 | MirTy::I64 | MirTy::Bool | MirTy::Char)
+            matches!(
+                m,
+                MirTy::I8
+                    | MirTy::I16
+                    | MirTy::I32
+                    | MirTy::I64
+                    | MirTy::U8
+                    | MirTy::U16
+                    | MirTy::U32
+                    | MirTy::U64
+                    | MirTy::Bool
+                    | MirTy::Char
+            )
         };
         let Some(src_ty) = cl_ty(from) else {
             return Err(CodegenError::new(format!("无法转换 Unit 类型: {:?}", from)));
@@ -767,20 +813,31 @@ impl<'a> BodyGen<'a> {
         };
         if int_like(to) {
             if from == MirTy::F64 {
-                if dst_ty == types::I8 {
-                    let t = self.b.ins().fcvt_to_sint_sat(types::I32, v);
-                    return Ok(self.b.ins().ireduce(types::I8, t));
-                }
-                return Ok(self.b.ins().fcvt_to_sint_sat(dst_ty, v));
+                let wide = if dst_ty == types::I8 { types::I32 } else { dst_ty };
+                let r = if is_unsigned_int(to) {
+                    self.b.ins().fcvt_to_uint_sat(wide, v)
+                } else {
+                    self.b.ins().fcvt_to_sint_sat(wide, v)
+                };
+                let r = if dst_ty == types::I8 {
+                    self.b.ins().ireduce(types::I8, r)
+                } else {
+                    r
+                };
+                return Ok(self.normalize_int(to, r));
             }
             if int_like(from) {
-                if src_ty == dst_ty {
-                    return Ok(v);
+                let mut x = v;
+                if src_ty.bits() > dst_ty.bits() {
+                    x = self.b.ins().ireduce(dst_ty, x);
+                } else if src_ty.bits() < dst_ty.bits() {
+                    x = if is_unsigned_int(from) {
+                        self.b.ins().uextend(dst_ty, x)
+                    } else {
+                        self.b.ins().sextend(dst_ty, x)
+                    };
                 }
-                if src_ty.bits() < dst_ty.bits() {
-                    return Ok(self.b.ins().sextend(dst_ty, v));
-                }
-                return Ok(self.b.ins().ireduce(dst_ty, v));
+                return Ok(self.normalize_int(to, x));
             }
         } else if to == MirTy::F64 {
             if from == MirTy::F64 {
@@ -788,11 +845,19 @@ impl<'a> BodyGen<'a> {
             }
             if int_like(from) {
                 let iv = if src_ty.bits() < 32 {
-                    self.b.ins().sextend(types::I32, v)
+                    if is_unsigned_int(from) {
+                        self.b.ins().uextend(types::I32, v)
+                    } else {
+                        self.b.ins().sextend(types::I32, v)
+                    }
                 } else {
                     v
                 };
-                return Ok(self.b.ins().fcvt_from_sint(types::F64, iv));
+                return Ok(if is_unsigned_int(from) {
+                    self.b.ins().fcvt_from_uint(types::F64, iv)
+                } else {
+                    self.b.ins().fcvt_from_sint(types::F64, iv)
+                });
             }
         }
         Err(CodegenError::new(format!(
@@ -827,7 +892,10 @@ impl<'a> BodyGen<'a> {
         match op {
             MirUnOp::Neg => match cl_ty(ty) {
                 Some(types::F64) => Ok(self.b.ins().fneg(v)),
-                Some(t) if t.is_int() => Ok(self.b.ins().ineg(v)),
+                Some(t) if t.is_int() => {
+                    let r = self.b.ins().ineg(v);
+                    Ok(self.normalize_int(ty, r))
+                }
                 _ => Err(CodegenError::new(format!("无法对 {:?} 取负", ty))),
             },
             MirUnOp::Not => {
@@ -866,32 +934,53 @@ impl<'a> BodyGen<'a> {
                 }
                 _ => Err(CodegenError::new(format!("浮点数不支持运算 {:?}", op))),
             },
-            MirTy::I32 | MirTy::I64 | MirTy::Char | MirTy::Bool | MirTy::Fn => match op {
-                Add => Ok(self.b.ins().iadd(l, r)),
-                Sub => Ok(self.b.ins().isub(l, r)),
-                Mul => Ok(self.b.ins().imul(l, r)),
-                Div => Ok(self.b.ins().sdiv(l, r)),
-                Rem => Ok(self.b.ins().srem(l, r)),
-                BitAnd => Ok(self.b.ins().band(l, r)),
-                BitOr => Ok(self.b.ins().bor(l, r)),
-                Eq | Ne | Lt | Le | Gt | Ge => {
-                    let unsigned = ty == MirTy::Char;
-                    let cc = match (op, unsigned) {
-                        (Eq, _) => IntCC::Equal,
-                        (Ne, _) => IntCC::NotEqual,
-                        (Lt, false) => IntCC::SignedLessThan,
-                        (Lt, true) => IntCC::UnsignedLessThan,
-                        (Le, false) => IntCC::SignedLessThanOrEqual,
-                        (Le, true) => IntCC::UnsignedLessThanOrEqual,
-                        (Gt, false) => IntCC::SignedGreaterThan,
-                        (Gt, true) => IntCC::UnsignedGreaterThan,
-                        (Ge, false) => IntCC::SignedGreaterThanOrEqual,
-                        (Ge, true) => IntCC::UnsignedGreaterThanOrEqual,
-                        _ => unreachable!(),
-                    };
-                    Ok(self.b.ins().icmp(cc, l, r))
+            MirTy::I8 | MirTy::I16 | MirTy::I32 | MirTy::I64 | MirTy::U8 | MirTy::U16
+            | MirTy::U32 | MirTy::U64 | MirTy::Char | MirTy::Bool | MirTy::Fn => {
+                let unsigned = is_unsigned_int(ty);
+                let cmp = matches!(op, Eq | Ne | Lt | Le | Gt | Ge);
+                let res = match op {
+                    Add => self.b.ins().iadd(l, r),
+                    Sub => self.b.ins().isub(l, r),
+                    Mul => self.b.ins().imul(l, r),
+                    Div => {
+                        if unsigned {
+                            self.b.ins().udiv(l, r)
+                        } else {
+                            self.b.ins().sdiv(l, r)
+                        }
+                    }
+                    Rem => {
+                        if unsigned {
+                            self.b.ins().urem(l, r)
+                        } else {
+                            self.b.ins().srem(l, r)
+                        }
+                    }
+                    BitAnd => self.b.ins().band(l, r),
+                    BitOr => self.b.ins().bor(l, r),
+                    Eq | Ne | Lt | Le | Gt | Ge => {
+                        let cc = match (op, unsigned) {
+                            (Eq, _) => IntCC::Equal,
+                            (Ne, _) => IntCC::NotEqual,
+                            (Lt, false) => IntCC::SignedLessThan,
+                            (Lt, true) => IntCC::UnsignedLessThan,
+                            (Le, false) => IntCC::SignedLessThanOrEqual,
+                            (Le, true) => IntCC::UnsignedLessThanOrEqual,
+                            (Gt, false) => IntCC::SignedGreaterThan,
+                            (Gt, true) => IntCC::UnsignedGreaterThan,
+                            (Ge, false) => IntCC::SignedGreaterThanOrEqual,
+                            (Ge, true) => IntCC::UnsignedGreaterThanOrEqual,
+                            _ => unreachable!(),
+                        };
+                        self.b.ins().icmp(cc, l, r)
+                    }
+                };
+                if cmp {
+                    Ok(res)
+                } else {
+                    Ok(self.normalize_int(ty, res))
                 }
-            },
+            }
             MirTy::Unit => Err(CodegenError::new("Unit 不支持二元运算")),
             MirTy::Str | MirTy::List | MirTy::Struct | MirTy::Enum | MirTy::Tuple => {
                 Err(CodegenError::new("复合类型应通过运行时调用完成二元运算"))

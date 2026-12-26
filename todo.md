@@ -539,3 +539,20 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - **`5000000000 as u8` 范围误报（`crates/typeck/src/infer.rs` Cast 分支）**：超出 i32 范围的整数字面量（含 `-5000000000` 这类一元取负形态）统一先按 `i64` 定型，再由 `as` 截断/转换；不再按目标类型定型，避免 `as u8` 时字面量被要求落在 u8 范围。范围内字面量（`200 as i8`、`-1 as u16`）仍按默认 i32 定型后截断。
 - **测试**：semantic `float_remainder_and_large_int_literal_casts_typecheck`；e2e `float_remainder_and_large_int_literal_casts`（`7.5 % 2.0 = 1.5`、`-7.5 % 2.0 = -1.5`、`7.5 % -2.0 = 1.5`、`7.0 % 2.5 = 2`、`1.0 % 3.0 = 1`；`5000000000 as u8 = 0`、`5000000001 as u8 = 1`、`4294967361 as u8 = 65`、`as i64/i32/u32/f64`、`-5000000000 as i64`）。全量 180 项通过。
 - **已知未修（记录）**：无符号 32 位宽化到 i64 仍走有符号扩展（`(3000000000 as u32) as i64` 得 `-1294967296`），根因是 MIR 把 u8/u16/u32 统一映射为 `MirTy::I32`、codegen 宽化统一 `sextend`，需要 MIR/codegen 跟踪无符号性才能修。
+
+
+## 2026-12-26 续：`MirTy` 增加无符号类型（I8/I16/U8/U16/U32/U64）
+
+- **`crates/mir/src/ir.rs`**：`MirTy` 新增 `I8/I16/U8/U16/U32/U64`（小整数与 I32/U32 机器层仍占 32 位槽，保留独立类型标记决定符号性）。
+- **`crates/mir/src/lower.rs`**：
+  - `con_mir_ty` 按真实类型映射（i8→I8、u8→U8、u16→U16、u32→U32、u64→U64 等）；`ptr_load_info`/`ptr_store_info` 返回对应无符号/有符号 `MirTy`（`*p` 解引用 u8 现在得到 U8，u32 指针为 U32）。
+  - 删除 `truncate_small_int` 掩码补丁：`as` 转换在 `from_mir != to_mir` 时统一生成 `MirRvalue::Cast`，小整数截断/符号扩展与无符号宽化全部交给 codegen 按 `MirTy` 处理；新增 `is_scalar_mir` 替换原标量白名单。
+  - `lower_print`：U8/U16/U32 走 `konlina_rt_print_u32`、U64 走 `konlina_rt_print_u64`。
+- **`crates/codegen/src/lib.rs`**：
+  - `cl_ty`：I8/I16/U8/U16/I32/U32/Char→I32、I64/U64→I64；新增 `is_unsigned_int`。
+  - `binary`：无符号类型（U8/U16/U32/U64/Char）用 `udiv`/`urem`/无符号 `icmp`；小整数算术/一元取负结果按目标宽度规范化（u8/u16 掩码清零、i8/i16 符号扩展），`Char` 特判移除。
+  - `cast`：按源符号性选择 `uextend`/`sextend`，窄化 `ireduce` 后按目标宽度规范化（`300 as u8=44`、`200 as i8=-56`）；转 `f64` 无符号用 `fcvt_from_uint`，浮点转整数无符号用 `fcvt_to_uint_sat`。
+  - 新增 `normalize_int`；`RUNTIME_FNS` 注册 `konlina_rt_print_u32/u64`。
+- **`crates/runtime/src/lib.rs`**：新增 `konlina_rt_print_u32` / `konlina_rt_print_u64`。
+- **修复的旧限制**：`(3000000000 as u32) as i64` 现为 `3000000000`（此前 `-1294967296`）；`u32` 除法/取余/比较/打印/`as f64` 全部按无符号语义；`(0 as u32) - (1 as u32)` 打印 `4294967295`；`(0 as u64) - (1 as u64)` 打印 `18446744073709551615`；u8/i8 算术溢出按位宽回绕（`200u8+100u8=44`、`100i8+100i8=-56`）。
+- **测试**：MIR `unsigned_types_are_tracked_in_mir`（Cast/Binary 的 MirTy 标记）；e2e `unsigned_integer_semantics`；原 `lowers_raw_pointer_alloc_deref_store_and_offset` 断言 `PtrSet.ty` 由 `I32` 改为 `U8`。全量 182 项通过。

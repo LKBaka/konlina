@@ -2618,3 +2618,37 @@ fn main() -> i32 {
     );
     assert_eq!(code, 0);
 }
+
+#[test]
+fn unsigned_integer_semantics() {
+    let src = r#"
+fn main() -> i32 {
+    print((3000000000 as u32) as i64); print("\n");
+    print((3000000000 as u32) / (2 as u32)); print("\n");
+    print((3000000000 as u32) > (1000000000 as u32)); print("\n");
+    print(3000000000 as u32); print("\n");
+    print((3000000000 as u32) as f64); print("\n");
+    print((3000000000 as u32) as i32); print("\n");
+    print((-1 as u32) as i64); print("\n");
+    print(((200 as u8) + (100 as u8)) as i32); print("\n");
+    print(((100 as i8) + (100 as i8)) as i32); print("\n");
+    print((0 as u32) - (1 as u32)); print("\n");
+    print(((7 as u32) / (2 as u32)) as i32); print("\n");
+    print(((7 as u32) % (2 as u32)) as i32); print("\n");
+    print((7 as i32) / (2 as i32)); print("\n");
+    print((-7 as i32) / (2 as i32)); print("\n");
+    print(((200 as u8) as i64)); print("\n");
+    print(((200 as i8) as i64)); print("\n");
+    print((5000000000 as u8) as i32); print("\n");
+    print(255 as u8); print("\n");
+    print((0 as u64) - (1 as u64)); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("unsigned_sem", src);
+    assert_eq!(
+        out,
+        "3000000000\n1500000000\ntrue\n3000000000\n3000000000\n-1294967296\n4294967295\n44\n-56\n4294967295\n3\n1\n3\n-3\n200\n-56\n0\n255\n18446744073709551615\n"
+    );
+    assert_eq!(code, 0);
+}

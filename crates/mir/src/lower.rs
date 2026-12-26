@@ -162,6 +162,24 @@ fn is_composite_mir(m: MirTy) -> bool {
     )
 }
 
+/// 标量类型（可作为 `as` 转换的操作数/目标）。
+fn is_scalar_mir(m: MirTy) -> bool {
+    matches!(
+        m,
+        MirTy::I8
+            | MirTy::I16
+            | MirTy::I32
+            | MirTy::I64
+            | MirTy::U8
+            | MirTy::U16
+            | MirTy::U32
+            | MirTy::U64
+            | MirTy::F64
+            | MirTy::Bool
+            | MirTy::Char
+    )
+}
+
 /// 指针指向类型的字节宽度（用于 offset 的元素步长）。
 /// 标量按宽度；指针与堆复合类型（String/struct/enum/List/元组）在机器层都是一个 8 字节槽。
 impl<'a> ModuleCtx<'a> {
@@ -197,16 +215,16 @@ impl<'a> ModuleCtx<'a> {
     fn ptr_load_info(&self, ty: &Ty, span: Span) -> MResult<(MirTy, u8, bool)> {
         match ty {
             Ty::Con(n) => match n.as_str() {
-                "u8" => Ok((MirTy::I32, 1, false)),
-                "i8" => Ok((MirTy::I32, 1, true)),
-                "u16" => Ok((MirTy::I32, 2, false)),
-                "i16" => Ok((MirTy::I32, 2, true)),
-                "u32" => Ok((MirTy::I32, 4, false)),
+                "u8" => Ok((MirTy::U8, 1, false)),
+                "i8" => Ok((MirTy::I8, 1, true)),
+                "u16" => Ok((MirTy::U16, 2, false)),
+                "i16" => Ok((MirTy::I16, 2, true)),
+                "u32" => Ok((MirTy::U32, 4, false)),
                 "i32" => Ok((MirTy::I32, 4, true)),
-                "u64" => Ok((MirTy::I64, 8, false)),
+                "u64" => Ok((MirTy::U64, 8, false)),
                 "i64" => Ok((MirTy::I64, 8, true)),
                 "bool" => Ok((MirTy::Bool, 1, false)),
-                "char" => Ok((MirTy::I32, 4, false)),
+                "char" => Ok((MirTy::Char, 4, false)),
                 "f64" => Ok((MirTy::F64, 8, true)),
                 "String" => Ok((MirTy::Str, 8, false)),
                 other => Err(err(
@@ -234,11 +252,16 @@ impl<'a> ModuleCtx<'a> {
     fn ptr_store_info(&self, ty: &Ty, span: Span) -> MResult<(MirTy, u8)> {
         match ty {
             Ty::Con(n) => match n.as_str() {
-                "u8" | "i8" => Ok((MirTy::I32, 1)),
-                "u16" | "i16" => Ok((MirTy::I32, 2)),
-                "u32" | "i32" | "char" => Ok((MirTy::I32, 4)),
-                "u64" | "i64" => Ok((MirTy::I64, 8)),
+                "u8" => Ok((MirTy::U8, 1)),
+                "i8" => Ok((MirTy::I8, 1)),
+                "u16" => Ok((MirTy::U16, 2)),
+                "i16" => Ok((MirTy::I16, 2)),
+                "u32" => Ok((MirTy::U32, 4)),
+                "i32" => Ok((MirTy::I32, 4)),
+                "u64" => Ok((MirTy::U64, 8)),
+                "i64" => Ok((MirTy::I64, 8)),
                 "bool" => Ok((MirTy::Bool, 1)),
+                "char" => Ok((MirTy::Char, 4)),
                 "f64" => Ok((MirTy::F64, 8)),
                 "String" => Ok((MirTy::Str, 8)),
                 other => Err(err(
@@ -538,8 +561,14 @@ impl<'a> ModuleCtx<'a> {
 
     fn con_mir_ty(&self, name: &str, span: Span) -> MResult<MirTy> {
         match name {
-            "i8" | "i16" | "i32" | "u8" | "u16" | "u32" => Ok(MirTy::I32),
-            "i64" | "u64" => Ok(MirTy::I64),
+            "i8" => Ok(MirTy::I8),
+            "i16" => Ok(MirTy::I16),
+            "i32" => Ok(MirTy::I32),
+            "i64" => Ok(MirTy::I64),
+            "u8" => Ok(MirTy::U8),
+            "u16" => Ok(MirTy::U16),
+            "u32" => Ok(MirTy::U32),
+            "u64" => Ok(MirTy::U64),
             "f32" | "f64" => Ok(MirTy::F64),
             "bool" => Ok(MirTy::Bool),
             "char" => Ok(MirTy::Char),
@@ -1006,68 +1035,6 @@ impl<'a> FnLower<'a> {
             .get(&id)
             .copied()
             .ok_or_else(|| err("内部错误：局部变量未分配 MIR 槽位", span))
-    }
-
-    /// 把机器层 I32 值按目标小整数类型（i8/i16/u8/u16）截断/符号扩展：
-    /// `300 as u8` → 44、`200 as i8` → -56。机器层这些小类型统一映射为 I32，
-    /// 因此 `as` 到它们时必须在 MIR 里显式做掩码（与符号位扩展）。
-    fn truncate_small_int(&mut self, op: MirOperand, to_ty: &Ty) -> MResult<MirOperand> {
-        let name = match to_ty {
-            Ty::Con(n) => n.as_str(),
-            _ => return Ok(op),
-        };
-        let (mask, sign) = match name {
-            "u8" => (0xff_i64, 0_i64),
-            "i8" => (0xff_i64, 0x80_i64),
-            "u16" => (0xffff_i64, 0_i64),
-            "i16" => (0xffff_i64, 0x8000_i64),
-            _ => return Ok(op),
-        };
-        let t = self.temp(MirTy::I32);
-        self.emit_stmt(MirStmt::Assign {
-            dest: t,
-            value: MirRvalue::Binary {
-                op: MirBinOp::BitAnd,
-                ty: MirTy::I32,
-                lhs: op.clone(),
-                rhs: MirOperand::Const(MirConst::Int(mask)),
-            },
-        });
-        if sign == 0 {
-            return Ok(MirOperand::Copy(t));
-        }
-        // 符号扩展：x - 2 * (v & sign)
-        let s = self.temp(MirTy::I32);
-        self.emit_stmt(MirStmt::Assign {
-            dest: s,
-            value: MirRvalue::Binary {
-                op: MirBinOp::BitAnd,
-                ty: MirTy::I32,
-                lhs: op,
-                rhs: MirOperand::Const(MirConst::Int(sign)),
-            },
-        });
-        let twice = self.temp(MirTy::I32);
-        self.emit_stmt(MirStmt::Assign {
-            dest: twice,
-            value: MirRvalue::Binary {
-                op: MirBinOp::Mul,
-                ty: MirTy::I32,
-                lhs: MirOperand::Copy(s),
-                rhs: MirOperand::Const(MirConst::Int(2)),
-            },
-        });
-        let r = self.temp(MirTy::I32);
-        self.emit_stmt(MirStmt::Assign {
-            dest: r,
-            value: MirRvalue::Binary {
-                op: MirBinOp::Sub,
-                ty: MirTy::I32,
-                lhs: MirOperand::Copy(t),
-                rhs: MirOperand::Copy(twice),
-            },
-        });
-        Ok(MirOperand::Copy(r))
     }
 
     fn field_get(&mut self, base: &MirOperand, ty: MirTy, offset: u32) -> MirOperand {
@@ -1541,12 +1508,8 @@ impl<'a> FnLower<'a> {
                 let from_mir = self.ctx.mir_ty(&from_ty, inner.span)?;
                 let to_mir = self.ctx.mir_ty(&to_ty, span)?;
                 let op = self.lower_expr(inner)?;
-                // 小整数目标（i8/u8/i16/u16）在机器层同为 I32：必须按位宽截断/符号扩展，
-                // 否则 `300 as u8` 会原样保留 300。同宽（I32→I32）也要处理。
+                // 小整数截断/符号扩展、无符号宽化等都由 codegen 的 Cast 按 MirTy 处理。
                 if from_mir == to_mir {
-                    if to_mir == MirTy::I32 {
-                        return self.truncate_small_int(op, &to_ty);
-                    }
                     return Ok(op);
                 }
                 // String 值在机器层就是指向 NUL 结尾字节块的指针：与原始指针同为 8 字节字，
@@ -1555,13 +1518,7 @@ impl<'a> FnLower<'a> {
                 if is_str_word(from_mir) && is_str_word(to_mir) {
                     return Ok(op);
                 }
-                if !matches!(
-                    (from_mir, to_mir),
-                    (
-                        MirTy::I32 | MirTy::I64 | MirTy::F64 | MirTy::Bool | MirTy::Char,
-                        MirTy::I32 | MirTy::I64 | MirTy::F64 | MirTy::Bool | MirTy::Char
-                    )
-                ) {
+                if !(is_scalar_mir(from_mir) && is_scalar_mir(to_mir)) {
                     return Err(err(
                         format!("`as` 类型转换暂只支持标量之间的转换：{:?} -> {:?}", from_ty, to_ty),
                         span,
@@ -1576,7 +1533,7 @@ impl<'a> FnLower<'a> {
                         operand: op,
                     },
                 });
-                self.truncate_small_int(MirOperand::Copy(d), &to_ty)
+                Ok(MirOperand::Copy(d))
             }
 
             HirExprKind::Closure { params, body } => self.lower_closure(e, params, body),
@@ -2970,8 +2927,10 @@ impl<'a> FnLower<'a> {
         let op = self.lower_expr(arg)?;
         let mty = self.ctx.mir_ty(&aty, span)?;
         let func = match mty {
-            MirTy::I32 => "konlina_rt_print_i32",
+            MirTy::I8 | MirTy::I16 | MirTy::I32 => "konlina_rt_print_i32",
             MirTy::I64 => "konlina_rt_print_i64",
+            MirTy::U8 | MirTy::U16 | MirTy::U32 => "konlina_rt_print_u32",
+            MirTy::U64 => "konlina_rt_print_u64",
             MirTy::F64 => "konlina_rt_print_f64",
             MirTy::Bool => "konlina_rt_print_bool",
             MirTy::Char => "konlina_rt_print_char",

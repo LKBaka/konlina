@@ -26,6 +26,16 @@ pub extern "C" fn konlina_rt_print_i64(v: i64) {
 }
 
 #[no_mangle]
+pub extern "C" fn konlina_rt_print_u32(v: u32) {
+    write_out(&v.to_string());
+}
+
+#[no_mangle]
+pub extern "C" fn konlina_rt_print_u64(v: u64) {
+    write_out(&v.to_string());
+}
+
+#[no_mangle]
 pub extern "C" fn konlina_rt_print_f64(v: f64) {
     write_out(&v.to_string());
 }
