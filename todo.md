@@ -531,3 +531,11 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - **`Vec<fn(..)>`（`crates/mir/src/lower.rs`）**：`ptr_elem_size`/`ptr_load_info`/`ptr_store_info` 增加 `Ty::Fun(..)`：步长 8、加载/写入机器类型 `MirTy::Fn`（`cl_ty` 映射 I64，函数值本身是闭包环境指针，GC 保守扫描安全）。
 - **测试**：parser `parses_tuple_index_field_access`；semantic `tuple_field_access_typechecks_and_rejects_out_of_range`；e2e `tuple_field_access_and_vec_of_fn_values`（元组读写/嵌套/引用/结构体嵌套/函数值字段调用；`Vec<fn(i32)->i32>` 含捕获闭包、push/grow/get/remove/pop 与 GC 后调用）。全量 178 项通过。
 - **仍未修（次要）**：浮点 `%`（codegen 报「浮点数不支持运算 Rem」）；`5000000000 as u8` 仍报超出 u8 范围。
+
+
+## 2026-12-26 续：浮点 `%` 与大整数字面量 `as` 小类型
+
+- **浮点取余（`crates/runtime/src/lib.rs`、`crates/codegen/src/lib.rs`）**：运行时新增 `konlina_rt_fmod(a: f64, b: f64) -> f64`（Rust `a % b`，C fmod 语义：符号随被除数、除零 NaN）；codegen `RUNTIME_FNS` 注册该符号，`MirTy::F64` 的 `MirOp::Rem` 改为 `invoke("konlina_rt_fmod", [l, r])`（Cranelift 无浮点取余指令）。
+- **`5000000000 as u8` 范围误报（`crates/typeck/src/infer.rs` Cast 分支）**：超出 i32 范围的整数字面量（含 `-5000000000` 这类一元取负形态）统一先按 `i64` 定型，再由 `as` 截断/转换；不再按目标类型定型，避免 `as u8` 时字面量被要求落在 u8 范围。范围内字面量（`200 as i8`、`-1 as u16`）仍按默认 i32 定型后截断。
+- **测试**：semantic `float_remainder_and_large_int_literal_casts_typecheck`；e2e `float_remainder_and_large_int_literal_casts`（`7.5 % 2.0 = 1.5`、`-7.5 % 2.0 = -1.5`、`7.5 % -2.0 = 1.5`、`7.0 % 2.5 = 2`、`1.0 % 3.0 = 1`；`5000000000 as u8 = 0`、`5000000001 as u8 = 1`、`4294967361 as u8 = 65`、`as i64/i32/u32/f64`、`-5000000000 as i64`）。全量 180 项通过。
+- **已知未修（记录）**：无符号 32 位宽化到 i64 仍走有符号扩展（`(3000000000 as u32) as i64` 得 `-1294967296`），根因是 MIR 把 u8/u16/u32 统一映射为 `MirTy::I32`、codegen 宽化统一 `sextend`，需要 MIR/codegen 跟踪无符号性才能修。

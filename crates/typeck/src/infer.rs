@@ -1646,21 +1646,25 @@ impl Inferencer {
 
             HirExprKind::Cast { expr: inner, ty } => {
                 let target = self.resolve_current_ht(ty);
-                // 超出 i32 范围的整数字面量直接 `as` 到数值类型时，按目标类型定型
-                // （如 `2654435761 as i64`、`3000000000 as u32`）；范围内的字面量
-                // （如 `200 as i8`、`-1 as u16`）仍按默认 i32 定型再由 `as` 截断，
-                // 否则会因“字面量超出目标类型范围”误报。
-                let (s, _) = match &inner.kind {
-                    HirExprKind::Lit(Literal::Int(v))
-                        if *v < i32::MIN as i64 || *v > i32::MAX as i64 =>
-                    {
-                        if num_type_name(&target).is_some() {
-                            self.infer_expect(env, inner, Some(target.clone()))?
-                        } else {
-                            self.infer(env, inner)?
+                // 超出 i32 范围的整数字面量先按 i64 定型（再由 `as` 截断/转换），
+                // 不能按目标类型定型，否则 `5000000000 as u8` 会误报超出 u8 范围；
+                // 范围内的字面量（如 `200 as i8`、`-1 as u16`）仍按默认 i32 定型再由 `as` 截断。
+                let out_of_i32 = |e: &HirExpr| -> bool {
+                    match &e.kind {
+                        HirExprKind::Lit(Literal::Int(v)) => {
+                            *v < i32::MIN as i64 || *v > i32::MAX as i64
                         }
+                        HirExprKind::Unary { op: UnOp::Neg, expr: lit } => {
+                            matches!(&lit.kind, HirExprKind::Lit(Literal::Int(v))
+                                if *v < i32::MIN as i64 || *v > i32::MAX as i64)
+                        }
+                        _ => false,
                     }
-                    _ => self.infer(env, inner)?,
+                };
+                let (s, _) = if out_of_i32(inner) {
+                    self.infer_expect(env, inner, Some(Ty::Con("i64".into())))?
+                } else {
+                    self.infer(env, inner)?
                 };
                 Ok((s, target))
             }

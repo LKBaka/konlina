@@ -225,3 +225,12 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 - `crates/mir/src/lower.rs`：新增 `ModuleCtx::tuple_field`；`Field` 读、`field_chain` 写、`lower_call` 的 `is_field` 判定均支持 `Ty::Tuple`（偏移 `16 + idx*8`）。
 - `crates/mir/src/lower.rs`：`ptr_elem_size`/`ptr_load_info`/`ptr_store_info` 支持 `Ty::Fun`（步长 8，`MirTy::Fn`）。
 - 测试：parser 1、semantic 1、e2e 1；全量 178 项通过。
+
+
+## 2026-12-26 续：浮点 `%` 与大整数字面量 `as` 小类型
+
+- `crates/runtime/src/lib.rs`：新增 `konlina_rt_fmod(f64, f64) -> f64`（Rust `a % b`）。
+- `crates/codegen/src/lib.rs`：`RUNTIME_FNS` 注册 `konlina_rt_fmod`；`MirTy::F64` 的 `Rem` 调用该运行时函数。
+- `crates/typeck/src/infer.rs` Cast 分支：超出 i32 的整数字面量（含一元负）按 `i64` 定型后 `as` 截断，修 `5000000000 as u8` 误报范围。
+- 测试：semantic 1、e2e 1；全量 180 项通过。
+- 已知未修：`(3000000000 as u32) as i64` 仍按有符号扩展得 `-1294967296`（u32 在 MIR 即 I32，宽化统一 sextend）。

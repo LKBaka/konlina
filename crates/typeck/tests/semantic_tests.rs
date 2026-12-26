@@ -982,3 +982,12 @@ fn tuple_field_access_typechecks_and_rejects_out_of_range() {
     let msg = check_err("fn f(t: (i32, i32)) -> i32 { t.x }");
     assert!(msg.contains("no field `x`") || msg.contains("元组"), "{}", msg);
 }
+
+#[test]
+fn float_remainder_and_large_int_literal_casts_typecheck() {
+    checked_ok("fn f() -> f64 { 7.5 % 2.0 + (1.0 % 3.0) }");
+    checked_ok("fn f() -> i32 { (5000000000 as u8) as i32 + (200 as i8) as i32 }");
+    checked_ok("fn f() -> i64 { 5000000000 as i64 + (-5000000000 as i64) }");
+    checked_ok("fn f() -> f64 { 5000000000 as f64 }");
+    checked_ok("fn f() -> i32 { 5000000000 as i32 }");
+}

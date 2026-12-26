@@ -62,6 +62,7 @@ const RUNTIME_FNS: &[(&str, &[MirTy], MirTy)] = &[
     ("konlina_rt_print_char", &[MirTy::Char], MirTy::Unit),
     ("konlina_rt_print_unit", &[], MirTy::Unit),
     ("konlina_rt_sqrt", &[MirTy::F64], MirTy::F64),
+    ("konlina_rt_fmod", &[MirTy::F64, MirTy::F64], MirTy::F64),
     ("konlina_rt_lit_bytes", &[MirTy::I64, MirTy::I64], MirTy::I64),
     ("konlina_rt_print_cstr", &[MirTy::I64], MirTy::Unit),
     ("konlina_rt_alloc", &[MirTy::I64, MirTy::I64, MirTy::I64], MirTy::I64),
@@ -846,6 +847,11 @@ impl<'a> BodyGen<'a> {
                 Sub => Ok(self.b.ins().fsub(l, r)),
                 Mul => Ok(self.b.ins().fmul(l, r)),
                 Div => Ok(self.b.ins().fdiv(l, r)),
+                Rem => {
+                    // Cranelift 没有浮点取余指令，调用运行时 fmod（C 语义）。
+                    let res = self.invoke("konlina_rt_fmod", &[l, r])?;
+                    res.ok_or_else(|| CodegenError::new("konlina_rt_fmod 未返回结果"))
+                }
                 Eq | Ne | Lt | Le | Gt | Ge => {
                     let cc = match op {
                         Eq => FloatCC::Equal,

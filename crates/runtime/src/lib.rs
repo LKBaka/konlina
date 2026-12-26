@@ -53,6 +53,12 @@ pub extern "C" fn konlina_rt_sqrt(v: f64) -> f64 {
     v.sqrt()
 }
 
+/// 浮点取余（C `fmod` 语义：结果符号随被除数，除数为 0 得 NaN）。
+#[no_mangle]
+pub extern "C" fn konlina_rt_fmod(a: f64, b: f64) -> f64 {
+    a % b
+}
+
 /// FFI 示例：整数绝对值（`extern "C"` 可声明调用）。
 #[no_mangle]
 pub extern "C" fn konlina_rt_abs_i32(v: i32) -> i32 {

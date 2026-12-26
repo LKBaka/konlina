@@ -2588,3 +2588,33 @@ fn main() -> i32 {
     assert_eq!(out, "10 30\n2 3\n99 77\n6\n9\n25\n22\n2210\n11\n20\n6\n12\n");
     assert_eq!(code, 0);
 }
+
+#[test]
+fn float_remainder_and_large_int_literal_casts() {
+    let src = r#"
+fn main() -> i32 {
+    print(7.5 % 2.0); print("\n");
+    print(-7.5 % 2.0); print("\n");
+    print(7.5 % -2.0); print("\n");
+    print(7.0 % 2.5); print("\n");
+    print(1.0 % 3.0); print("\n");
+
+    print((5000000000 as u8) as i32); print("\n");
+    print((5000000001 as u8) as i32); print("\n");
+    print((4294967361 as u8) as i32); print("\n");
+    print(5000000000 as i64); print("\n");
+    print(-5000000000 as i64); print("\n");
+    print(5000000000 as i32); print("\n");
+    print(5000000000 as u32); print("\n");
+    print(5000000000 as f64); print("\n");
+    print(2654435761 as i64); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("fmod_cast", src);
+    assert_eq!(
+        out,
+        "1.5\n-1.5\n1.5\n2\n1\n0\n1\n65\n5000000000\n-5000000000\n705032704\n705032704\n5000000000\n2654435761\n"
+    );
+    assert_eq!(code, 0);
+}
