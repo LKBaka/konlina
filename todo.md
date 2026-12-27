@@ -607,3 +607,18 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
   - 新增私有辅助 `match_at`（`buf[i..i+pn] == pat`）与 `copy_into`；顺带把 `contains`/`split` 里重复的内层匹配循环改为调用 `match_at`（代码更短、嵌套更浅；原先 `replace` 内联两层嵌套 while 时在 debug 2MB 测试线程栈上触发 MIR 降级栈溢出，重构后恢复）。
 - **测试**：semantic 新增 `tuple_equality_is_structural_and_respects_element_bounds`；e2e 新增 `tuple_structural_equality`、`std_string_repeat_replace_and_vec_join`。全量 194 项通过。
 - **限制**：元组暂不支持 `Hash`/`Ord`（`HashMap<(i32,i32), _>` 仍不行）；`join` 仅对 `Vec<String>`（特化 impl），`List<String>` 尚未提供。
+
+
+## 2026-12-27 续：排查并修复「两层嵌套 while 干崩编译器」（`Let` 链递归 → 栈溢出）
+
+- **根因**：`typeck/src/lower.rs` 的 `lower_block` 把块内语句从右到左包成**右嵌套的 `HirExprKind::Let { value, body }` 链**（每条语句一层）。各阶段遍历 `Let` 时直接递归 `body`，于是栈深度随函数语句数线性增长：
+  - typeck：`infer_let` → `infer_expect` → `infer_inner`（debug 构建下每层实测约 **80KB** 栈，2MB 测试线程 ~25 条语句即溢出）；`check_body_matches`、`annotate_expr`、`desugar::rewrite`。
+  - MIR：`lower_expr` 的 `Let` 分支，以及 `scan_boxed_in`/`collect_written_binds`/`collect_free_binds`/`collect_borrowed`；另外 `ModuleCtx::new` 把**每个函数整棵 HIR `clone()`**（`HirFunction: Clone` 经 `Box` 递归），也是按语句数递归（约 1KB/层）。
+  - 正式 `konlinac` 管线用 64MB 大栈线程 `run_on_big_stack` 编译，掩盖了问题；直接调 `lower_module`/`check_annotated` 的测试线程（默认 2MB）就炸。`replace` 内联两层 `while` 只是语句数多，并非 while 嵌套本身。
+- **修复**（全部改为沿 `Let` 链迭代，栈深度与语句数无关）：
+  - `crates/typeck/src/infer.rs`：`infer_let` 改为 `loop` 逐条处理 `Let`（累积替换 `total`，尾表达式 `infer_expect`）；`check_body_matches` 的 `Let` 臂迭代。
+  - `crates/typeck/src/annotate.rs`：`annotate_expr` 的 `Let` 臂迭代（`cur: &mut HirExpr` 沿链走）。
+  - `crates/typeck/src/desugar.rs`：`rewrite` 的 `Let` 臂迭代收集链、自底向上重建（新增 `take_let` 辅助）。
+  - `crates/mir/src/lower.rs`：`lower_expr` 的 `Let` 臂迭代；`scan_boxed_in`/`collect_written_binds`/`collect_free_binds`/`collect_borrowed` 的 `Let` 臂迭代（bound 集合在链尾统一恢复）；`ModuleCtx.functions` 改存 `&'a HirFunction`（`ModuleCtx::new(hir: &'a HirProgram, ..)`），不再克隆整棵 HIR。
+- **验证**：2MB 栈探针（无 std）N=40/160/320/1000/1500/3000/6000 条语句全阶段通过（原先 N=25 即溢出）；用原始内联嵌套 while 版 `std/string.kon` 在 2MB 栈下编译通过。新增回归测试 `crates/mir/tests/lower_tests.rs::long_function_with_nested_while_compiles_on_small_stack`（200 条赋值 + `while` 内 `if` 内 `while`，显式 2MB 线程）。全量 **195 项**通过。
+- **观察（未改）**：推导仍为 O(n²)（每条语句 `apply_env` 遍历环境），N=6000 约 74s；真要大函数再优化。

@@ -278,3 +278,10 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 - mir lower.rs：lower_binary 对元组 Eq/Ne 走 lower_tuple_eq（逐槽位 FieldGet + lower_value_eq 递归，短路），lower_value_eq 支持标量/String/元组/复合类型 eq 方法。
 - std/string.kon：String::repeat、String::replace（含空模式），impl Vec<String> join；新增 match_at/copy_into 辅助并把 contains/split 改为复用 match_at（消除深嵌套导致的 MIR 测试线程栈溢出）。
 - 测试：semantic 1 + e2e 2，全量 194 项通过。
+
+
+## 2026-12-27 续：修复 `Let` 链递归导致的编译器栈溢出
+
+- 根因：HIR 块展开为右嵌套 `Let` 链，typeck（infer_let/check_body_matches/annotate/desugar）与 MIR（lower_expr 及 4 个 walker）按语句数递归；MIR `ModuleCtx::new` 还克隆整棵函数 HIR（Clone 也递归）。debug 下 typeck 每层 ~80KB，2MB 测试线程 ~25 条语句溢出；CLI 靠 64MB 大栈线程掩盖。
+- 修复：以上各处 `Let` 链遍历全部改为迭代；`ModuleCtx.functions` 改存 `&'a HirFunction` 免克隆。
+- 验证：2MB 栈下 N=40..6000 条语句全阶段通过；旧版内联嵌套 while 的 std/string.kon 也通过；新增 lower_tests 回归测试（200 语句 + while-if-while，2MB 线程）。全量 195 项通过。

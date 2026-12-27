@@ -53,11 +53,30 @@ fn annotate_expr(
             annotate_expr(body, expr_types, bind_types);
         }
         HirExprKind::Let { bind, value, body, .. } => {
+            // 沿 `Let` 链迭代，避免长函数按语句数递归（见 infer_let 的说明）。
             if let Some(t) = bind_types.get(&bind.id) {
                 bind.ty = Some(t.clone());
             }
             annotate_expr(value, expr_types, bind_types);
-            annotate_expr(body, expr_types, bind_types);
+            let mut cur: &mut HirExpr = body;
+            loop {
+                match cur {
+                    HirExpr {
+                        kind: HirExprKind::Let { bind, value, body: next, .. },
+                        ..
+                    } => {
+                        if let Some(t) = bind_types.get(&bind.id) {
+                            bind.ty = Some(t.clone());
+                        }
+                        annotate_expr(value, expr_types, bind_types);
+                        cur = next;
+                    }
+                    other => {
+                        annotate_expr(other, expr_types, bind_types);
+                        break;
+                    }
+                }
+            }
         }
         HirExprKind::If { cond, then, els } => {
             annotate_expr(cond, expr_types, bind_types);

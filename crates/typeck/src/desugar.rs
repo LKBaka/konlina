@@ -152,19 +152,41 @@ impl<'a> Desugar<'a> {
                 }
             }
             HirExprKind::Let { bind, ty, value, body } => {
-                let value = self.rewrite(*value);
-                let body = self.rewrite(*body);
-                HirExpr {
-                    kind: HirExprKind::Let {
-                        bind,
-                        ty,
-                        value: Box::new(value),
-                        body: Box::new(body),
-                    },
+                // 沿 `Let` 链迭代展开：值逐个改写，尾表达式改写后自底向上重建，
+                // 避免长函数按语句数递归（见 infer_let 的说明）。
+                let mut chain: Vec<(Bind, Option<HType>, HirExpr, Span, ExprId, Option<Ty>)> =
+                    Vec::new();
+                let mut cur = HirExpr {
+                    kind: HirExprKind::Let { bind, ty, value, body },
                     span,
                     id,
                     ty: raw_ty,
+                };
+                let tail = loop {
+                    match take_let(cur) {
+                        Ok((bind, ty, value, body, nspan, nid, nty)) => {
+                            let rv = self.rewrite(value);
+                            chain.push((bind, ty, rv, nspan, nid, nty));
+                            cur = *body;
+                        }
+                        Err(other) => break other,
+                    }
+                };
+                let mut result = self.rewrite(tail);
+                for (bind, ty, value, nspan, nid, nty) in chain.into_iter().rev() {
+                    result = HirExpr {
+                        kind: HirExprKind::Let {
+                            bind,
+                            ty,
+                            value: Box::new(value),
+                            body: Box::new(result),
+                        },
+                        span: nspan,
+                        id: nid,
+                        ty: nty,
+                    };
                 }
+                return result;
             }
             HirExprKind::If { cond, then, els } => {
                 let cond = self.rewrite(*cond);
@@ -633,4 +655,21 @@ fn variant_path(root: &str, variant: &str) -> Vec<String> {
     let mut v: Vec<String> = root.split("::").map(|s| s.to_string()).collect();
     v.push(variant.to_string());
     v
+}
+
+/// 拆开一个 `Let` 节点，返回 `(bind, ty, value, body, span, id, ty_标注)`；
+/// 非 `Let` 节点原样放回，供 `rewrite` 迭代遍历 `Let` 链。
+#[allow(clippy::type_complexity)]
+fn take_let(
+    e: HirExpr,
+) -> Result<(Bind, Option<HType>, HirExpr, Box<HirExpr>, Span, ExprId, Option<Ty>), HirExpr> {
+    let span = e.span;
+    let id = e.id;
+    let ty_ann = e.ty;
+    match e.kind {
+        HirExprKind::Let { bind, ty, value, body } => {
+            Ok((bind, ty, *value, body, span, id, ty_ann))
+        }
+        kind => Err(HirExpr { kind, span, id, ty: ty_ann }),
+    }
 }

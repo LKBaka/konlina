@@ -98,8 +98,9 @@ struct ModuleCtx<'a> {
     checked: &'a CheckedProgram,
     /// 所有已检查函数的类型产物（按规范名索引）。
     checked_by_name: HashMap<String, &'a CheckedFunction>,
-    /// 所有 HIR 函数（含泛型模板，按规范名索引）。
-    functions: HashMap<String, HirFunction>,
+    /// 所有 HIR 函数（含泛型模板，按规范名索引）。借用而非克隆：
+    /// 函数体是随语句数变深的 `Let` 链，克隆整棵 HIR 会按语句数递归。
+    functions: HashMap<String, &'a HirFunction>,
     /// 已生成签名的函数（非泛型函数 + 单态化实例）。
     sigs: RefCell<HashMap<String, FnSig>>,
     /// 泛型函数模板名（调用时按类型实参单态化）。
@@ -315,15 +316,15 @@ fn generics_map(generics: &[String], args: &[Ty], span: Span) -> MResult<HashMap
 }
 
 impl<'a> ModuleCtx<'a> {
-    fn new(hir: &HirProgram, checked: &'a CheckedProgram) -> MResult<Self> {
+    fn new(hir: &'a HirProgram, checked: &'a CheckedProgram) -> MResult<Self> {
         let mut checked_by_name: HashMap<String, &'a CheckedFunction> = HashMap::new();
         for cf in &checked.functions {
             checked_by_name.insert(cf.name.clone(), cf);
         }
-        let mut functions: HashMap<String, HirFunction> = HashMap::new();
+        let mut functions: HashMap<String, &'a HirFunction> = HashMap::new();
         for item in &hir.items {
             if let HirItem::Function(f) = item {
-                functions.insert(f.name.clone(), f.clone());
+                functions.insert(f.name.clone(), f);
             }
         }
         let mut ctx = Self {
@@ -485,12 +486,17 @@ impl<'a> ModuleCtx<'a> {
         type_args: Vec<Ty>,
         span: Span,
     ) -> MResult<(String, FnSig)> {
-        let f = self
-            .functions
-            .get(name)
-            .cloned()
-            .or_else(|| self.extra_hir.borrow().get(name).cloned())
-            .ok_or_else(|| err(format!("未知泛型函数 `{}`", name), span))?;
+        let extra = if self.functions.contains_key(name) {
+            None
+        } else {
+            self.extra_hir.borrow().get(name).cloned()
+        };
+        let f: &HirFunction = match self.functions.get(name) {
+            Some(f) => *f,
+            None => extra
+                .as_ref()
+                .ok_or_else(|| err(format!("未知泛型函数 `{}`", name), span))?,
+        };
         if type_args.len() != f.generics.len() {
             return Err(err(
                 format!(
@@ -1348,25 +1354,44 @@ impl<'a> FnLower<'a> {
             }
 
             HirExprKind::Let { bind, value, body, .. } => {
-                let bty = self.bind_ty(bind.id, span)?;
-                let local_ty = self.ctx.mir_ty(&bty, bind.span)?;
-                let op = self.lower_expr(value)?;
-                let op = self.maybe_clone_copy(op, local_ty, value, &bty)?;
-                let lid = if self.is_boxed(bind.id) {
-                    self.box_value(op, &bty, bind.span)?
-                } else {
-                    let l = self.new_local(&bind.name, local_ty);
-                    self.emit_stmt(MirStmt::Assign {
-                        dest: l,
-                        value: MirRvalue::Use(op),
-                    });
-                    l
-                };
-                self.bind_map.insert(bind.id, lid);
-                if matches!(bty, Ty::Ref(_)) || self.borrowed_binds.contains(&bind.id) {
-                    self.alias_locals.insert(lid);
+                // 沿 `Let` 链迭代降级，避免长函数按语句数递归（HIR 把块展开成右嵌套的 `Let`）。
+                let mut cur_bind: &Bind = bind;
+                let mut cur_value: &HirExpr = value;
+                let mut cur_body: &HirExpr = body;
+                loop {
+                    let bty = self.bind_ty(cur_bind.id, span)?;
+                    let local_ty = self.ctx.mir_ty(&bty, cur_bind.span)?;
+                    let op = self.lower_expr(cur_value)?;
+                    let op = self.maybe_clone_copy(op, local_ty, cur_value, &bty)?;
+                    let lid = if self.is_boxed(cur_bind.id) {
+                        self.box_value(op, &bty, cur_bind.span)?
+                    } else {
+                        let l = self.new_local(&cur_bind.name, local_ty);
+                        self.emit_stmt(MirStmt::Assign {
+                            dest: l,
+                            value: MirRvalue::Use(op),
+                        });
+                        l
+                    };
+                    self.bind_map.insert(cur_bind.id, lid);
+                    if matches!(bty, Ty::Ref(_)) || self.borrowed_binds.contains(&cur_bind.id) {
+                        self.alias_locals.insert(lid);
+                    }
+                    let next = match &cur_body.kind {
+                        HirExprKind::Let { bind, value, body, .. } => {
+                            Some((bind, value.as_ref(), body.as_ref()))
+                        }
+                        _ => None,
+                    };
+                    match next {
+                        Some((b, v, bd)) => {
+                            cur_bind = b;
+                            cur_value = v;
+                            cur_body = bd;
+                        }
+                        None => return self.lower_expr(cur_body),
+                    }
                 }
-                self.lower_expr(body)
             }
 
             HirExprKind::If { cond, then, els } => {
@@ -3482,10 +3507,28 @@ fn scan_boxed_in(
             scan_boxed_in(body, bound, out, bind_types);
         }
         HirExprKind::Let { bind, value, body, .. } => {
+            // 沿 `Let` 链迭代，避免长函数按语句数递归。
             scan_boxed_in(value, bound, out, bind_types);
             bound.insert(bind.id);
-            scan_boxed_in(body, bound, out, bind_types);
-            bound.remove(&bind.id);
+            let mut inserted = vec![bind.id];
+            let mut cur: &HirExpr = body;
+            loop {
+                match &cur.kind {
+                    HirExprKind::Let { bind, value, body, .. } => {
+                        scan_boxed_in(value, bound, out, bind_types);
+                        bound.insert(bind.id);
+                        inserted.push(bind.id);
+                        cur = body;
+                    }
+                    _ => {
+                        scan_boxed_in(cur, bound, out, bind_types);
+                        break;
+                    }
+                }
+            }
+            for id in inserted {
+                bound.remove(&id);
+            }
         }
         HirExprKind::Match { scrutinee, arms } => {
             scan_boxed_in(scrutinee, bound, out, bind_types);
@@ -3578,7 +3621,19 @@ fn collect_written_binds(e: &HirExpr, out: &mut HashSet<u32>) {
         HirExprKind::Closure { body, .. } => collect_written_binds(body, out),
         HirExprKind::Let { value, body, .. } => {
             collect_written_binds(value, out);
-            collect_written_binds(body, out);
+            let mut cur: &HirExpr = body;
+            loop {
+                match &cur.kind {
+                    HirExprKind::Let { value, body, .. } => {
+                        collect_written_binds(value, out);
+                        cur = body;
+                    }
+                    _ => {
+                        collect_written_binds(cur, out);
+                        break;
+                    }
+                }
+            }
         }
         HirExprKind::If { cond, then, els } => {
             collect_written_binds(cond, out);
@@ -3675,8 +3730,25 @@ fn collect_free_binds(body: &HirExpr, bound: &mut HashSet<u32>, out: &mut Vec<u3
         HirExprKind::Let { bind, value, body, .. } => {
             collect_free_binds(value, bound, out);
             bound.insert(bind.id);
-            collect_free_binds(body, bound, out);
-            bound.remove(&bind.id);
+            let mut inserted = vec![bind.id];
+            let mut cur: &HirExpr = body;
+            loop {
+                match &cur.kind {
+                    HirExprKind::Let { bind, value, body, .. } => {
+                        collect_free_binds(value, bound, out);
+                        bound.insert(bind.id);
+                        inserted.push(bind.id);
+                        cur = body;
+                    }
+                    _ => {
+                        collect_free_binds(cur, bound, out);
+                        break;
+                    }
+                }
+            }
+            for id in inserted {
+                bound.remove(&id);
+            }
         }
         HirExprKind::Match { scrutinee, arms } => {
             collect_free_binds(scrutinee, bound, out);
@@ -3755,7 +3827,19 @@ fn collect_borrowed(e: &HirExpr, out: &mut HashSet<u32>) {
         HirExprKind::Closure { body, .. } => collect_borrowed(body, out),
         HirExprKind::Let { value, body, .. } => {
             collect_borrowed(value, out);
-            collect_borrowed(body, out);
+            let mut cur: &HirExpr = body;
+            loop {
+                match &cur.kind {
+                    HirExprKind::Let { value, body, .. } => {
+                        collect_borrowed(value, out);
+                        cur = body;
+                    }
+                    _ => {
+                        collect_borrowed(cur, out);
+                        break;
+                    }
+                }
+            }
         }
         HirExprKind::If { cond, then, els } => {
             collect_borrowed(cond, out);

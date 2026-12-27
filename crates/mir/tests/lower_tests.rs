@@ -552,3 +552,25 @@ fn small(a: u8, b: u8) -> u8 { a + b }
         }
     )));
 }
+
+/// 回归：HIR 把块展开成随语句数变深的右嵌套 `Let` 链，typeck / desugar / MIR
+/// 各阶段都必须沿链迭代而不能递归，否则几百条语句（如 `String::replace` 内联的
+/// 两层 `while`）在 debug 构建的 2MB 线程栈上就会栈溢出。
+#[test]
+fn long_function_with_nested_while_compiles_on_small_stack() {
+    let mut src = String::from("fn nested(n: i32) -> i32 {\n    let mut x = 0;\n");
+    for i in 0..200 {
+        src.push_str(&format!("    x = x + {};\n", i));
+    }
+    src.push_str(
+        "    let mut i = 0;\n    while i < n {\n        if i >= 0 {\n            let mut j = 0;\n            while j < 3 {\n                x = x + j;\n                j = j + 1;\n            };\n        };\n        i = i + 1;\n    };\n    x\n}\n",
+    );
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let m = mir(&src).unwrap();
+            assert!(m.functions.iter().any(|f| f.name == "nested"));
+        })
+        .unwrap();
+    handle.join().unwrap();
+}

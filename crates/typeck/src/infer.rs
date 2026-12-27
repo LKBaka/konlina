@@ -1017,8 +1017,21 @@ impl Inferencer {
             }
             HirExprKind::Closure { body, .. } => self.check_body_matches(body)?,
             HirExprKind::Let { value, body, .. } => {
+                // 沿 `Let` 链迭代，避免长函数按语句数递归（见 infer_let 的说明）。
                 self.check_body_matches(value)?;
-                self.check_body_matches(body)?;
+                let mut cur: &HirExpr = body;
+                loop {
+                    match &cur.kind {
+                        HirExprKind::Let { value, body, .. } => {
+                            self.check_body_matches(value)?;
+                            cur = body;
+                        }
+                        _ => {
+                            self.check_body_matches(cur)?;
+                            break;
+                        }
+                    }
+                }
             }
             HirExprKind::If { cond, then, els } => {
                 self.check_body_matches(cond)?;
@@ -2128,6 +2141,9 @@ impl Inferencer {
     }
 
     /// `let`：先解析标注，把标注类型作为初值表达式的期望类型（如 `let x: i64 = 10;`）。
+    /// `let` 绑定链：沿 `Let` 链**迭代**处理，不按语句数递归。
+    /// HIR 把块展开成右嵌套的 `Let { value, body }`；逐条递归遍历会让栈随函数语句数
+    /// 线性增长（调试构建下一层推导帧可达几十 KB，几十条语句就能把默认线程栈打爆）。
     fn infer_let(
         &mut self,
         env: &Env,
@@ -2137,34 +2153,62 @@ impl Inferencer {
         body: &HirExpr,
         expected: Option<&Ty>,
     ) -> IResult<(Subst, Ty)> {
-        let annotated = ty.map(|ht| self.resolve_current_ht(ht));
-        let (s1, t1) = match &annotated {
-            Some(ann) => self.infer_expect(env, value, Some(ann.clone()))?,
-            None => self.infer(env, value)?,
-        };
-        let env1 = apply_env(env, &s1);
+        let mut cur_env: Env = env.clone();
+        let mut total = Subst::new();
+        let mut cur_bind: &Bind = bind;
+        let mut cur_ty: Option<&HType> = ty;
+        let mut cur_value: &HirExpr = value;
+        let mut cur_body: &HirExpr = body;
+        loop {
+            let annotated = cur_ty.map(|ht| self.resolve_current_ht(ht));
+            let (s1, t1) = match &annotated {
+                Some(ann) => self.infer_expect(&cur_env, cur_value, Some(ann.clone()))?,
+                None => self.infer(&cur_env, cur_value)?,
+            };
+            let env1 = apply_env(&cur_env, &s1);
 
-        let mut sub_ann = Subst::new();
-        let (value_ty, env_ann) = match annotated {
-            Some(annotated) => {
-                let s = unify(&t1.apply(&s1), &annotated)
-                    .map_err(|e| InferError::Unify(e, value.span))?;
-                // 标注上的合一替换必须并回整体替换，否则初值表达式内部的类型变量
-                // （如 `let v: Vec<i32> = Vec::new();` 中构造器返回的类型变量）不会被具体化。
-                let env_ann = apply_env(&env1, &s);
-                sub_ann = s;
-                (annotated.apply(&sub_ann), env_ann)
+            let mut sub_ann = Subst::new();
+            let (value_ty, env_ann) = match annotated {
+                Some(annotated) => {
+                    let s = unify(&t1.apply(&s1), &annotated)
+                        .map_err(|e| InferError::Unify(e, cur_value.span))?;
+                    // 标注上的合一替换必须并回整体替换，否则初值表达式内部的类型变量
+                    // （如 `let v: Vec<i32> = Vec::new();` 中构造器返回的类型变量）不会被具体化。
+                    let env_ann = apply_env(&env1, &s);
+                    sub_ann = s;
+                    (annotated.apply(&sub_ann), env_ann)
+                }
+                None => (t1.apply(&s1), env1),
+            };
+
+            let scheme = Scheme::generalize(&env_ann, &value_ty);
+            self.bind_types.insert(cur_bind.id, value_ty);
+            let mut env2 = env_ann;
+            env2.insert(cur_bind.id, scheme);
+            total = compose(&total, &compose(&s1, &sub_ann));
+
+            // 下一条语句仍是 `let` 时继续迭代；否则尾表达式按期望类型推导并收尾
+            // （let 表达式的结果就是 body 的结果，期望类型继续传给 body）。
+            let next = match &cur_body.kind {
+                HirExprKind::Let { bind, ty, value, body } => {
+                    Some((bind, ty.as_ref(), value.as_ref(), body.as_ref()))
+                }
+                _ => None,
+            };
+            match next {
+                Some((b, t, v, bd)) => {
+                    cur_env = env2;
+                    cur_bind = b;
+                    cur_ty = t;
+                    cur_value = v;
+                    cur_body = bd;
+                }
+                None => {
+                    let (s2, t2) = self.infer_expect(&env2, cur_body, expected.cloned())?;
+                    return Ok((compose(&total, &s2), t2));
+                }
             }
-            None => (t1.apply(&s1), env1),
-        };
-
-        let scheme = Scheme::generalize(&env_ann, &value_ty);
-        self.bind_types.insert(bind.id, value_ty);
-        let mut env2 = env_ann;
-        env2.insert(bind.id, scheme);
-        // let 表达式的结果就是 body 的结果，期望类型继续传给 body（如函数返回 `let x = ...; match ...`）。
-        let (s2, t2) = self.infer_expect(&env2, body, expected.cloned())?;
-        Ok((compose(&compose(&s1, &sub_ann), &s2), t2))
+        }
     }
 
     /// 调用实参：已具形的被调类型（具体函数/方法）用形参类型作为实参的期望类型；
