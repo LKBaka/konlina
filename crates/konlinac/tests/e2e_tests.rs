@@ -3258,3 +3258,64 @@ fn main() -> i32 {
     assert_eq!(out, "7 9 3 6 8\n");
     assert_eq!(code, 0);
 }
+
+#[test]
+fn std_string_chars_iterator_and_index_of() {
+    let src = r#"
+use std::iter::{Iterator, ToIter};
+use std::vec::Vec;
+use std::string::from_i32;
+
+fn main() -> i32 {
+    // 基础 ASCII
+    let a: Vec<char> = "abc".chars().collect();
+    print(a.len()); print(":");
+    let i = 0;
+    while i < a.len() {
+        print(a.get(i).unwrap_or('?')); print(" ");
+        i = i + 1;
+    };
+    print("|");
+    // Unicode：é(2 字节) 中(3 字节) 😀(4 字节)
+    let s = "héllo中😀";
+    print(s.len()); print(" "); print(s.chars().count()); print("|");
+    let it = s.chars();
+    let done = false;
+    let cps = "";
+    while !done {
+        match it.next() {
+            Some(c) => { cps = cps + from_i32(c as i32) + ","; },
+            None => { done = true; }
+        }
+    };
+    print(cps); print("|");
+    // for-in 走 Chars 的 ToIter
+    let acc = 0;
+    for c in "aé中".chars() {
+        acc = acc + (c as i32);
+    };
+    print(acc); print("|");
+    // index_of：字节偏移
+    print("hello".index_of("ll").unwrap_or(-1)); print(" ");
+    print("hello".index_of("z").unwrap_or(-1)); print(" ");
+    print("hello".index_of("").unwrap_or(-1)); print(" ");
+    print("hello".index_of("hello").unwrap_or(-1)); print(" ");
+    print("héllo".index_of("llo").unwrap_or(-1)); print(" ");
+    print("".index_of("a").unwrap_or(-1)); print("|");
+    // chars 支持 cycle
+    let cyc: Vec<char> = "ab".chars().cycle().take(5).collect();
+    let j = 0;
+    while j < cyc.len() {
+        print(cyc.get(j).unwrap_or('?')); j = j + 1;
+    };
+    print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("str_chars_index_of", src);
+    assert_eq!(
+        out,
+        "3:a b c |13 7|104,233,108,108,111,20013,128512,|20343|2 -1 0 0 3 -1|ababa\n"
+    );
+    assert_eq!(code, 0);
+}

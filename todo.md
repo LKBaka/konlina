@@ -650,3 +650,14 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
   - `crates/typeck/src/lower.rs` `lower_pattern`：`PatternKind::Binding` 只有解析到真正变体路径（`Found` 非 Module 且 canonical ≥ 2 段，如 `use Color::Red;` 的 `Red`）才按单元变体处理。
   - `crates/syntax/src/module.rs` `resolve_path`：`std` 内部不再回退到根模块（只允许 `std::...` 回退），用户根部同名项不泄漏进标准库。
 - **测试**：e2e 新增 `std_regex_is_match_find_replace_split`、`std_iter_find_position_step_cycle`、`pattern_binding_not_shadowed_by_module_or_item_name`；全量 **198 项**通过。
+
+
+## 2026-12-27 续：`String::chars`（`Chars`，`Item = char`）与 `String::index_of`
+
+- 澄清：`char` **早已是完整内置类型**（`i32/i64/f64/bool/char/Unit`）：字面量 `'a'`/`'\n'`/`'\u{1F600}'`、`char as i32`/`i32 as char`、`==`/`<`、`match` 字面量模式、`print`、`Vec<char>`、`Option<char>`、`Hash`/`Ord` impl 均可用（本轮实测确认，无需新增）。
+- `std/string.kon`：
+  - 新增 `pub struct Chars { s: String, idx: i32 }` + `impl Iterator for Chars { type Item = char; }`：按 UTF-8 首字节判长解码（1/2/3/4 字节），非法/截断字节按单字节码点前进防死循环；实现 `Clone`、`Cycleable`（支持 `cycle`）、`ToIter`（支持 `for c in s.chars()`）。
+  - 新增 `String::chars(self: &String) -> Chars`（复制一份字节块持有）。
+  - 新增 `String::index_of(self: &String, needle: String) -> Option<i32>`：返回字节偏移（空串 `Some(0)`、未找到 `None`），复用 `match_at`。
+  - `std/string.kon` 新增 `use std::iter::{Cycleable, Iterator, ToIter};`（iter 不依赖 string，无环）。
+- **测试**：e2e 新增 `std_string_chars_iterator_and_index_of`（ASCII/UTF-8 多字节/码点值/for-in/cycle/index_of 边界）；全量 **199 项**通过。

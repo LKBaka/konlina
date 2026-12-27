@@ -4,6 +4,7 @@
 // 编译器只为字符串字面量保留最小原语 `konlina_rt_lit_bytes`（分配并复制字节 + NUL）。
 // 长度、拼接、内容比较、as_str_ptr 等全部在这里用原始指针读写实现；
 // 拼接/比较等运算符在 MIR 中降级为调用本模块 `impl String` 的 `concat` / `equals`。
+use std::iter::{Cycleable, Iterator, ToIter};
 use std::option::Option;
 use std::vec::Vec;
 
@@ -41,6 +42,13 @@ impl String {
         };
         let base = self as *const u8;
         *(base.offset(i)) as i32
+    }
+
+    /// 按 Unicode 标量值（UTF-8 解码）遍历字符，`Item = char`。
+    pub fn chars(self: &String) -> Chars {
+        let n = self.len();
+        let base = self as *const u8;
+        Chars { s: from_buf(base, n), idx: 0 }
     }
 
     /// 内容相等（与 `==` / `!=` 对应）。
@@ -115,6 +123,28 @@ impl String {
             i = i + 1;
         };
         false
+    }
+
+    /// 子串 `needle` 首次出现的字节偏移；空串返回 `Some(0)`，未找到返回 `None`。
+    pub fn index_of(self: &String, needle: String) -> Option<i32> {
+        let sn = needle.len();
+        if sn == 0 {
+            return Some(0);
+        };
+        let n = self.len();
+        if sn > n {
+            return None;
+        };
+        let a = self as *const u8;
+        let b = needle as *const u8;
+        let i = 0;
+        while i + sn <= n {
+            if match_at(a, b, i, sn) {
+                return Some(i);
+            };
+            i = i + 1;
+        };
+        None
     }
 
     /// 是否以 `prefix` 开头。
@@ -440,6 +470,68 @@ fn is_space(b: u8) -> bool {
         || b == (13 as u8)
         || b == (11 as u8)
         || b == (12 as u8)
+}
+
+/// `String::chars()` 的迭代器：按 UTF-8 逐码点解码，`Item = char`。
+pub struct Chars {
+    s: String,
+    idx: i32,
+}
+
+impl Iterator for Chars {
+    type Item = char;
+    fn next(self: &Self) -> Option<char> {
+        let n = self.s.len();
+        let i = self.idx;
+        if i >= n {
+            return None;
+        };
+        let b0 = self.s.byte_at(i);
+        if b0 < 128 {
+            self.idx = i + 1;
+            return Some(b0 as char);
+        };
+        if b0 >= 194 && b0 <= 223 && i + 1 < n {
+            let b1 = self.s.byte_at(i + 1) & 63;
+            self.idx = i + 2;
+            return Some((((b0 & 31) * 64) + b1) as char);
+        };
+        if b0 >= 224 && b0 <= 239 && i + 2 < n {
+            let b1 = self.s.byte_at(i + 1) & 63;
+            let b2 = self.s.byte_at(i + 2) & 63;
+            self.idx = i + 3;
+            return Some((((b0 & 15) * 4096) + (b1 * 64) + b2) as char);
+        };
+        if b0 >= 240 && b0 <= 247 && i + 3 < n {
+            let b1 = self.s.byte_at(i + 1) & 63;
+            let b2 = self.s.byte_at(i + 2) & 63;
+            let b3 = self.s.byte_at(i + 3) & 63;
+            self.idx = i + 4;
+            return Some((((b0 & 7) * 262144) + (b1 * 4096) + (b2 * 64) + b3) as char);
+        };
+        // 非法或截断的 UTF-8 序列：按单字节码点前进，保证不会死循环。
+        self.idx = i + 1;
+        Some(b0 as char)
+    }
+}
+
+impl Clone for Chars {
+    fn clone(self: &Chars) -> Chars {
+        Chars { s: self.s, idx: self.idx }
+    }
+}
+
+impl ToIter for Chars {
+    type Iter = Chars;
+    fn to_iter(self: Self) -> Chars {
+        self
+    }
+}
+
+impl Cycleable for Chars {
+    fn restart_clone(self: &Chars) -> Chars {
+        Chars { s: self.s, idx: self.idx }
+    }
 }
 
 /// 从任意字节缓冲区复制 `len` 字节创建 String（尾部补 NUL；负长度按 0）。

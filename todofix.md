@@ -300,3 +300,10 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 - std/iter.kon：Iterator 加 find/find_map/position/step_by(+StepBy)；cycle 用 Cycleable trait（restart_clone）+ Cycle<I>，为 Range/RangeInclusive/VecIntoIter/ListIntoIter/StringBytes 实现 Cycleable 与 Clone；链式适配器暂不支持 cycle。
 - 修 bug：lower.rs lower_pattern 不再把模块/单段项当单元变体（避免 mod m 抢占 Some(m) 绑定）；syntax module.rs resolve_path 的 std 模块不再回退根模块（隔离用户根同名项）。
 - 测试：e2e 3 项（std_regex_is_match_find_replace_split、std_iter_find_position_step_cycle、pattern_binding_not_shadowed_by_module_or_item_name），全量 198 项通过。
+
+
+## 2026-12-27 续：String::chars（Chars，Item = char）+ index_of
+
+- 确认 char 已是完整内置类型（字面量/转义/Unicode/as 转换/比较/match/print/Hash/Ord 均可用），无需改编译器。
+- std/string.kon：新增 Chars 迭代器（UTF-8 解码 1-4 字节，非法字节单字节前进）、Clone/Cycleable/ToIter、String::chars、String::index_of（字节偏移，空串 Some(0)）。
+- 测试：e2e std_string_chars_iterator_and_index_of；全量 199 项通过。
