@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 
 use konlina_syntax::ast::*;
-use konlina_syntax::module::{ModuleTable, ResolveOutcome};
+use konlina_syntax::module::{ItemKind, ModuleTable, ResolveOutcome};
 use konlina_syntax::token::Span;
 
 use crate::hir::*;
@@ -1158,10 +1158,16 @@ impl<'a> LowerCtx<'a> {
             PatternKind::Binding(name) => {
                 // 名字若是程序内已知项或内建单元变体（如 None），按单元变体处理；
                 // 否则作为新的局部绑定。
-                let table_known = matches!(
-                    self.table.resolve_path(&self.module, std::slice::from_ref(name)),
-                    ResolveOutcome::Found(_) | ResolveOutcome::Middle(_, _)
-                );
+                // 只有解析到真正的变体路径（如 `use Color::Red;` 后的 `Red` → `Color::Red`）
+                // 才按单元变体处理；模块/函数/类型等同名单段项不能抢占模式绑定
+                // （否则用户声明 `mod m` 会让 `Some(m)` 里的绑定 `m` 失效）。
+                let table_known = match self.table.resolve_path(&self.module, std::slice::from_ref(name)) {
+                    ResolveOutcome::Found(e) => {
+                        e.kind != ItemKind::Module && e.canonical.len() >= 2
+                    }
+                    ResolveOutcome::Middle(_, _) => true,
+                    _ => false,
+                };
                 if table_known
                     || normalize_builtin_variant_path(std::slice::from_ref(name)).is_some()
                 {

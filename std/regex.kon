@@ -1,0 +1,700 @@
+//! 标准库：正则表达式（纯 Konlina 实现：递归下降解析 + 字节码编译 + 回溯虚拟机）。
+//!
+//! 语法支持（按字节匹配，ASCII 语义）：
+//! - 字面量字节、`.`（任意非 `\n` 字节）、`^` / `$`（文本首尾锚点）
+//! - 字符类 `[abc]`、`[a-z]`、`[^...]`，类内转义 `\d \D \w \W \s \S`
+//! - 分组 `(...)`（不捕获子串）、或 `|`、贪婪量词 `*` `+` `?`
+//! - 转义 `\n \t \r \f \v` 与标点转义（`\. \* \\ \[ \( ...`）
+//!
+//! 暂不支持：`{m,n}` 计数重复、非贪婪 `*?`、捕获组取子串、Unicode 语义。
+//! 引擎为回溯虚拟机：遇到病态模式（如 `a*a*a*b`）有步数上限保护，超限视为不匹配。
+use std::bytes::Bytes;
+use std::error::{new as error, Error};
+use std::option::Option;
+use std::result::Result;
+use std::vec::Vec;
+
+/// 解析出的语法树节点（存于节点池，子节点用下标引用）。
+enum Node {
+    Empty,
+    Char(i32),
+    Any,
+    Class(i32),
+    StartAnchor,
+    EndAnchor,
+    Seq(Vec<i32>),
+    Alt(Vec<i32>),
+    Star(i32),
+    Plus(i32),
+    Quest(i32),
+}
+
+/// 编译后的虚拟机指令（除 `Split`/`Match` 外都显式携带成功后的下一跳 `next`，
+/// 因为编译按 continuation 从后往前发射，指令布局不保证顺序）。
+enum Inst {
+    Char(i32, i32),
+    Any(i32),
+    Class(i32, i32),
+    Split(i32, i32),
+    StartAnchor(i32),
+    EndAnchor(i32),
+    Match,
+}
+
+// ----------------------------------------------------------------------
+// 解析：正则源码 → Node 池 + 字符类表
+// ----------------------------------------------------------------------
+
+struct Parser {
+    pat: String,
+    pos: i32,
+    n: i32,
+    nodes: Vec<Node>,
+    classes: Bytes,
+}
+
+impl Parser {
+    fn peek_at(self: &Parser, i: i32) -> i32 {
+        if i < 0 || i >= self.n {
+            return -1;
+        };
+        let base = self.pat.as_str_ptr() as *const u8;
+        *(base.offset(i)) as i32
+    }
+
+    fn peek(self: &Parser) -> i32 {
+        self.peek_at(self.pos)
+    }
+
+    fn add(self: &Parser, node: Node) -> i32 {
+        self.nodes.push(node);
+        self.nodes.len() - 1
+    }
+
+    // ---- 字符类表辅助（每类 256 个槽，0/1 标记是否包含该字节）----
+
+    fn class_new(self: &Parser) -> i32 {
+        let off = self.classes.len();
+        let i = 0;
+        while i < 256 {
+            self.classes.push(0);
+            i = i + 1;
+        };
+        off
+    }
+
+    fn class_mark(self: &Parser, off: i32, b: i32) {
+        if b >= 0 && b < 256 {
+            self.classes.set(off + b, 1);
+        };
+    }
+
+    fn class_mark_range(self: &Parser, off: i32, lo: i32, hi: i32) {
+        let c = lo;
+        while c <= hi {
+            self.class_mark(off, c);
+            c = c + 1;
+        };
+    }
+
+    fn class_invert(self: &Parser, off: i32) {
+        let i = 0;
+        while i < 256 {
+            if self.classes.get(off + i) == 0 {
+                self.classes.set(off + i, 1);
+            } else {
+                self.classes.set(off + i, 0);
+            };
+            i = i + 1;
+        };
+    }
+
+    /// 把简写类 `\d \D \w \W \s \S` 标记进表；`kind` 为对应字符的字节值。
+    fn mark_shorthand(self: &Parser, off: i32, kind: i32) {
+        if kind == 100 || kind == 68 { // d / D
+            self.class_mark_range(off, 48, 57);
+            if kind == 68 { self.class_invert(off); };
+            return;
+        };
+        if kind == 119 || kind == 87 { // w / W
+            self.class_mark_range(off, 48, 57);
+            self.class_mark_range(off, 65, 90);
+            self.class_mark_range(off, 97, 122);
+            self.class_mark(off, 95);
+            if kind == 87 { self.class_invert(off); };
+            return;
+        };
+        if kind == 115 || kind == 83 { // s / S
+            self.class_mark(off, 32);
+            self.class_mark(off, 9);
+            self.class_mark(off, 10);
+            self.class_mark(off, 13);
+            self.class_mark(off, 12);
+            self.class_mark(off, 11);
+            if kind == 83 { self.class_invert(off); };
+        };
+    }
+
+    /// 转义字符 → 字节值；不支持（未知字母转义/数字反向引用）返回 -1。
+    fn escape_char(self: &Parser, c: i32) -> i32 {
+        if c == 110 { return 10; }; // \n
+        if c == 116 { return 9; };  // \t
+        if c == 114 { return 13; }; // \r
+        if c == 102 { return 12; }; // \f
+        if c == 118 { return 11; }; // \v
+        if c >= 48 && c <= 57 { return -1; };
+        if c >= 65 && c <= 90 { return -1; };
+        if c >= 97 && c <= 122 { return -1; };
+        c // 标点转义为字面量
+    }
+
+    fn parse_alt(self: &Parser) -> Result<i32, Error> {
+        let first = self.parse_seq()?;
+        if self.peek() != 124 { // '|'
+            return Ok(first);
+        };
+        let items: Vec<i32> = Vec::new();
+        items.push(first);
+        while self.peek() == 124 {
+            self.pos = self.pos + 1;
+            let next = self.parse_seq()?;
+            items.push(next);
+        };
+        Ok(self.add(Node::Alt(items)))
+    }
+
+    fn parse_seq(self: &Parser) -> Result<i32, Error> {
+        let items: Vec<i32> = Vec::new();
+        let done = false;
+        while !done {
+            let c = self.peek();
+            if c < 0 || c == 124 || c == 41 {
+                done = true;
+            } else {
+                let item = self.parse_repeat()?;
+                items.push(item);
+            };
+        };
+        let len = items.len();
+        if len == 0 {
+            return Ok(self.add(Node::Empty));
+        };
+        if len == 1 {
+            match items.get(0) {
+                Some(x) => return Ok(x),
+                None => return Ok(self.add(Node::Empty))
+            };
+        };
+        Ok(self.add(Node::Seq(items)))
+    }
+
+    fn parse_repeat(self: &Parser) -> Result<i32, Error> {
+        let atom = self.parse_atom()?;
+        let c = self.peek();
+        if c == 42 { // '*'
+            self.pos = self.pos + 1;
+            return Ok(self.add(Node::Star(atom)));
+        };
+        if c == 43 { // '+'
+            self.pos = self.pos + 1;
+            return Ok(self.add(Node::Plus(atom)));
+        };
+        if c == 63 { // '?'
+            self.pos = self.pos + 1;
+            return Ok(self.add(Node::Quest(atom)));
+        };
+        Ok(atom)
+    }
+
+    fn parse_atom(self: &Parser) -> Result<i32, Error> {
+        let c = self.peek();
+        if c < 0 {
+            return Err(error("regex: unexpected end of pattern"));
+        };
+        if c == 40 { // '('
+            self.pos = self.pos + 1;
+            let inner = self.parse_alt()?;
+            if self.peek() != 41 {
+                return Err(error("regex: unclosed group '('"));
+            };
+            self.pos = self.pos + 1;
+            return Ok(inner);
+        };
+        if c == 91 { // '['
+            return self.parse_class();
+        };
+        if c == 46 { // '.'
+            self.pos = self.pos + 1;
+            return Ok(self.add(Node::Any));
+        };
+        if c == 94 { // '^'
+            self.pos = self.pos + 1;
+            return Ok(self.add(Node::StartAnchor));
+        };
+        if c == 36 { // '$'
+            self.pos = self.pos + 1;
+            return Ok(self.add(Node::EndAnchor));
+        };
+        if c == 92 { // '\\'
+            self.pos = self.pos + 1;
+            return self.parse_escape_atom();
+        };
+        if c == 42 || c == 43 || c == 63 {
+            return Err(error("regex: quantifier has nothing to repeat"));
+        };
+        if c == 41 {
+            return Err(error("regex: unmatched ')'"));
+        };
+        if c == 93 {
+            return Err(error("regex: unmatched ']'"));
+        };
+        self.pos = self.pos + 1;
+        Ok(self.add(Node::Char(c)))
+    }
+
+    fn parse_escape_atom(self: &Parser) -> Result<i32, Error> {
+        let c = self.peek();
+        if c < 0 {
+            return Err(error("regex: trailing backslash"));
+        };
+        self.pos = self.pos + 1;
+        if c == 100 || c == 68 || c == 119 || c == 87 || c == 115 || c == 83 {
+            let off = self.class_new();
+            self.mark_shorthand(off, c);
+            return Ok(self.add(Node::Class(off)));
+        };
+        let ch = self.escape_char(c);
+        if ch < 0 {
+            return Err(error("regex: unknown escape sequence"));
+        };
+        Ok(self.add(Node::Char(ch)))
+    }
+
+    /// 读字符类中的一个元素：返回 `(单字符值, 简写类 kind)`；
+    /// 简写类时首元素为 -1、次元素为 `\d \D \w \W \s \S` 的字节值。
+    fn read_class_atom(self: &Parser) -> Result<(i32, i32), Error> {
+        let c = self.peek();
+        if c < 0 {
+            return Err(error("regex: unclosed character class '['"));
+        };
+        self.pos = self.pos + 1;
+        if c == 92 {
+            let e = self.peek();
+            if e < 0 {
+                return Err(error("regex: trailing backslash in character class"));
+            };
+            self.pos = self.pos + 1;
+            if e == 100 || e == 68 || e == 119 || e == 87 || e == 115 || e == 83 {
+                return Ok((-1, e));
+            };
+            let ch = self.escape_char(e);
+            if ch < 0 {
+                return Err(error("regex: unknown escape sequence in character class"));
+            };
+            return Ok((ch, -1));
+        };
+        Ok((c, -1))
+    }
+
+    fn parse_class(self: &Parser) -> Result<i32, Error> {
+        self.pos = self.pos + 1; // '['
+        let neg = false;
+        if self.peek() == 94 {
+            neg = true;
+            self.pos = self.pos + 1;
+        };
+        let off = self.class_new();
+        let closed = false;
+        let first = true;
+        while !closed {
+            let c = self.peek();
+            if c < 0 {
+                return Err(error("regex: unclosed character class '['"));
+            };
+            if c == 93 && !first {
+                self.pos = self.pos + 1;
+                closed = true;
+            } else {
+                first = false;
+                let atom = self.read_class_atom()?;
+                let lo = atom.0;
+                if lo < 0 {
+                    self.mark_shorthand(off, atom.1);
+                } else {
+                    let is_range = false;
+                    if self.peek() == 45 { // '-'
+                        let nxt = self.peek_at(self.pos + 1);
+                        if nxt >= 0 && nxt != 93 {
+                            self.pos = self.pos + 1;
+                            let a2 = self.read_class_atom()?;
+                            if a2.0 < 0 {
+                                return Err(error(
+                                    "regex: shorthand class cannot be a range endpoint",
+                                ));
+                            };
+                            if a2.0 < lo {
+                                return Err(error("regex: invalid character class range"));
+                            };
+                            self.class_mark_range(off, lo, a2.0);
+                            is_range = true;
+                        };
+                    };
+                    if !is_range {
+                        self.class_mark(off, lo);
+                    };
+                };
+            };
+        };
+        if neg {
+            self.class_invert(off);
+        };
+        Ok(self.add(Node::Class(off)))
+    }
+}
+
+// ----------------------------------------------------------------------
+// 编译：Node 池 → 虚拟机指令（从后往前发射，continuation 传递）
+// ----------------------------------------------------------------------
+
+struct Compiler {
+    nodes: Vec<Node>,
+    prog: Vec<Inst>,
+}
+
+impl Compiler {
+    fn emit(self: &Compiler, inst: Inst) -> i32 {
+        self.prog.push(inst);
+        self.prog.len() - 1
+    }
+
+    fn patch(self: &Compiler, pc: i32, inst: Inst) {
+        self.prog.set(pc, inst);
+    }
+
+    /// 生成匹配 `node` 后跳转到 `next` 的代码，返回入口 pc。
+    fn compile(self: &Compiler, node_id: i32, next: i32) -> i32 {
+        let node = match self.nodes.get(node_id) {
+            Some(n) => n,
+            None => Node::Empty
+        };
+        match node {
+            Node::Empty => next,
+            Node::Char(c) => self.emit(Inst::Char(c, next)),
+            Node::Any => self.emit(Inst::Any(next)),
+            Node::Class(off) => self.emit(Inst::Class(off, next)),
+            Node::StartAnchor => self.emit(Inst::StartAnchor(next)),
+            Node::EndAnchor => self.emit(Inst::EndAnchor(next)),
+            Node::Seq(items) => {
+                let cur = next;
+                let idx = items.len() - 1;
+                let i = idx;
+                while i >= 0 {
+                    match items.get(i) {
+                        Some(child) => { cur = self.compile(child, cur); },
+                        None => {}
+                    };
+                    i = i - 1;
+                };
+                cur
+            },
+            Node::Alt(items) => {
+                let n = items.len();
+                if n == 0 {
+                    return next;
+                };
+                let pcs: Vec<i32> = Vec::new();
+                let i = 0;
+                while i < n {
+                    match items.get(i) {
+                        Some(child) => { pcs.push(self.compile(child, next)); },
+                        None => {}
+                    };
+                    i = i + 1;
+                };
+                let last_idx = pcs.len() - 1;
+                let acc = match pcs.get(last_idx) {
+                    Some(p) => p,
+                    None => next
+                };
+                let j = last_idx - 1;
+                while j >= 0 {
+                    match pcs.get(j) {
+                        Some(p) => { acc = self.emit(Inst::Split(p, acc)); },
+                        None => {}
+                    };
+                    j = j - 1;
+                };
+                acc
+            },
+            Node::Star(child) => {
+                let split_pc = self.emit(Inst::Split(0, next));
+                let body = self.compile(child, split_pc);
+                self.patch(split_pc, Inst::Split(body, next));
+                split_pc
+            },
+            Node::Plus(child) => {
+                let split_pc = self.emit(Inst::Split(0, next));
+                let body = self.compile(child, split_pc);
+                self.patch(split_pc, Inst::Split(body, next));
+                body
+            },
+            Node::Quest(child) => {
+                let split_pc = self.emit(Inst::Split(0, next));
+                let body = self.compile(child, next);
+                self.patch(split_pc, Inst::Split(body, next));
+                split_pc
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
+// 正则对象与匹配
+// ----------------------------------------------------------------------
+
+/// 编译好的正则表达式。
+pub struct Regex {
+    prog: Vec<Inst>,
+    classes: Bytes,
+    start: i32,
+}
+
+impl Regex {
+    /// 编译正则表达式；语法错误返回 `Err(Error)`。
+    pub fn new(pattern: String) -> Result<Regex, Error> {
+        let n = pattern.len();
+        let p = Parser {
+            pat: pattern,
+            pos: 0,
+            n: n,
+            nodes: Vec::new(),
+            classes: Bytes::new(),
+        };
+        let root = p.parse_alt()?;
+        if p.pos < p.n {
+            return Err(error("regex: unmatched ')'"));
+        };
+        let c = Compiler {
+            nodes: p.nodes,
+            prog: Vec::new(),
+        };
+        let match_pc = c.emit(Inst::Match);
+        let start = c.compile(root, match_pc);
+        Ok(Regex { prog: c.prog, classes: p.classes, start: start })
+    }
+
+    /// 从 `start` 起在 `base[0..n]` 上执行一次匹配，成功返回结束位置。
+    fn run_at(self: &Regex, base: *const u8, n: i32, start: i32) -> Option<i32> {
+        let plen = self.prog.len();
+        let sp_pc: Vec<i32> = Vec::new();
+        let sp_pos: Vec<i32> = Vec::new();
+        let pc = self.start;
+        let pos = start;
+        let steps = 0;
+        // 步数上限：正常模式远用不到；病态回溯模式（a*a*a*b）会被截断为不匹配。
+        let limit = 2000000 + (n + 1) * (plen + 1) * 8;
+        let done = false;
+        let result: Option<i32> = None;
+        while !done {
+            steps = steps + 1;
+            if steps > limit {
+                done = true;
+            } else {
+                let inst = match self.prog.get(pc) {
+                    Some(i) => i,
+                    None => Inst::Match
+                };
+                let failed = false;
+                match inst {
+                    Inst::Char(c, next) => {
+                        if pos < n && (*(base.offset(pos)) as i32) == c {
+                            pc = next;
+                            pos = pos + 1;
+                        } else {
+                            failed = true;
+                        };
+                    },
+                    Inst::Any(next) => {
+                        let b = if pos < n { *(base.offset(pos)) as i32 } else { -1 };
+                        if pos < n && b != 10 {
+                            pc = next;
+                            pos = pos + 1;
+                        } else {
+                            failed = true;
+                        };
+                    },
+                    Inst::Class(off, next) => {
+                        if pos < n && self.classes.get(off + (*(base.offset(pos)) as i32)) != 0 {
+                            pc = next;
+                            pos = pos + 1;
+                        } else {
+                            failed = true;
+                        };
+                    },
+                    Inst::Split(a, b) => {
+                        sp_pc.push(b);
+                        sp_pos.push(pos);
+                        pc = a;
+                    },
+                    Inst::StartAnchor(next) => {
+                        if pos == 0 {
+                            pc = next;
+                        } else {
+                            failed = true;
+                        };
+                    },
+                    Inst::EndAnchor(next) => {
+                        if pos == n {
+                            pc = next;
+                        } else {
+                            failed = true;
+                        };
+                    },
+                    Inst::Match => {
+                        result = Some(pos);
+                        done = true;
+                    }
+                };
+                if failed {
+                    match sp_pc.pop() {
+                        Some(p) => {
+                            match sp_pos.pop() {
+                                Some(q) => {
+                                    pc = p;
+                                    pos = q;
+                                },
+                                None => { done = true; }
+                            }
+                        },
+                        None => { done = true; }
+                    };
+                };
+            };
+        };
+        result
+    }
+
+    /// 从字节位置 `start` 起查找首个匹配，返回字节区间 `[start, end)`（`^` 仍只匹配文本开头）。
+    pub fn find_from(self: &Regex, text: String, start: i32) -> Option<(i32, i32)> {
+        let n = text.len();
+        let base = text.as_str_ptr() as *const u8;
+        let cur = if start < 0 { 0 } else { start };
+        let done = false;
+        let found: Option<(i32, i32)> = None;
+        while !done {
+            if cur > n {
+                done = true;
+            } else {
+                match self.run_at(base, n, cur) {
+                    Some(e) => {
+                        found = Some((cur, e));
+                        done = true;
+                    },
+                    None => { cur = cur + 1; }
+                };
+            };
+        };
+        found
+    }
+
+    /// 在 `text` 中查找首个匹配，返回字节区间 `[start, end)`。
+    pub fn find(self: &Regex, text: String) -> Option<(i32, i32)> {
+        self.find_from(text, 0)
+    }
+
+    /// 是否存在匹配。
+    pub fn is_match(self: &Regex, text: String) -> bool {
+        match self.find(text) {
+            Some(_) => true,
+            None => false
+        }
+    }
+
+    /// 替换首个匹配（`rep` 按字面量处理，不解释 `$`）。
+    pub fn replace_first(self: &Regex, text: String, rep: String) -> String {
+        match self.find(text) {
+            Some(m) => {
+                let head = text.substring(0, m.0);
+                let tail = text.substring(m.1, text.len());
+                head + rep + tail
+            },
+            None => text
+        }
+    }
+
+    /// 替换全部非重叠匹配（`rep` 按字面量处理）。
+    pub fn replace_all(self: &Regex, text: String, rep: String) -> String {
+        let parts: Vec<String> = Vec::new();
+        let n = text.len();
+        let last = 0;
+        let pos = 0;
+        let done = false;
+        while !done {
+            if pos > n {
+                done = true;
+            } else {
+                match self.find_from(text, pos) {
+                    Some(m) => {
+                        let s = m.0;
+                        let e = m.1;
+                        if s > last {
+                            parts.push(text.substring(last, s));
+                        };
+                        parts.push(rep);
+                        last = e;
+                        if e == s {
+                            // 空匹配：跳过该字节边界，避免死循环
+                            pos = e + 1;
+                        } else {
+                            pos = e;
+                        };
+                    },
+                    None => { done = true; }
+                };
+            };
+        };
+        if last < n {
+            parts.push(text.substring(last, n));
+        };
+        parts.join("")
+    }
+
+    /// 按匹配切分 `text`（忽略空匹配，不会切出空段）。
+    pub fn split(self: &Regex, text: String) -> Vec<String> {
+        let parts: Vec<String> = Vec::new();
+        let n = text.len();
+        let last = 0;
+        let pos = 0;
+        let done = false;
+        while !done {
+            if pos > n {
+                done = true;
+            } else {
+                match self.find_from(text, pos) {
+                    Some(m) => {
+                        let s = m.0;
+                        let e = m.1;
+                        if e == s {
+                            pos = s + 1;
+                        } else {
+                            parts.push(text.substring(last, s));
+                            last = e;
+                            pos = e;
+                        };
+                    },
+                    None => {
+                        parts.push(text.substring(last, n));
+                        done = true;
+                    }
+                };
+            };
+        };
+        parts
+    }
+}
+
+/// 便捷函数：判断 `pattern` 是否匹配 `text`（每次调用重新编译）。
+pub fn is_match(pattern: String, text: String) -> Result<bool, Error> {
+    let re = Regex::new(pattern)?;
+    Ok(re.is_match(text))
+}

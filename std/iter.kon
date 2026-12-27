@@ -121,6 +121,71 @@ pub trait Iterator {
         FilterMap { inner: self, f: f }
     }
 
+    /// 返回首个使 `f` 为真的元素（短路）。
+    fn find(self: &Self, f: fn(Self::Item) -> bool) -> Option<Self::Item> {
+        let done = false;
+        let out = None;
+        while !done {
+            match self.next() {
+                Some(v) => {
+                    if f(v) {
+                        out = Some(v);
+                        done = true;
+                    };
+                },
+                None => { done = true; }
+            }
+        };
+        out
+    }
+
+    /// 对每个元素调用 `f`，返回首个 `Some` 结果（短路）。
+    fn find_map<B>(self: &Self, f: fn(Self::Item) -> Option<B>) -> Option<B> {
+        let done = false;
+        let out: Option<B> = None;
+        while !done {
+            match self.next() {
+                Some(v) => {
+                    match f(v) {
+                        Some(m) => {
+                            out = Some(m);
+                            done = true;
+                        },
+                        None => {}
+                    }
+                },
+                None => { done = true; }
+            }
+        };
+        out
+    }
+
+    /// 返回首个使 `f` 为真的元素的下标（从 0 起，短路）。
+    fn position(self: &Self, f: fn(Self::Item) -> bool) -> Option<i32> {
+        let done = false;
+        let out: Option<i32> = None;
+        let idx = 0;
+        while !done {
+            match self.next() {
+                Some(v) => {
+                    if f(v) {
+                        out = Some(idx);
+                        done = true;
+                    };
+                    idx = idx + 1;
+                },
+                None => { done = true; }
+            }
+        };
+        out
+    }
+
+    /// 每 `step` 个元素取一个（`step <= 1` 等价于原迭代器）。
+    fn step_by(self: Self, step: i32) -> StepBy<Self> {
+        StepBy { inner: self, step: step, first: true }
+    }
+
+
     /// 最多取前 `n` 个元素。
     fn take(self: Self, n: i32) -> Take<Self> {
         Take { inner: self, remaining: n }
@@ -318,6 +383,63 @@ impl<I: Iterator, J: Iterator> Iterator for Zip<I, J> {
     }
 }
 
+/// `step_by` 适配器：每 `step` 个元素产出下一个（首次调用取第 0 个）。
+pub struct StepBy<I> {
+    inner: I,
+    step: i32,
+    first: bool,
+}
+
+impl<I: Iterator> Iterator for StepBy<I> {
+    type Item = I::Item;
+    fn next(self: &Self) -> Option<I::Item> {
+        let step = if self.step < 1 { 1 } else { self.step };
+        let skip = if self.first { 0 } else { step - 1 };
+        self.first = false;
+        let k = 0;
+        while k < skip {
+            match self.inner.next() {
+                Some(_) => { k = k + 1; },
+                None => { return None; }
+            };
+        };
+        self.inner.next()
+    }
+}
+
+/// 可重复从头遍历的迭代器：`cycle` 依赖 `restart_clone` 复制一份初始迭代器。
+/// 目前由标准基础迭代器（`Range`/`RangeInclusive`/`VecIntoIter`/`ListIntoIter`/`StringBytes`）实现；
+/// 链式适配器（`map`/`filter` 等）暂不支持 `cycle`（泛型 `Clone` 约束尚未进 std）。
+pub trait Cycleable: Iterator {
+    /// 返回一个与当前状态相同的独立迭代器副本。
+    fn restart_clone(self: &Self) -> Self;
+
+    /// 无限循环迭代器：每轮结束从保存的初始副本重新开始（空迭代器立即返回 `None`）。
+    fn cycle(self: Self) -> Cycle<Self> {
+        let saved = self.restart_clone();
+        Cycle { inner: self, saved: saved }
+    }
+}
+
+/// `cycle` 适配器：反复从头遍历（持有原始迭代器的副本）。
+pub struct Cycle<I> {
+    inner: I,
+    saved: I,
+}
+
+impl<I: Iterator + Cycleable> Iterator for Cycle<I> {
+    type Item = I::Item;
+    fn next(self: &Self) -> Option<I::Item> {
+        match self.inner.next() {
+            Some(v) => Some(v),
+            None => {
+                self.inner = self.saved.restart_clone();
+                self.inner.next()
+            }
+        }
+    }
+}
+
 /// 半开区间迭代器 `[start, end)`，元素为递增的 `i32`。
 pub struct Range {
     cur: i32,
@@ -439,5 +561,69 @@ impl<T> ToIter for List<T> {
     type Iter = ListIntoIter<T>;
     fn to_iter(self: Self) -> ListIntoIter<T> {
         ListIntoIter { xs: self, idx: 0 }
+    }
+}
+
+// ---- 标准基础迭代器的 `Cycleable` 实现（按游标位置复制一份独立迭代器）----
+
+impl Cycleable for Range {
+    fn restart_clone(self: &Range) -> Range {
+        Range { cur: self.cur, end: self.end }
+    }
+}
+
+impl Cycleable for RangeInclusive {
+    fn restart_clone(self: &RangeInclusive) -> RangeInclusive {
+        RangeInclusive { cur: self.cur, end: self.end, done: self.done }
+    }
+}
+
+impl<T> Cycleable for VecIntoIter<T> {
+    fn restart_clone(self: &VecIntoIter<T>) -> VecIntoIter<T> {
+        VecIntoIter { vec: self.vec, idx: self.idx }
+    }
+}
+
+impl Cycleable for StringBytes {
+    fn restart_clone(self: &StringBytes) -> StringBytes {
+        StringBytes { s: self.s, idx: self.idx }
+    }
+}
+
+impl<T> Cycleable for ListIntoIter<T> {
+    fn restart_clone(self: &ListIntoIter<T>) -> ListIntoIter<T> {
+        ListIntoIter { xs: self.xs, idx: self.idx }
+    }
+}
+
+// ---- 标准迭代器的 `Clone` 实现（按游标位置复制一份独立迭代器）----
+
+impl Clone for Range {
+    fn clone(self: &Range) -> Range {
+        Range { cur: self.cur, end: self.end }
+    }
+}
+
+impl Clone for RangeInclusive {
+    fn clone(self: &RangeInclusive) -> RangeInclusive {
+        RangeInclusive { cur: self.cur, end: self.end, done: self.done }
+    }
+}
+
+impl<T> Clone for VecIntoIter<T> {
+    fn clone(self: &VecIntoIter<T>) -> VecIntoIter<T> {
+        VecIntoIter { vec: self.vec, idx: self.idx }
+    }
+}
+
+impl Clone for StringBytes {
+    fn clone(self: &StringBytes) -> StringBytes {
+        StringBytes { s: self.s, idx: self.idx }
+    }
+}
+
+impl<T> Clone for ListIntoIter<T> {
+    fn clone(self: &ListIntoIter<T>) -> ListIntoIter<T> {
+        ListIntoIter { xs: self.xs, idx: self.idx }
     }
 }

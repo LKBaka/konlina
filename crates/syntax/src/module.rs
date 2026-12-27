@@ -635,6 +635,12 @@ impl ModuleTable {
                 ResolveOutcome::NotFound { prefix_resolved: false } => {
                     if from.is_empty() {
                         self.maybe_external(segs)
+                    } else if from.first().map(|s| s.as_str()) == Some("std")
+                        && segs[0] != "std"
+                    {
+                        // 标准库模块与用户根模块隔离：`std` 内部只能按 `std::...` 回退到根，
+                        // 用户根部的同名模块/类型/函数不得泄漏进标准库名字解析。
+                        self.maybe_external(segs)
                     } else {
                         match self.walk_from_module(&[], segs, from) {
                             ResolveOutcome::NotFound { prefix_resolved: false } => self.maybe_external(segs),

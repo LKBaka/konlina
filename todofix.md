@@ -292,3 +292,11 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 - 热点：`infer_binary`/`Call`/`If`/`Block`/`Tuple`/`Array`/`Index`/`Match` 每个节点都 `apply_env(env, sub)` 整表克隆环境（空替换也克隆）；`generalize` 每条语句 `env_ftv` 全扫；`compose` 每条语句克隆累计替换。
 - 修复：`Env` 改 `Rc<HashMap<u32, Scheme>>`（空替换 O(1) 克隆，写处 `Rc::make_mut`）；`infer_let` 只对含 `TyVar` 的 `live` 绑定应用替换（`apply_env_live`），单态值直接 `Scheme::mono`；`generalize` 对无自由变量类型快返；`compose` 空替换快返、`total` 原地并入。
 - 实测（debug）：N=3000 12.0s→0.30s，N=6000 44.7s→0.59s，N=12000 204s→1.30s，N=24000 2.51s。全量 195 项通过。
+
+
+## 2026-12-27 续：std::regex + std::iter find/find_map/position/step_by/cycle
+
+- std/regex.kon：纯 Konlina 回溯式 VM 正则引擎（字节语义），支持字面量/`.`/`^`/`$`/`[...]`（含范围/取反/`\d\w\s`）/分组/`|`/`*+?`/转义；API Regex::new/find/find_from/is_match/replace_first/replace_all/split 与自由函数 is_match；错误消息齐全。不支持 {m,n}、非贪婪、捕获组、Unicode。std/mod.kon 加 pub mod regex。
+- std/iter.kon：Iterator 加 find/find_map/position/step_by(+StepBy)；cycle 用 Cycleable trait（restart_clone）+ Cycle<I>，为 Range/RangeInclusive/VecIntoIter/ListIntoIter/StringBytes 实现 Cycleable 与 Clone；链式适配器暂不支持 cycle。
+- 修 bug：lower.rs lower_pattern 不再把模块/单段项当单元变体（避免 mod m 抢占 Some(m) 绑定）；syntax module.rs resolve_path 的 std 模块不再回退根模块（隔离用户根同名项）。
+- 测试：e2e 3 项（std_regex_is_match_find_replace_split、std_iter_find_position_step_cycle、pattern_binding_not_shadowed_by_module_or_item_name），全量 198 项通过。

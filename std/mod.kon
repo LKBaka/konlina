@@ -19,3 +19,4 @@ pub mod error;
 pub mod gc;
 pub mod io;
 pub mod time;
+pub mod regex;

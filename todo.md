@@ -633,3 +633,20 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
   - `Scheme::generalize`：`ty.ftv()` 为空直接返回 mono，不再 `env_ftv(env)` 全环境扫描。
   - `compose`：任一为空直接返回另一个的克隆；`infer_let` 里 `total` 改为原地并入 `s_step`（按旧 total 展开后 insert），不再每条语句克隆累计替换。
 - **实测**（debug，2MB 栈探针，无 std）：N=3000 12.0s→0.30s；N=6000 44.7s→0.59s；N=12000 204s→1.30s；N=24000 2.51s（线性）。全量 195 项通过。
+
+
+## 2026-12-27 续：`std::regex` 正则引擎 + `std::iter` 补 find/find_map/position/step_by/cycle
+
+- **`std/regex.kon`（新，纯 Konlina 实现）**：
+  - 字节语义（ASCII），节点池 + 回溯式 VM（`Inst` 除 `Split`/`Match` 外都显式带 `next`，因为编译器按 continuation 逆序发射；`sp_pc`/`sp_pos` 显式回溯栈；步数上限 `2000000 + (n+1)*(plen+1)*8` 防病态回溯）。
+  - 语法：字面量、`.`（不匹配 `\n`）、`^`/`$`（文本首尾）、`[...]`（范围、`[^...]`、类内 `\d\D\w\W\s\S` 与转义）、`(...)` 分组（不捕获）、`|`、贪婪 `*` `+` `?`、转义 `\n\t\r\f\v` 与标点。
+  - API：`Regex::new(String) -> Result<Regex, Error>`、`find`/`find_from`（返回 `Option<(i32,i32)>` 字节区间）、`is_match`、`replace_first`、`replace_all`（空匹配跳过 `e+1`）、`split`（忽略空匹配）；自由函数 `is_match(pattern, text)`。错误：`unclosed group`/`unclosed character class`/`quantifier has nothing to repeat`/`unmatched ')'`/`trailing backslash`/`unknown escape sequence`/`invalid character class range` 等。
+  - **限制**：不支持 `{m,n}`、非贪婪 `*?`、捕获组/反向引用、Unicode（按字节）。
+  - `std/mod.kon` 登记 `pub mod regex;`。
+- **`std/iter.kon`**：
+  - `Iterator` 新增 `find`、`find_map<B>`、`position`（下标从 0，短路）、`step_by(self, step) -> StepBy<Self>`（`step <= 1` 视为 1）+ `StepBy<I>`。
+  - `cycle`：新增 `trait Cycleable: Iterator { fn restart_clone(self: &Self) -> Self; fn cycle(self: Self) -> Cycle<Self> }` + `Cycle<I>`；为 `Range`/`RangeInclusive`/`VecIntoIter`/`ListIntoIter`/`StringBytes` 实现 `Cycleable` 与 `Clone`。**原因**：parser 不支持 trait 方法级 `where Self: Clone`；结构体方法内 `saved: self` 值复制共享同一对象（`self.inner = self.saved` 会写穿），必须 `restart_clone` 造独立副本。链式适配器（`Map`/`Filter` 等）暂不支持 `cycle`。`any`/`all` 原已存在。
+- **顺带修编译器 bug**：用户根模块/项名与模式绑定同名（如 `mod m` + std 的 `find_map` 里 `Some(m)`）导致 `unbound name m`。
+  - `crates/typeck/src/lower.rs` `lower_pattern`：`PatternKind::Binding` 只有解析到真正变体路径（`Found` 非 Module 且 canonical ≥ 2 段，如 `use Color::Red;` 的 `Red`）才按单元变体处理。
+  - `crates/syntax/src/module.rs` `resolve_path`：`std` 内部不再回退到根模块（只允许 `std::...` 回退），用户根部同名项不泄漏进标准库。
+- **测试**：e2e 新增 `std_regex_is_match_find_replace_split`、`std_iter_find_position_step_cycle`、`pattern_binding_not_shadowed_by_module_or_item_name`；全量 **198 项**通过。

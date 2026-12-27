@@ -3015,3 +3015,246 @@ fn main() -> i32 {
     );
     assert_eq!(code, 0);
 }
+
+#[test]
+fn std_regex_is_match_find_replace_split() {
+    let src = r##"
+use std::regex::{Regex, is_match};
+use std::string::from_i32;
+
+fn rx_ok(pat: String, text: String) -> String {
+    match Regex::new(pat) {
+        Ok(re) => if re.is_match(text) { "T" } else { "F" },
+        Err(_) => "E"
+    }
+}
+
+fn rx_find(pat: String, text: String) -> String {
+    match Regex::new(pat) {
+        Ok(re) => match re.find(text) {
+            Some(m) => from_i32(m.0) + "-" + from_i32(m.1),
+            None => "none"
+        },
+        Err(_) => "err"
+    }
+}
+
+fn rx_rep(pat: String, text: String, rep: String) -> String {
+    match Regex::new(pat) {
+        Ok(re) => re.replace_all(text, rep),
+        Err(_) => "err"
+    }
+}
+
+fn rx_rep1(pat: String, text: String, rep: String) -> String {
+    match Regex::new(pat) {
+        Ok(re) => re.replace_first(text, rep),
+        Err(_) => "err"
+    }
+}
+
+fn rx_split(pat: String, text: String) -> String {
+    match Regex::new(pat) {
+        Ok(re) => re.split(text).join("|"),
+        Err(_) => "err"
+    }
+}
+
+fn main() -> i32 {
+    print(rx_ok("abc", "xxabcyy")); print(",");
+    print(rx_ok("^abc$", "abc")); print(",");
+    print(rx_ok("^abc$", "xabc")); print(",");
+    print(rx_ok("a.c", "abc")); print(",");
+    print(rx_ok("a.c", "a\nc")); print(",");
+    print(rx_ok("^[a-c]+$", "abcabc")); print(",");
+    print(rx_ok("^[^0-9]+$", "abc")); print(",");
+    print(rx_ok("^[^0-9]+$", "ab3")); print(",");
+    print(rx_ok("^\\d+$", "12345")); print(",");
+    print(rx_ok("^\\w+$", "a_1Z")); print(",");
+    print(rx_ok("a\\sb", "a b")); print(",");
+    print(rx_ok("^(cat|dog)$", "dog")); print(",");
+    print(rx_ok("^(cat|dog)$", "cow")); print(",");
+    print(rx_ok("^(ab)+$", "ababab")); print(",");
+    print(rx_ok("^a*b$", "aaab")); print(",");
+    print(rx_ok("^ab?c$", "ac")); print(",");
+    print(rx_ok("^ab?c$", "abbc")); print(",");
+    print(rx_ok("^a\\.b$", "a.b")); print(",");
+    print(rx_ok("^a\\.b$", "axb")); print(",");
+    print(rx_ok("^[\\d-]+$", "1-2")); print("|");
+    print(rx_ok("(", "")); print(rx_ok("[a-", "")); print(rx_ok("*", ""));
+    print(rx_ok("a)", "")); print(rx_ok("\\q", "")); print(rx_ok("[z-a]", "")); print("|");
+    print(rx_find("o", "hello world")); print(",");
+    print(rx_find("l+", "hello")); print(",");
+    print(rx_find("\\d+", "ab123cd")); print(",");
+    print(rx_find("^", "abc")); print(",");
+    print(rx_find("$", "abc")); print(",");
+    print(rx_find("z", "abc")); print("|");
+    print(rx_rep("-", "a-b-c", "::")); print(",");
+    print(rx_rep("aa", "aaaa", "b")); print(",");
+    print(rx_rep("", "abc", "-")); print(",");
+    print(rx_rep("abc", "abc", "")); print(",");
+    print(rx_rep("\\d+", "a12b345c", "#")); print(",");
+    print(rx_rep1("o", "foo boo", "0")); print("|");
+    print(rx_split("\\d+", "a12b345c")); print(",");
+    print(rx_split("\\s+", "  hello   world  ")); print(",");
+    print(rx_split("", "abc")); print(",");
+    print(rx_split("z", "abc")); print("|");
+    match is_match("^ok$", "ok") {
+        Ok(b) => { if b { print("T"); } else { print("F"); }; },
+        Err(_) => { print("E"); }
+    };
+    print("\n");
+    0
+}
+"##;
+    let (code, out) = build_and_run_std("std_regex", src);
+    assert_eq!(
+        out,
+        "T,T,F,T,F,T,T,F,T,T,T,T,F,T,T,T,F,T,F,T|EEEEEE|4-5,2-4,2-5,0-0,3-3,none|\
+         a::b::c,bb,-a-b-c-,,a#b#c,f0o boo|a|b|c,|hello|world|,,abc|T\n"
+    );
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn std_iter_find_position_step_cycle() {
+    let src = r#"
+use std::iter::{range, ToIter};
+use std::string::from_i32;
+use std::vec::Vec;
+
+fn join_ints(v: &Vec<i32>) -> String {
+    let s = "";
+    let i = 0;
+    while i < v.len() {
+        if i > 0 { s = s + " "; };
+        match v.get(i) {
+            Some(x) => { s = s + from_i32(x); },
+            None => {}
+        };
+        i = i + 1;
+    };
+    s
+}
+
+fn main() -> i32 {
+    let a = range(0, 10);
+    match a.find(|x| x > 5) {
+        Some(v) => { print(v); },
+        None => { print("none"); }
+    };
+    print("|");
+    let b = range(0, 10);
+    match b.find(|x| x > 100) {
+        Some(_) => { print("some"); },
+        None => { print("none"); }
+    };
+    print("|");
+    let c = range(0, 10);
+    match c.find_map(|x| if x % 3 == 2 { Some(x * 10) } else { None }) {
+        Some(v) => { print(v); },
+        None => { print("none"); }
+    };
+    print("|");
+    let d = range(0, 10);
+    match d.position(|x| x * x > 30) {
+        Some(v) => { print(v); },
+        None => { print("none"); }
+    };
+    print("|");
+    let e = range(0, 5);
+    match e.position(|x| x > 100) {
+        Some(_) => { print("some"); },
+        None => { print("none"); }
+    };
+    print("|");
+    let s: Vec<i32> = range(0, 10).step_by(3).collect();
+    print(join_ints(&s)); print("|");
+    let s2: Vec<i32> = range(0, 7).step_by(2).collect();
+    print(join_ints(&s2)); print("|");
+    let s3: Vec<i32> = range(0, 3).step_by(0).collect();
+    print(join_ints(&s3)); print("|");
+    let cyc: Vec<i32> = range(1, 4).cycle().take(7).collect();
+    print(join_ints(&cyc)); print("|");
+    let v: Vec<i32> = Vec::new();
+    v.push(7); v.push(8);
+    let vc: Vec<i32> = v.to_iter().cycle().take(5).collect();
+    print(join_ints(&vc)); print("|");
+    let ec: Vec<i32> = range(0, 0).cycle().take(3).collect();
+    print(ec.len()); print("|");
+    let f = range(0, 5);
+    if f.any(|x| x == 3) { print("T"); } else { print("F"); };
+    let g = range(0, 5);
+    if g.all(|x| x < 5) { print("T"); } else { print("F"); };
+    let h = range(0, 5);
+    if h.all(|x| x < 4) { print("T"); } else { print("F"); };
+    print("|");
+    let vi: Vec<i32> = Vec::new();
+    vi.push(4); vi.push(9); vi.push(16);
+    let it = vi.to_iter();
+    match it.find_map(|x| if x > 10 { Some(x) } else { None }) {
+        Some(x) => { print(x); },
+        None => { print("none"); }
+    };
+    print("|");
+    let it2 = vi.to_iter();
+    match it2.position(|x| x == 9) {
+        Some(x) => { print(x); },
+        None => { print("none"); }
+    };
+    print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("std_iter_more", src);
+    assert_eq!(
+        out,
+        "6|none|20|6|none|0 3 6 9|0 2 4 6|0 1 2|1 2 3 1 2 3 1|7 8 7 8 7|0|TTF|16|1\n"
+    );
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn pattern_binding_not_shadowed_by_module_or_item_name() {
+    // 用户根模块/项名不得抢占 `match` 模式里的局部绑定名（含标准库合成默认方法体）。
+    let src = r#"
+use std::iter::{range, ToIter};
+use std::option::Option;
+
+mod m { pub fn f() -> i32 { 1 } }
+mod v { pub fn g() -> i32 { 2 } }
+
+fn main() -> i32 {
+    let o: Option<i32> = Some(7);
+    match o {
+        Some(m) => { print(m); },
+        None => {}
+    };
+    print(" ");
+    let p: Option<i32> = Some(9);
+    match p {
+        Some(v) => { print(v); },
+        None => {}
+    };
+    print(" ");
+    print(m::f() + v::g());
+    print(" ");
+    let r = range(0, 10);
+    match r.find(|x| x > 5) {
+        Some(v) => { print(v); },
+        None => { print("none"); }
+    };
+    print(" ");
+    let r2 = range(0, 10);
+    match r2.find_map(|x| if x > 3 { Some(x * 2) } else { None }) {
+        Some(m) => { print(m); },
+        None => { print("none"); }
+    };
+    print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("pat_bind_mod", src);
+    assert_eq!(out, "7 9 3 6 8\n");
+    assert_eq!(code, 0);
+}
