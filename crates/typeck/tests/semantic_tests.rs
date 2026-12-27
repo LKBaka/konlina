@@ -1033,3 +1033,16 @@ fn match_and_if_arm_literals_inherit_previous_arm_type() {
     checked_ok("fn f(x: u32) -> u32 { if true { x } else { 0 } }");
     checked_ok("fn f(x: i64) -> i64 { match true { true => x, false => 0 } }");
 }
+
+#[test]
+fn tuple_equality_is_structural_and_respects_element_bounds() {
+    checked_ok("fn f(a: (i32, i32), b: (i32, i32)) -> bool { a == b }");
+    checked_ok("fn f(a: (i32, String), b: (i32, String)) -> bool { a != b }");
+    checked_ok("fn f(a: (i32, (i32, bool))) -> bool { a == (1, (2, true)) }");
+    checked_ok("use std::option::Option;\nfn f(a: Option<(i32, i32)>) -> bool { a == Some((1, 2)) }");
+    checked_ok("fn f(a: List<(i32, i32)>) -> bool { a == a }");
+    let msg = check_err("struct Q { v: i32 }\nfn f(a: (i32, Q), b: (i32, Q)) -> bool { a == b }");
+    assert!(msg.contains("Eq"), "{}", msg);
+    let msg = check_err("fn f(a: (i32, i32), b: (i32, i32, i32)) -> bool { a == b }");
+    assert!(msg.contains("arity") || msg.contains("mismatch"), "{}", msg);
+}

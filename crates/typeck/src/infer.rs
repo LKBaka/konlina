@@ -1826,7 +1826,12 @@ impl Inferencer {
                 tr,
                 "Eq" | "PartialEq" | "Clone" | "Copy" | "Ord" | "PartialOrd" | "Hash" | "Debug"
             ),
-            Ty::Fun(..) | Ty::Tuple(_) => false,
+            Ty::Fun(..) => false,
+            // 元组：元素都满足 `Eq`/`PartialEq` 时元组也满足（MIR 逐元素结构化比较）
+            Ty::Tuple(elems) => {
+                matches!(tr, "Eq" | "PartialEq")
+                    && elems.iter().all(|e| self.satisfies(e, tr))
+            }
         }
     }
 

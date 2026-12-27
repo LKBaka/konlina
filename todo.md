@@ -594,3 +594,16 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - `std/iter.kon`：适配器 `MapIter/FilterIter/FilterMapIter/TakeIter/SkipIter/EnumerateIter/ZipIter` → `Map/Filter/FilterMap/Take/Skip/Enumerate/Zip`；集合迭代器 `VecIter/ListIter` → `VecIntoIter/ListIntoIter`（Rust 叫 `IntoIter`，本模块 Vec/List 两个都要，前缀区分）。`std/hashmap.kon`/`hashset.kon`/`ordmap.kon` 同步改 `VecIntoIter`。
 - `crates/typeck/src/lower.rs`：`is_builtin_type` 删掉残留占位名 `"Map"`（否则 std 里新结构体 `Map` 的构造被当内置类型报 arity 0）。
 - 全量 191 项通过。
+
+
+## 2026-12-27：元组 `==`/`!=`（结构化 Eq）+ String::join/repeat/replace
+
+- **typeck**（`crates/typeck/src/infer.rs` `satisfies`）：`Ty::Tuple(elems)` 在 `Eq`/`PartialEq` 下按元素递归判断（`elems.iter().all(|e| self.satisfies(e, tr))`）；其余 trait（Hash/Ord/Clone/Debug）仍为 false。于是 `(i32, String) ==`、`Option<(i32,i32)> ==`、`List<(i32,i32)> ==`、`fn same<T: Eq>` 传元组、`()` 都通过；`(i32, 无Eq类型) ==` 在类型检查期报不满足 Eq。
+- **MIR**（`crates/mir/src/lower.rs`）：`lower_binary` 在 Eq/Ne 且左值为 `Ty::Tuple` 时走 `lower_tuple_eq`——按槽位 `16 + i*8` 取出两侧元素，`lower_value_eq` 递归比较（标量 `MirBinOp::Eq`、String 调 `String::equals`、元组递归、其余复合类型（Option/List/Vec/struct/enum）调 `try_operator_overload` 的 `eq` 方法），首个不等即短路（res 初始 true，fail 块置 false）；`!=` 最后取反；空元组恒等。
+- **std/string.kon**：
+  - `String::repeat(n)`（`n <= 0` 或空串返回空串）；
+  - `String::replace(pat, rep)`（非重叠替换，两遍扫描按最终长度一次分配；`pat` 为空串时在每个字节边界插入 `rep`，与 Rust 一致）；
+  - `impl Vec<String> { pub fn join(self: &Vec<String>, sep: String) -> String }`（空列表返回空串，单遍按总长分配）；
+  - 新增私有辅助 `match_at`（`buf[i..i+pn] == pat`）与 `copy_into`；顺带把 `contains`/`split` 里重复的内层匹配循环改为调用 `match_at`（代码更短、嵌套更浅；原先 `replace` 内联两层嵌套 while 时在 debug 2MB 测试线程栈上触发 MIR 降级栈溢出，重构后恢复）。
+- **测试**：semantic 新增 `tuple_equality_is_structural_and_respects_element_bounds`；e2e 新增 `tuple_structural_equality`、`std_string_repeat_replace_and_vec_join`。全量 194 项通过。
+- **限制**：元组暂不支持 `Hash`/`Ord`（`HashMap<(i32,i32), _>` 仍不行）；`join` 仅对 `Vec<String>`（特化 impl），`List<String>` 尚未提供。

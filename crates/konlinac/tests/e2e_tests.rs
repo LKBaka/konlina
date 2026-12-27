@@ -2895,3 +2895,123 @@ fn main() -> i32 {
     );
     assert_eq!(code, 0);
 }
+
+#[test]
+fn tuple_structural_equality() {
+    let src = r#"
+use std::option::Option;
+
+struct P { x: i32, y: i32 }
+impl Eq for P {
+    fn eq(self: &P, other: P) -> bool {
+        if self.x == other.x { self.y == other.y } else { false }
+    }
+}
+
+fn same<T: Eq>(a: T, b: T) -> bool { a == b }
+
+fn main() -> i32 {
+    let a = (1, 2);
+    let b = (1, 2);
+    let c = (1, 3);
+    print(a == b); print(" "); print(a == c); print(" "); print(a != c); print(" "); print(a != b); print("\n");
+
+    let s1 = (1, "hi");
+    let s2 = (1, "hi");
+    let s3 = (1, "yo");
+    print(s1 == s2); print(" "); print(s1 == s3); print(" "); print(s1 != s3); print("\n");
+
+    let n1 = (1, (2, 3));
+    let n2 = (1, (2, 3));
+    let n3 = (1, (2, 4));
+    print(n1 == n2); print(" "); print(n1 == n3); print(" "); print(n1 != n3); print("\n");
+
+    let o1 = (Some(1), [1, 2]);
+    let o2 = (Some(1), [1, 2]);
+    let o3 = (Some(2), [1, 2]);
+    print(o1 == o2); print(" "); print(o1 == o3); print("\n");
+
+    let p1 = (P { x: 1, y: 2 }, 3);
+    let p2 = (P { x: 1, y: 2 }, 3);
+    let p3 = (P { x: 1, y: 9 }, 3);
+    print(p1 == p2); print(" "); print(p1 == p3); print("\n");
+
+    print(same((1, "a"), (1, "a"))); print(" "); print(same((1, "a"), (2, "a"))); print("\n");
+
+    let q1: Option<(i32, i32)> = Some((1, 2));
+    let q2: Option<(i32, i32)> = Some((1, 2));
+    let q3: Option<(i32, i32)> = Some((1, 3));
+    print(q1 == q2); print(" "); print(q1 == q3); print("\n");
+
+    let l1 = [(1, 2), (3, 4)];
+    let l2 = [(1, 2), (3, 4)];
+    let l3 = [(1, 2), (3, 5)];
+    print(l1 == l2); print(" "); print(l1 == l3); print("\n");
+
+    let u1 = ();
+    let u2 = ();
+    print(u1 == u2); print(" ");
+    print((1, (2, 3)) == (1, (2, 3))); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("tuple_eq", src);
+    assert_eq!(
+        out,
+        "true false true false\n\
+         true false true\n\
+         true false true\n\
+         true false\n\
+         true false\n\
+         true false\n\
+         true false\n\
+         true false\n\
+         true true\n"
+    );
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn std_string_repeat_replace_and_vec_join() {
+    let src = r#"
+use std::vec::Vec;
+
+fn main() -> i32 {
+    print("ab".repeat(3)); print("|");
+    print("x".repeat(0)); print("|");
+    print("x".repeat(-2)); print("|");
+    print("".repeat(5)); print("|");
+    print("abc".repeat(1)); print("\n");
+
+    print("a-b-c".replace("-", "::")); print("|");
+    print("hello world".replace("o", "0")); print("|");
+    print("aaaa".replace("aa", "b")); print("|");
+    print("abc".replace("z", "!")); print("|");
+    print("abc".replace("abc", "")); print("|");
+    print("abc".replace("", "-")); print("|");
+    print("".replace("", "-")); print("|");
+    print("abc".replace("", "")); print("|");
+    print("a,b,,c".replace(",", ";")); print("\n");
+
+    let parts: Vec<String> = "hello, world, konlina".split(", ");
+    print(parts.join("-")); print("|");
+    print(parts.join("")); print("|");
+    let empty: Vec<String> = Vec::new();
+    print("["); print(empty.join(",")); print("]"); print("|");
+    let one: Vec<String> = Vec::new();
+    one.push("solo");
+    print(one.join("--")); print("|");
+    print("  a  b  c  ".trim().split(" ").join("_"));
+    print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("str_repeat_replace_join", src);
+    assert_eq!(
+        out,
+        "ababab||||abc\n\
+         a::b::c|hell0 w0rld|bb|abc||-a-b-c-|-|abc|a;b;;c\n\
+         hello-world-konlina|helloworldkonlina|[]|solo|a__b__c\n"
+    );
+    assert_eq!(code, 0);
+}

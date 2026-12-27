@@ -109,16 +109,7 @@ impl String {
         let b = sub as *const u8;
         let i = 0;
         while i + sn <= n {
-            let ok = true;
-            let j = 0;
-            while j < sn {
-                if *(a.offset(i + j)) != *(b.offset(j)) {
-                    ok = false;
-                    break;
-                };
-                j = j + 1;
-            };
-            if ok {
+            if match_at(a, b, i, sn) {
                 return true;
             };
             i = i + 1;
@@ -193,16 +184,7 @@ impl String {
         let start = 0;
         let i = 0;
         while i + sn <= n {
-            let ok = true;
-            let j = 0;
-            while j < sn {
-                if *(a.offset(i + j)) != *(b.offset(j)) {
-                    ok = false;
-                    break;
-                };
-                j = j + 1;
-            };
-            if ok {
+            if match_at(a, b, i, sn) {
                 out.push(from_buf(a.offset(start), i - start));
                 i = i + sn;
                 start = i;
@@ -212,6 +194,87 @@ impl String {
         };
         out.push(from_buf(a.offset(start), n - start));
         out
+    }
+
+    /// 重复自身 `n` 次（`n <= 0` 或空串返回空串）。
+    pub fn repeat(self: &String, n: i32) -> String {
+        if n <= 0 {
+            return "";
+        };
+        let m = self.len();
+        if m == 0 {
+            return "";
+        };
+        let total = m * n;
+        let dst = konlina_rt_raw_alloc((total + 1) as i64);
+        let src = self as *const u8;
+        let k = 0;
+        while k < n {
+            copy_into(dst, src, m, k * m);
+            k = k + 1;
+        };
+        *(dst.offset(total)) = 0 as u8;
+        dst as String
+    }
+
+    /// 把所有非重叠的 `pat` 替换为 `rep`（与 Rust `str::replace` 一致；
+    /// `pat` 为空串时在每个字节边界插入 `rep`，如 `"ab".replace("", "-") == "-a-b-"`）。
+    pub fn replace(self: &String, pat: String, rep: String) -> String {
+        let n = self.len();
+        let pn = pat.len();
+        let rn = rep.len();
+        let a = self as *const u8;
+        let b = pat as *const u8;
+        let c = rep as *const u8;
+        if pn == 0 {
+            let total = rn * (n + 1) + n;
+            let dst = konlina_rt_raw_alloc((total + 1) as i64);
+            let pos = 0;
+            let i = 0;
+            while i <= n {
+                copy_into(dst, c, rn, pos);
+                pos = pos + rn;
+                if i < n {
+                    *(dst.offset(pos)) = *(a.offset(i));
+                    pos = pos + 1;
+                };
+                i = i + 1;
+            };
+            *(dst.offset(total)) = 0 as u8;
+            return dst as String;
+        };
+        // 第一遍：统计非重叠匹配次数
+        let mut count = 0;
+        let mut i = 0;
+        while i + pn <= n {
+            if match_at(a, b, i, pn) {
+                count = count + 1;
+                i = i + pn;
+            } else {
+                i = i + 1;
+            };
+        };
+        if count == 0 {
+            return from_buf(a, n);
+        };
+        // 第二遍：按最终长度分配并逐段复制
+        let total = n + count * (rn - pn);
+        let dst = konlina_rt_raw_alloc((total + 1) as i64);
+        let mut pos = 0;
+        let mut i = 0;
+        while i < n {
+            if i + pn <= n && match_at(a, b, i, pn) {
+                copy_into(dst, c, rn, pos);
+                pos = pos + rn;
+                i = i + pn;
+            } else {
+                *(dst.offset(pos)) = *(a.offset(i));
+                pos = pos + 1;
+                i = i + 1;
+            };
+        };
+        *(dst.offset(total)) = 0 as u8;
+        dst as String
     }
 
     /// 解析十进制 `i32`（允许首尾空白与前导 `+`/`-`；非法或溢出返回 `None`）。
@@ -306,6 +369,68 @@ impl String {
             Some(acc as i64)
         }
     }
+}
+
+/// 用 `sep` 连接所有元素（空列表返回空串）；与 Rust `[..].join(sep)` 对应。
+impl Vec<String> {
+    pub fn join(self: &Vec<String>, sep: String) -> String {
+        let n = self.len();
+        if n == 0 {
+            return "";
+        };
+        let sn = sep.len();
+        let total = sn * (n - 1);
+        let mut sum = 0;
+        let mut i = 0;
+        while i < n {
+            match self.get(i) {
+                Some(s) => { sum = sum + s.len(); },
+                None => {}
+            };
+            i = i + 1;
+        };
+        let all = total + sum;
+        let dst = konlina_rt_raw_alloc((all + 1) as i64);
+        let sep_ptr = sep as *const u8;
+        let mut pos = 0;
+        let mut i = 0;
+        while i < n {
+            if i > 0 {
+                copy_into(dst, sep_ptr, sn, pos);
+                pos = pos + sn;
+            };
+            match self.get(i) {
+                Some(s) => {
+                    copy_into(dst, s as *const u8, s.len(), pos);
+                    pos = pos + s.len();
+                },
+                None => {}
+            };
+            i = i + 1;
+        };
+        *(dst.offset(all)) = 0 as u8;
+        dst as String
+    }
+}
+
+/// `buf[i..i+pn]` 是否与 `pat[0..pn]` 逐字节相等（调用方保证不越界）。
+fn match_at(buf: *const u8, pat: *const u8, i: i32, pn: i32) -> bool {
+    let j = 0;
+    while j < pn {
+        if *(buf.offset(i + j)) != *(pat.offset(j)) {
+            return false;
+        };
+        j = j + 1;
+    };
+    true
+}
+
+fn copy_into(dst: *mut u8, src: *const u8, n: i32, at: i32) {
+    let i = 0;
+    while i < n {
+        *(dst.offset(at + i)) = *(src.offset(i));
+        i = i + 1;
+    };
 }
 
 fn is_space(b: u8) -> bool {

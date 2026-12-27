@@ -270,3 +270,11 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 
 - std/iter.kon：MapIter→Map、FilterIter→Filter、FilterMapIter→FilterMap、TakeIter→Take、SkipIter→Skip、EnumerateIter→Enumerate、ZipIter→Zip、VecIter→VecIntoIter、ListIter→ListIntoIter；hashmap/hashset/ordmap 同步。
 - typeck/lower.rs：is_builtin_type 删残留占位 "Map"。全量 191 项通过。
+
+
+## 2026-12-27：元组 == / != 与 String::join/repeat/replace
+
+- typeck infer.rs satisfies：Ty::Tuple 对 Eq/PartialEq 按元素递归判断。
+- mir lower.rs：lower_binary 对元组 Eq/Ne 走 lower_tuple_eq（逐槽位 FieldGet + lower_value_eq 递归，短路），lower_value_eq 支持标量/String/元组/复合类型 eq 方法。
+- std/string.kon：String::repeat、String::replace（含空模式），impl Vec<String> join；新增 match_at/copy_into 辅助并把 contains/split 改为复用 match_at（消除深嵌套导致的 MIR 测试线程栈溢出）。
+- 测试：semantic 1 + e2e 2，全量 194 项通过。

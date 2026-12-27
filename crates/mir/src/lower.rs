@@ -1872,6 +1872,14 @@ impl<'a> FnLower<'a> {
         let lty = self.expr_ty(lhs)?;
         let operand_ty = self.ctx.mir_ty(&lty, lhs.span)?;
 
+        // 元组相等：逐元素结构化比较（元素可为标量、String、元组或实现了 Eq 的复合类型）
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            if let Ty::Tuple(elems) = strip_refs_ty(&lty).clone() {
+                let neg = matches!(op, BinOp::Ne);
+                return self.lower_tuple_eq(&elems, l, r, neg, span);
+            }
+        }
+
         // String 运算调用 std::string 中 `impl String` 的实现（内容拼接/逐字节比较）
         if operand_ty == MirTy::Str {
             return match op {
@@ -1950,6 +1958,105 @@ impl<'a> FnLower<'a> {
             },
         });
         Ok(MirOperand::Copy(res))
+    }
+
+    /// 元组 `==` / `!=`：逐元素比较并短路（首个不相等的元素决定结果）。
+    /// 元组是原语（无法在 std 里写 `impl Eq`），因此由编译器降级为逐槽位比较。
+    fn lower_tuple_eq(
+        &mut self,
+        elems: &[Ty],
+        l: MirOperand,
+        r: MirOperand,
+        negate: bool,
+        span: Span,
+    ) -> MResult<MirOperand> {
+        if elems.is_empty() {
+            return Ok(MirOperand::Const(MirConst::Bool(!negate)));
+        }
+        let res = self.temp(MirTy::Bool);
+        let fail_bb = self.new_block();
+        let done_bb = self.new_block();
+        let elem_bbs: Vec<BlockId> = (0..elems.len()).map(|_| self.new_block()).collect();
+        self.emit_stmt(MirStmt::Assign {
+            dest: res,
+            value: MirRvalue::Use(MirOperand::Const(MirConst::Bool(true))),
+        });
+        self.emit_term(MirTerminator::Goto(elem_bbs[0]));
+        for (i, ety) in elems.iter().enumerate() {
+            self.cur = Some(elem_bbs[i]);
+            let em = self.ctx.mir_ty(ety, span)?;
+            let li = self.field_get(&l, em, (16 + i * 8) as u32);
+            let ri = self.field_get(&r, em, (16 + i * 8) as u32);
+            let eq_i = self.lower_value_eq(ety, li, ri, span)?;
+            let next = if i + 1 < elems.len() { elem_bbs[i + 1] } else { done_bb };
+            self.emit_term(MirTerminator::Branch {
+                cond: eq_i,
+                then_block: next,
+                else_block: fail_bb,
+            });
+        }
+        self.cur = Some(fail_bb);
+        self.emit_stmt(MirStmt::Assign {
+            dest: res,
+            value: MirRvalue::Use(MirOperand::Const(MirConst::Bool(false))),
+        });
+        self.emit_term(MirTerminator::Goto(done_bb));
+        self.cur = Some(done_bb);
+        if negate {
+            let d = self.temp(MirTy::Bool);
+            self.emit_stmt(MirStmt::Assign {
+                dest: d,
+                value: MirRvalue::Unary {
+                    op: MirUnOp::Not,
+                    ty: MirTy::Bool,
+                    operand: MirOperand::Copy(res),
+                },
+            });
+            Ok(MirOperand::Copy(d))
+        } else {
+            Ok(MirOperand::Copy(res))
+        }
+    }
+
+    /// 单值相等：标量直接比较；String 调 `String::equals`；元组递归；其余复合类型调 `eq` 方法。
+    fn lower_value_eq(
+        &mut self,
+        ty: &Ty,
+        l: MirOperand,
+        r: MirOperand,
+        span: Span,
+    ) -> MResult<MirOperand> {
+        let base = strip_refs_ty(ty).clone();
+        if let Ty::Tuple(elems) = &base {
+            let elems = elems.clone();
+            return self.lower_tuple_eq(&elems, l, r, false, span);
+        }
+        let m = self.ctx.mir_ty(&base, span)?;
+        if m == MirTy::Str {
+            return Ok(self.raw_call("String::equals", vec![l, r], Some(MirTy::Bool)));
+        }
+        if is_scalar_mir(m) {
+            let d = self.temp(MirTy::Bool);
+            self.emit_stmt(MirStmt::Assign {
+                dest: d,
+                value: MirRvalue::Binary {
+                    op: MirBinOp::Eq,
+                    ty: m,
+                    lhs: l,
+                    rhs: r,
+                },
+            });
+            return Ok(MirOperand::Copy(d));
+        }
+        if is_composite_mir(m) {
+            if let Some(res) = self.try_operator_overload(&BinOp::Eq, &base, l, r, span)? {
+                return Ok(res);
+            }
+        }
+        Err(err(
+            format!("类型 {:?} 不支持相等比较（需要提供 `eq` 方法）", base),
+            span,
+        ))
     }
 
     /// 把 `a.b.c` 形式的左值拆成根局部绑定与逐级字段段（偏移、字段类型、机器类型）。
