@@ -622,3 +622,14 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
   - `crates/mir/src/lower.rs`：`lower_expr` 的 `Let` 臂迭代；`scan_boxed_in`/`collect_written_binds`/`collect_free_binds`/`collect_borrowed` 的 `Let` 臂迭代（bound 集合在链尾统一恢复）；`ModuleCtx.functions` 改存 `&'a HirFunction`（`ModuleCtx::new(hir: &'a HirProgram, ..)`），不再克隆整棵 HIR。
 - **验证**：2MB 栈探针（无 std）N=40/160/320/1000/1500/3000/6000 条语句全阶段通过（原先 N=25 即溢出）；用原始内联嵌套 while 版 `std/string.kon` 在 2MB 栈下编译通过。新增回归测试 `crates/mir/tests/lower_tests.rs::long_function_with_nested_while_compiles_on_small_stack`（200 条赋值 + `while` 内 `if` 内 `while`，显式 2MB 线程）。全量 **195 项**通过。
 - **观察（未改）**：推导仍为 O(n²)（每条语句 `apply_env` 遍历环境），N=6000 约 74s；真要大函数再优化。
+
+
+## 2026-12-27 续：类型推导 O(n²) → O(n)（实测 3000 条语句 12s → 0.30s）
+
+- **真正的热点**（不是 `infer_let` 的环境推进，而是**每个 AST 节点**都克隆整表环境）：
+  - `infer_binary` 每层二元运算都 `let envf = apply_env(env, &sf)`；`Call`/`If`/`Block`/`Tuple`/`Array`/`Index`/`Match` 同理。`apply_env` 即使替换为空也整表克隆 `HashMap<u32, Scheme>`（O(env)），而 `x + i` 每条语句有 2~3 层二元运算 → O(n²)。
+  - `Env` 改为 `Rc<HashMap<u32, Scheme>>`：`apply_env` 空替换 O(1) 引用计数克隆；非空替换派生新表。写环境处改 `Rc::make_mut(&mut env).insert(...)`。
+  - `infer_let`：只维护 `live: Vec<u32>`（方案含 `TyVar` 的绑定）并在替换时只改写它们（`apply_env_live`），单态绑定不再逐条扫描；新绑定 `value_ty.ftv().is_empty()` 时直接 `Scheme::mono` 并跳过 `live`。
+  - `Scheme::generalize`：`ty.ftv()` 为空直接返回 mono，不再 `env_ftv(env)` 全环境扫描。
+  - `compose`：任一为空直接返回另一个的克隆；`infer_let` 里 `total` 改为原地并入 `s_step`（按旧 total 展开后 insert），不再每条语句克隆累计替换。
+- **实测**（debug，2MB 栈探针，无 std）：N=3000 12.0s→0.30s；N=6000 44.7s→0.59s；N=12000 204s→1.30s；N=24000 2.51s（线性）。全量 195 项通过。

@@ -12,7 +12,9 @@ use konlina_syntax::token::Span;
 
 use crate::exhaust::{analyze_match, CtorInfo};
 use crate::hir::*;
-use crate::type_::{apply_deep, apply_env, compose, Env, Scheme, Subst, Ty, TyVar};
+use std::rc::Rc;
+
+use crate::type_::{apply_deep, apply_env, apply_env_live, compose, Env, Scheme, Subst, Ty, TyVar};
 use crate::unify::{unify, UnifyError};
 
 /// fresh 变量从高位开始，避免与全局方案中量化的低位变量冲突。
@@ -873,7 +875,7 @@ impl Inferencer {
 
     /// 检查常量：推导初值类型，并与可选注解合一。
     fn check_const(&mut self, c: &HirConst) -> IResult<()> {
-        let env = Env::new();
+        let env = Env::default();
         let annotated = c.ty.as_ref().map(|ht| self.resolve_current_ht(ht));
         // 常量标注类型同样作为初值表达式的期望类型（如 `const N: i64 = 10;`）。
         let (sub, value_ty) = match &annotated {
@@ -914,9 +916,9 @@ impl Inferencer {
             _ => self.fresh_ty(),
         };
 
-        let mut env = Env::new();
+        let mut env = Env::default();
         for (bind, ty) in f.params.iter().zip(param_tys.iter()) {
-            env.insert(bind.id, Scheme::mono(ty.clone()));
+            Rc::make_mut(&mut env).insert(bind.id, Scheme::mono(ty.clone()));
             self.bind_types.insert(bind.id, ty.clone());
         }
 
@@ -1438,7 +1440,7 @@ impl Inferencer {
                     sub = compose(&sub, &sp);
                     let mut env_arm = apply_env(env, &sub);
                     for (id, ty) in binds {
-                        env_arm.insert(id, Scheme::mono(ty.apply(&sub)));
+                        Rc::make_mut(&mut env_arm).insert(id, Scheme::mono(ty.apply(&sub)));
                     }
                     if let Some(g) = &arm.guard {
                         let (sg, tg) = self.infer(&env_arm, g)?;
@@ -2128,7 +2130,7 @@ impl Inferencer {
                 None => self.fresh_ty(),
             };
             param_tys.push(tv.clone());
-            env2.insert(p.id, Scheme::mono(tv.clone()));
+            Rc::make_mut(&mut env2).insert(p.id, Scheme::mono(tv.clone()));
             self.bind_types.insert(p.id, tv);
         }
         let (sub, body_ty) = match &exp_fun {
@@ -2155,6 +2157,13 @@ impl Inferencer {
     ) -> IResult<(Subst, Ty)> {
         let mut cur_env: Env = env.clone();
         let mut total = Subst::new();
+        // 环境里含类型变量的绑定 id：只有它们会被后续替换改写；单态绑定（如 `i32`/`String`）
+        // 对任何替换都不变，无需每条语句都扫一遍，否则每条语句 O(env) → 整体 O(n²)。
+        let mut live: Vec<u32> = env
+            .iter()
+            .filter(|(_, s)| !s.ty.ftv().is_empty())
+            .map(|(id, _)| *id)
+            .collect();
         let mut cur_bind: &Bind = bind;
         let mut cur_ty: Option<&HType> = ty;
         let mut cur_value: &HirExpr = value;
@@ -2165,7 +2174,8 @@ impl Inferencer {
                 Some(ann) => self.infer_expect(&cur_env, cur_value, Some(ann.clone()))?,
                 None => self.infer(&cur_env, cur_value)?,
             };
-            let env1 = apply_env(&cur_env, &s1);
+            // 就地推进环境：`s1` 为空时直接沿用（不克隆整表）；否则只原地改写 live 绑定。
+            let env1 = apply_env_live(cur_env, &s1, &live);
 
             let mut sub_ann = Subst::new();
             let (value_ty, env_ann) = match annotated {
@@ -2174,18 +2184,36 @@ impl Inferencer {
                         .map_err(|e| InferError::Unify(e, cur_value.span))?;
                     // 标注上的合一替换必须并回整体替换，否则初值表达式内部的类型变量
                     // （如 `let v: Vec<i32> = Vec::new();` 中构造器返回的类型变量）不会被具体化。
-                    let env_ann = apply_env(&env1, &s);
+                    let env_ann = apply_env_live(env1, &s, &live);
                     sub_ann = s;
                     (annotated.apply(&sub_ann), env_ann)
                 }
                 None => (t1.apply(&s1), env1),
             };
 
-            let scheme = Scheme::generalize(&env_ann, &value_ty);
+            // 单态值直接 mono（`generalize` 对无自由变量的类型也走这条快路径，省一次扫描）。
+            let value_is_mono = value_ty.ftv().is_empty();
+            let scheme = if value_is_mono {
+                Scheme::mono(value_ty.clone())
+            } else {
+                Scheme::generalize(&env_ann, &value_ty)
+            };
             self.bind_types.insert(cur_bind.id, value_ty);
             let mut env2 = env_ann;
-            env2.insert(cur_bind.id, scheme);
-            total = compose(&total, &compose(&s1, &sub_ann));
+            Rc::make_mut(&mut env2).insert(cur_bind.id, scheme);
+            if !value_is_mono {
+                live.push(cur_bind.id);
+            }
+            let s_step = compose(&s1, &sub_ann);
+            if !s_step.is_empty() {
+                // 等价于 `total = compose(&total, &s_step)`，但原地并入、不整表克隆累计替换：
+                // s_step 的值按旧 total 展开后插入。
+                let applied: Vec<(TyVar, Ty)> =
+                    s_step.iter().map(|(k, v)| (*k, v.apply(&total))).collect();
+                for (k, v) in applied {
+                    total.insert(k, v);
+                }
+            }
 
             // 下一条语句仍是 `let` 时继续迭代；否则尾表达式按期望类型推导并收尾
             // （let 表达式的结果就是 body 的结果，期望类型继续传给 body）。
@@ -2205,7 +2233,10 @@ impl Inferencer {
                 }
                 None => {
                     let (s2, t2) = self.infer_expect(&env2, cur_body, expected.cloned())?;
-                    return Ok((compose(&total, &s2), t2));
+                    return Ok((
+                        if s2.is_empty() { total } else { compose(&total, &s2) },
+                        t2,
+                    ));
                 }
             }
         }

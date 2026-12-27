@@ -1,6 +1,7 @@
 //! 类型项、方案（多态类型）与替换。
 
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 
 /// 类型变量编号，由 infer 阶段的 fresh 分配器产生。
 pub type TyVar = u32;
@@ -153,8 +154,13 @@ impl Scheme {
 
     /// 泛化：把 ty 中不在 env 里的自由变量量化。
     pub fn generalize(env: &Env, ty: &Ty) -> Self {
+        let ty_ftv = ty.ftv();
+        // 单态类型（如 `i32`/`String`）没有可量化的变量，无需扫描整个环境。
+        if ty_ftv.is_empty() {
+            return Self { vars: Vec::new(), ty: ty.clone() };
+        }
         let env_ftv = env_ftv(env);
-        let mut vars: Vec<TyVar> = ty.ftv().difference(&env_ftv).copied().collect();
+        let mut vars: Vec<TyVar> = ty_ftv.difference(&env_ftv).copied().collect();
         vars.sort_unstable();
         Self { vars, ty: ty.clone() }
     }
@@ -165,6 +171,12 @@ pub type Subst = HashMap<TyVar, Ty>;
 
 /// 组合替换：先应用 `s1`，再应用 `s2`（result = s2 ∘ s1）。
 pub fn compose(s1: &Subst, s2: &Subst) -> Subst {
+    if s1.is_empty() {
+        return s2.clone();
+    }
+    if s2.is_empty() {
+        return s1.clone();
+    }
     let mut out: Subst = s2.iter().map(|(k, v)| (*k, v.apply(s1))).collect();
     for (k, v) in s1 {
         out.entry(*k).or_insert_with(|| v.clone());
@@ -198,12 +210,36 @@ pub fn apply_deep(ty: &Ty, sub: &Subst) -> Ty {
 }
 
 /// 对环境中所有方案应用替换。
+/// 替换为空时直接共享原环境（`Env` 是 `Rc`，O(1)），否则派生新环境。
 pub fn apply_env(env: &Env, sub: &Subst) -> Env {
-    env.iter().map(|(k, s)| (k.clone(), Scheme { vars: s.vars.clone(), ty: s.ty.apply(sub) })).collect()
+    if sub.is_empty() {
+        return env.clone();
+    }
+    Rc::new(
+        env.iter()
+            .map(|(k, s)| (k.clone(), Scheme { vars: s.vars.clone(), ty: s.ty.apply(sub) }))
+            .collect(),
+    )
 }
 
-/// 类型环境：绑定 id → 方案。
-pub type Env = HashMap<u32, Scheme>;
+/// 就地应用替换（仅改写 `live` 中的绑定）：`sub` 或 `live` 为空时原样返回传入的环境
+/// （不克隆整表），否则只对可能含类型变量的方案改写 `ty`。
+/// 不含 `TyVar` 的单态绑定（如 `i32`/`String`）对任何替换都不变，无需扫描；
+/// 供 `infer_let` 这类每条语句都推进环境的路径使用，避免每条语句 O(env) 的整表遍历。
+pub fn apply_env_live(mut env: Env, sub: &Subst, live: &[u32]) -> Env {
+    if !sub.is_empty() && !live.is_empty() {
+        let map = Rc::make_mut(&mut env);
+        for id in live {
+            if let Some(scheme) = map.get_mut(id) {
+                scheme.ty = scheme.ty.apply(sub);
+            }
+        }
+    }
+    env
+}
+
+/// 类型环境：绑定 id → 方案。用 `Rc` 共享，空替换时克隆环境是 O(1) 的引用计数。
+pub type Env = Rc<HashMap<u32, Scheme>>;
 
 /// 收集环境中所有方案的自由类型变量。
 pub fn env_ftv(env: &Env) -> BTreeSet<TyVar> {
