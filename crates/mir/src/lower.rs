@@ -911,6 +911,10 @@ pub fn lower_module(hir: &HirProgram, checked: &CheckedProgram) -> MResult<MirMo
             if !f.generics.is_empty() {
                 continue;
             }
+            // `Self` 约束不满足的合成默认方法（如未实现 Clone 的迭代器的 `cycle`）不生成代码。
+            if checked.skipped_fns.contains(&f.name) {
+                continue;
+            }
             let cf: &CheckedFunction = *ctx.checked_by_name.get(&f.name).ok_or_else(|| {
                 err(format!("内部错误：函数 `{}` 缺少类型检查结果", f.name), f.span)
             })?;
@@ -2594,6 +2598,7 @@ impl<'a> FnLower<'a> {
             name: base_name.clone(),
             generics: self.owner_generics.clone(),
             bounds: self.owner_bounds.clone(),
+            self_bounds: Vec::new(),
             params: hir_params,
             param_types: vec![HType::Infer; params.len() + 1],
             ret: Some(HType::Infer),
@@ -2674,6 +2679,7 @@ impl<'a> FnLower<'a> {
                 name: thunk.clone(),
                 generics: Vec::new(),
                 bounds: Vec::new(),
+                self_bounds: Vec::new(),
                 params: hir_params,
                 param_types: vec![HType::Infer; sig.param_tys.len() + 1],
                 ret: None,

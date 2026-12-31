@@ -3319,3 +3319,83 @@ fn main() -> i32 {
     );
     assert_eq!(code, 0);
 }
+
+#[test]
+fn std_iter_cycle_clone_bound_and_chaining() {
+    // `Iterator::cycle` 现在是 Rust 风格的 `where Self: Clone` 默认方法：
+    // 链式适配器（Map/Filter/Enumerate/Chars 等）在内部迭代器可 Clone 时也可 cycle。
+    let src = r#"
+use std::iter::{range, ToIter};
+use std::string::from_i32;
+use std::vec::Vec;
+
+fn join(v: &Vec<i32>) -> String {
+    let s = "";
+    let i = 0;
+    while i < v.len() {
+        if i > 0 { s = s + " "; };
+        match v.get(i) {
+            Some(x) => { s = s + from_i32(x); },
+            None => {}
+        };
+        i = i + 1;
+    };
+    s
+}
+
+fn main() -> i32 {
+    let a: Vec<i32> = range(0, 3).map(|x| x * 2).cycle().take(7).collect();
+    print(join(&a)); print("|");
+    let b: Vec<i32> = range(0, 10).filter(|x| x % 3 == 0).enumerate().cycle().take(8).map(|p| p.0 * 10 + p.1).collect();
+    print(join(&b)); print("|");
+    let c: Vec<i32> = "ab".chars().cycle().take(5).map(|ch| ch as i32).collect();
+    print(join(&c)); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("iter_cycle_chain", src);
+    assert_eq!(out, "0 2 4 0 2 4 0|0 13 26 39 0 13 26 39|97 98 97 98 97\n");
+    assert_eq!(code, 0);
+
+    // 接收者不满足方法级 `where Self: Clone`：类型检查阶段报错（含具体原因）。
+    let bad_generic = r#"
+use std::iter::{Iterator, range};
+
+fn bad<I: Iterator>(it: I) -> i32 {
+    let c = it.cycle();
+    0
+}
+
+fn main() -> i32 { bad(range(0, 3)) }
+"#;
+    let bad_concrete = r#"
+use std::iter::Iterator;
+use std::option::Option;
+
+struct Count { n: i32 }
+
+impl Iterator for Count {
+    type Item = i32;
+    fn next(self: &Self) -> Option<i32> {
+        if self.n > 0 { self.n = self.n - 1; Some(self.n) } else { None }
+    }
+}
+
+fn main() -> i32 {
+    let c = Count { n: 3 };
+    let it = c.cycle();
+    0
+}
+"#;
+    for (tag, src) in [("iter_cycle_bound_gen", bad_generic), ("iter_cycle_bound_con", bad_concrete)] {
+        let dir = unique_dir(tag);
+        let main_path = dir.join("main.kon");
+        let exe = dir.join("prog.exe");
+        fs::write(&main_path, src).unwrap();
+        let cfg = konlina_syntax::LoaderConfig { std_dir: Some(workspace_std_dir()) };
+        let err = konlinac::build_executable_file_with_config(&main_path, &exe, &cfg)
+            .expect_err("缺少 Clone 约束应报类型错误");
+        assert!(err.contains("requires `Self: Clone`"), "{}", err);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

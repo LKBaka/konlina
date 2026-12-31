@@ -4,7 +4,7 @@
 // 编译器只为字符串字面量保留最小原语 `konlina_rt_lit_bytes`（分配并复制字节 + NUL）。
 // 长度、拼接、内容比较、as_str_ptr 等全部在这里用原始指针读写实现；
 // 拼接/比较等运算符在 MIR 中降级为调用本模块 `impl String` 的 `concat` / `equals`。
-use std::iter::{Cycleable, Iterator, ToIter};
+use std::iter::{Iterator, ToIter};
 use std::option::Option;
 use std::vec::Vec;
 
@@ -525,12 +525,6 @@ impl ToIter for Chars {
     type Iter = Chars;
     fn to_iter(self: Self) -> Chars {
         self
-    }
-}
-
-impl Cycleable for Chars {
-    fn restart_clone(self: &Chars) -> Chars {
-        Chars { s: self.s, idx: self.idx }
     }
 }
 

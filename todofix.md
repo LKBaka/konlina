@@ -307,3 +307,9 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 - 确认 char 已是完整内置类型（字面量/转义/Unicode/as 转换/比较/match/print/Hash/Ord 均可用），无需改编译器。
 - std/string.kon：新增 Chars 迭代器（UTF-8 解码 1-4 字节，非法字节单字节前进）、Clone/Cycleable/ToIter、String::chars、String::index_of（字节偏移，空串 Some(0)）。
 - 测试：e2e std_string_chars_iterator_and_index_of；全量 199 项通过。
+
+## 2026-12-31 cycle 改为 Rust 风格 `where Self: Clone`
+
+- trait 方法支持方法级 `where Self: ...`：parser `parse_method_where_clause`、AST `TraitMethod.self_bounds`、HIR `HirTraitMethod/HirFunction.self_bounds`；typeck 在方法查找（`bounds_method`/`impl_method_callable`/`trait_default_method`）检查接收者满足约束，不满足报 `method `cycle` requires `Self: Clone``；合成默认方法不满足且无潜在 impl 时跳过（`skipped_fns`，MIR 不生成）。
+- std/iter.kon：删 `Cycleable`，`Iterator::cycle` 改 `where Self: Clone`，`Cycle<I: Iterator + Clone>`；为 Map/Filter/FilterMap/Take/Skip/Enumerate/Zip/StepBy/Cycle 加 `Clone`，链式适配器可 cycle。std/string.kon 的 Chars 只保留 `Clone`。
+- 测试：e2e 新增 std_iter_cycle_clone_bound_and_chaining；全量 200 项通过。

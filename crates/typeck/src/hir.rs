@@ -162,6 +162,8 @@ pub struct HirTraitMethod {
     /// 含接收者 `self`（若声明了）；`Self` 保留为 `HType::Named { path: ["Self"] }`。
     pub param_types: Vec<HType>,
     pub ret: Option<HType>,
+    /// 方法级 `where Self: ...` 约束（trait 名末段），如 `["Clone"]`。
+    pub self_bounds: Vec<String>,
     /// 是否提供了默认实现体。
     pub has_default: bool,
     pub span: Span,
@@ -196,6 +198,8 @@ pub struct HirFunction {
     /// 每个泛型参数的约束名（trait 路径末段），与 generics 一一对应。
     /// 如 `<T: Ord + Clone>` 对应 `["T"]` 与 `[["Ord", "Clone"]]`。
     pub bounds: Vec<Vec<String>>,
+    /// 方法级 `where Self: ...` 约束（trait 默认方法合成时携带），如 `["Clone"]`。
+    pub self_bounds: Vec<String>,
     pub params: Vec<Bind>,
     /// 参数类型注解（与 params 一一对应，`_` 为 `HType::Infer`）。
     pub param_types: Vec<HType>,

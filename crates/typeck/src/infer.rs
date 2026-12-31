@@ -95,6 +95,8 @@ pub struct CheckedProgram {
     pub bind_types: HashMap<BindId, Ty>,
     /// 不可达分支等非致命警告。
     pub warnings: Vec<Warning>,
+    /// `Self` 约束不满足而跳过函数体检查的合成默认方法名（MIR 不为其生成代码）。
+    pub skipped_fns: HashSet<String>,
 }
 
 /// 便捷入口：从 AST 程序直接推导所有函数的类型。
@@ -111,6 +113,7 @@ pub fn check_detailed(program: &HirProgram) -> IResult<CheckedProgram> {
         expr_types: inf.expr_types,
         bind_types: inf.bind_types,
         warnings: inf.warnings,
+        skipped_fns: inf.skipped_fns,
     })
 }
 
@@ -156,6 +159,8 @@ struct TraitMethodInfo {
     /// 含接收者 `self`（若有）。
     params: Vec<HType>,
     ret: Option<HType>,
+    /// 方法级 `where Self: ...` 约束（如 `cycle` 的 `where Self: Clone`）。
+    self_bounds: Vec<String>,
     has_default: bool,
 }
 
@@ -207,6 +212,10 @@ pub struct Inferencer {
     enum_defs: HashMap<String, EnumDecl>,
     /// 全局函数名 -> 泛型约束模板 `(量化变量, trait 名列表)`。
     fn_bounds: HashMap<String, Vec<(TyVar, Vec<String>)>>,
+    /// 函数名 -> 方法级 `where Self: ...` 约束（trait 默认方法合成体）。
+    fn_self_bounds: HashMap<String, Vec<String>>,
+    /// 因 `Self` 约束不满足而跳过函数体检查的合成默认方法名（MIR 也不同步生成）。
+    skipped_fns: HashSet<String>,
     /// trait 规范名 -> 信息。
     traits: HashMap<String, TraitInfo>,
     /// 所有 impl 块。
@@ -245,6 +254,8 @@ impl Inferencer {
             variant_info: HashMap::new(),
             enum_defs: HashMap::new(),
             fn_bounds: HashMap::new(),
+            fn_self_bounds: HashMap::new(),
+            skipped_fns: HashSet::new(),
             traits: HashMap::new(),
             impls: Vec::new(),
             impl_methods: HashMap::new(),
@@ -334,6 +345,9 @@ impl Inferencer {
                         .map(|(i, bs)| (i as TyVar, bs.clone()))
                         .collect();
                     self.fn_bounds.insert(f.name.clone(), bounds);
+                    if !f.self_bounds.is_empty() {
+                        self.fn_self_bounds.insert(f.name.clone(), f.self_bounds.clone());
+                    }
                     self.fn_htypes.insert(
                         f.name.clone(),
                         FnHirSig {
@@ -387,6 +401,7 @@ impl Inferencer {
                                 generics: m.generics.clone(),
                                 params: m.param_types.clone(),
                                 ret: m.ret.clone(),
+                                self_bounds: m.self_bounds.clone(),
                                 has_default: m.has_default,
                             },
                         );
@@ -927,6 +942,46 @@ impl Inferencer {
         let prev_generic_names =
             std::mem::replace(&mut self.current_generic_names, f.generics.clone());
         let prev_preds = std::mem::take(&mut self.pending_preds);
+
+        // 带方法级 `where Self: ...` 的 trait 默认方法（合成到每个 impl 目标上）：
+        // 若目标类型不满足这些约束（如 `Iterator::cycle` 的 `Self: Clone` 而 `Map` 未实现 Clone），
+        // 该方法本来就不可调用，跳过函数体检查与后续代码生成。
+        if !f.self_bounds.is_empty() {
+            let self_ty = param_tys
+                .first()
+                .map(|t| strip_refs(t))
+                .unwrap_or(Ty::Error);
+            let satisfied = f.self_bounds.iter().all(|b| self.satisfies(&self_ty, b));
+            // 泛型 impl 目标（如 `Map<I, Out>`）：若类型名本身有该 trait 的 impl，
+            // 某个具体实例化可能满足约束，仍需检查方法体；完全没有该 impl 的（如自定义
+            // 未实现 Clone 的迭代器）任何实例化都不满足，直接跳过。
+            let could_satisfy = satisfied
+                || (!f.generics.is_empty()
+                    && match &self_ty {
+                        Ty::App(n, _) | Ty::Con(n) => f.self_bounds.iter().all(|b| {
+                            self.user_impls
+                                .get(n)
+                                .map(|ts| ts.iter().any(|t| self.trait_implies(t, b)))
+                                .unwrap_or(false)
+                                || is_builtin_impl(n, b)
+                        }),
+                        _ => false,
+                    });
+            if !could_satisfy {
+                self.current_ret = prev_ret;
+                self.current_generics = prev_generics;
+                self.current_generic_names = prev_generic_names;
+                self.pending_preds = prev_preds;
+                self.skipped_fns.insert(f.name.clone());
+                return Ok(CheckedFunction {
+                    name: f.name.clone(),
+                    scheme,
+                    body_ty: ret_ty.clone(),
+                    params: param_tys,
+                    ret: ret_ty,
+                });
+            }
+        }
 
         let (sub, body_ty) = self.infer_expect(&env, &f.body, Some(ret_ty.clone()))?;
         let body_ty = body_ty.apply(&sub);
@@ -2257,10 +2312,14 @@ impl Inferencer {
     ) -> IResult<(Subst, Ty)> {
         let (s0, t_base) = self.infer(env, base)?;
         let base_ty = self.normalize_ty(&t_base.apply(&s0));
-        let field_ty = self.lookup_field(&base_ty, name, span).map_err(|_| InferError::BadField {
-            ty: base_ty.clone(),
-            field: name.to_string(),
-            span,
+        let field_ty = self.lookup_field(&base_ty, name, span).map_err(|e| match e {
+            // 方法存在但方法级 `where Self: ...` 约束不满足：保留具体原因。
+            InferError::Custom(_, _) => e,
+            _ => InferError::BadField {
+                ty: base_ty.clone(),
+                field: name.to_string(),
+                span,
+            },
         })?;
         let field_ty = self.normalize_ty(&field_ty);
         // 只调用 `infer(callee)` 会写入该类型；手动记录，供 MIR 判定 is_field。
@@ -2725,13 +2784,13 @@ impl Inferencer {
                 })
             }
             Ty::Rigid(v) | Ty::Var(v) => {
-                if let Some(ty) = self.generic_bound_method(*v, name)? {
+                if let Some(ty) = self.generic_bound_method(*v, name, span)? {
                     return Ok(ty);
                 }
                 Ok(self.fresh_ty())
             }
             Ty::Constrained(inner, bounds) => {
-                if let Some(ty) = self.bounds_method(inner, bounds, name)? {
+                if let Some(ty) = self.bounds_method(inner, bounds, name, span)? {
                     return Ok(ty);
                 }
                 return self.lookup_field(inner, name, span);
@@ -2798,9 +2857,9 @@ impl Inferencer {
                 }
                 Ok(None)
             }
-            Ty::Rigid(v) | Ty::Var(v) => self.generic_bound_method(*v, name),
+            Ty::Rigid(v) | Ty::Var(v) => self.generic_bound_method(*v, name, span),
             Ty::Constrained(inner, bounds) => {
-                if let Some(ty) = self.bounds_method(inner, bounds, name)? {
+                if let Some(ty) = self.bounds_method(inner, bounds, name, span)? {
                     return Ok(Some(ty));
                 }
                 self.lookup_method_only(inner, name, span)
@@ -2810,12 +2869,12 @@ impl Inferencer {
     }
 
     /// 泛型参数上的 trait 方法派发：按边界（含超 trait）查方法签名，`Self` 绑定到该参数。
-    fn generic_bound_method(&mut self, v: TyVar, name: &str) -> IResult<Option<Ty>> {
+    fn generic_bound_method(&mut self, v: TyVar, name: &str, span: Span) -> IResult<Option<Ty>> {
         let idx = v as usize;
         let Some(bounds) = self.current_generics.get(idx).cloned() else {
             return Ok(None);
         };
-        self.bounds_method(&Ty::Rigid(v), &bounds, name)
+        self.bounds_method(&Ty::Rigid(v), &bounds, name, span)
     }
 
     /// 在已知 `self_ty` 满足 `bounds` 的前提下查 trait 方法（含超 trait 闭包）。
@@ -2826,7 +2885,9 @@ impl Inferencer {
         self_ty: &Ty,
         bounds: &[String],
         name: &str,
+        span: Span,
     ) -> IResult<Option<Ty>> {
+        let mut unmet: Option<String> = None;
         for b in bounds {
             let mut candidates = vec![b.clone()];
             let mut closure: Vec<String> = self.trait_closure(b).into_iter().collect();
@@ -2839,6 +2900,19 @@ impl Inferencer {
                 let Some(mi) = tinfo.methods.get(name) else {
                     continue;
                 };
+                if !mi.self_bounds.iter().all(|b| self.satisfies(self_ty, b)) {
+                    // 方法存在但方法级 `where Self: ...` 不满足（如 `Iterator::cycle` 要求 `Self: Clone`）。
+                    // 继续看其他约束里是否还有同名且满足的方法，全部失败后再报错。
+                    if unmet.is_none() {
+                        unmet = Some(format!(
+                            "method `{}` requires `Self: {}` (trait `{}`)",
+                            name,
+                            mi.self_bounds.join(" + "),
+                            tn
+                        ));
+                    }
+                    continue;
+                }
                 let mut vars: HashMap<String, Ty> = HashMap::new();
                 for g in &tinfo.generics {
                     vars.insert(g.clone(), self.fresh_ty());
@@ -2867,6 +2941,9 @@ impl Inferencer {
                 return Ok(Some(Ty::Fun(params[1..].to_vec(), Box::new(ret))));
             }
         }
+        if let Some(msg) = unmet {
+            return Err(InferError::Custom(msg, span));
+        }
         Ok(None)
     }
 
@@ -2879,6 +2956,17 @@ impl Inferencer {
         receiver: &Ty,
         span: Span,
     ) -> IResult<Option<Ty>> {
+        // 带方法级 `where Self: ...` 的方法（如 `Iterator::cycle`）：接收者类型必须满足约束。
+        if let Some(bounds) = self.fn_self_bounds.get(fn_name).cloned() {
+            let base = strip_refs(receiver);
+            if !bounds.iter().all(|b| self.satisfies(&base, b)) {
+                let method = fn_name.rsplit("::").next().unwrap_or(fn_name);
+                return Err(InferError::Custom(
+                    format!("method `{}` requires `Self: {}`", method, bounds.join(" + ")),
+                    span,
+                ));
+            }
+        }
         let Some(scheme) = self.globals.get(fn_name).cloned() else {
             return Ok(None);
         };
@@ -2919,6 +3007,9 @@ impl Inferencer {
             let Some(tinfo) = self.traits.get(tr).cloned() else { continue };
             let Some(mi) = tinfo.methods.get(name) else { continue };
             if !mi.has_default {
+                continue;
+            }
+            if !mi.self_bounds.iter().all(|b| self.satisfies(&strip_refs(receiver), b)) {
                 continue;
             }
             let mut vars: HashMap<String, Ty> = HashMap::new();

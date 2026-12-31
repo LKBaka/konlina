@@ -88,6 +88,8 @@ pub struct TraitMethod {
     pub generics: Vec<GenericParam>,
     pub params: Vec<Param>,
     pub ret: Option<Type>,
+    /// 方法级 `where Self: ...` 约束（如 `where Self: Clone`）。
+    pub self_bounds: Vec<Type>,
     pub body: Option<Block>,
     pub span: Span,
 }

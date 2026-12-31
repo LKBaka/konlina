@@ -661,3 +661,15 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
   - 新增 `String::index_of(self: &String, needle: String) -> Option<i32>`：返回字节偏移（空串 `Some(0)`、未找到 `None`），复用 `match_at`。
   - `std/string.kon` 新增 `use std::iter::{Cycleable, Iterator, ToIter};`（iter 不依赖 string，无环）。
 - **测试**：e2e 新增 `std_string_chars_iterator_and_index_of`（ASCII/UTF-8 多字节/码点值/for-in/cycle/index_of 边界）；全量 **199 项**通过。
+
+## 2026-12-31 方法级 `where Self: Clone` 与 Rust 风格 `Iterator::cycle`
+
+- **parser/AST**：`TraitMethod` 新增 `self_bounds: Vec<Type>`；`parse_trait_item` 在方法签名后调用 `parse_method_where_clause`：`Self: A + B` 收进 `self_bounds`，其余泛型参数约束并入对应 `GenericParam.bounds`（`T: Clone` 等）。
+- **HIR/lower**：`HirTraitMethod`/`HirFunction` 新增 `self_bounds: Vec<String>`（trait 名）；合成默认方法（`impl` 目标 `target::method`）携带 `tm.self_bounds`。
+- **typeck**：
+  - `fn_self_bounds`/`TraitMethodInfo.self_bounds`：方法调用时接收者必须满足方法级约束；不满足时返回清晰错误 `method `cycle` requires `Self: Clone``（`bounds_method` 遍历完所有候选后才报错，`impl_method_callable` 同理）。
+  - 合成默认方法检查：不满足 `self_bounds` 且无任何可能满足的实例化（具体类型不满足，或泛型目标类型名完全没有该 trait 的 impl）时跳过函数体并记入 `skipped_fns`（MIR 跳过生成）；泛型目标若类型名存在该 trait 的 impl（如 `impl<I: Clone> Clone for Map`）则继续检查。
+- **MIR**：`lower_module` 跳过 `checked.skipped_fns` 中的非泛型函数。
+- **std/iter.kon**：删除 `Cycleable` trait；`Iterator::cycle(self: Self) -> Cycle<Self> where Self: Clone` 改为 Rust 写法（`let saved = self.clone()`）；`impl<I: Iterator + Clone> Iterator for Cycle<I>`；为 `Map`/`Filter`/`FilterMap`/`Take`/`Skip`/`Enumerate`/`Zip`/`StepBy`/`Cycle` 实现 `Clone`（内部迭代器 `Clone` 即可），链式适配器现在也能 `.cycle()`。
+- **std/string.kon**：`Chars` 移除 `Cycleable`，保留 `Clone`。
+- **测试**：e2e 新增 `std_iter_cycle_clone_bound_and_chaining`（`map/filter/enumerate/chars` 链式 cycle 输出 + 泛型/具体类型缺 `Clone` 约束报错）；全量 **200 项**通过。

@@ -515,13 +515,15 @@ impl Parser {
             self.eat(TokenKind::Pub);
             let ms = self.expect(TokenKind::Fn)?.span;
             let mname = self.expect_ident()?;
-            let mgenerics = self.parse_generics()?;
+            let mut mgenerics = self.parse_generics()?;
             let params = self.parse_param_list()?;
             let ret = if self.eat(TokenKind::Arrow) {
                 Some(self.parse_type()?)
             } else {
                 None
             };
+            let mut mself_bounds = Vec::new();
+            self.parse_method_where_clause(&mut mgenerics, &mut mself_bounds)?;
             let body = if self.check(TokenKind::LBrace) {
                 Some(self.parse_block()?)
             } else {
@@ -533,6 +535,7 @@ impl Parser {
                 generics: mgenerics,
                 params,
                 ret,
+                self_bounds: mself_bounds,
                 body,
                 span: Span::join(ms, self.prev_span()),
             });
@@ -895,6 +898,45 @@ impl Parser {
                 }
             }
             if let Some(g) = generics.iter_mut().find(|g| g.name == name) {
+                g.bounds.extend(bounds);
+            }
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// trait 方法级 `where`：`Self: Clone` 收进 `self_bounds`，其余泛型参数约束并入 `generics`。
+    fn parse_method_where_clause(
+        &mut self,
+        generics: &mut Vec<GenericParam>,
+        self_bounds: &mut Vec<Type>,
+    ) -> PResult<()> {
+        if !self.eat(TokenKind::Where) {
+            return Ok(());
+        }
+        while !self.check(TokenKind::LParen)
+            && !self.check(TokenKind::LBrace)
+            && !self.check(TokenKind::Semicolon)
+            && !self.check(TokenKind::Eof)
+        {
+            let name = if self.check(TokenKind::SelfType) || self.check(TokenKind::SelfKw) {
+                self.advance().lexeme
+            } else {
+                self.expect_ident()?
+            };
+            self.expect(TokenKind::Colon)?;
+            let mut bounds = Vec::new();
+            loop {
+                bounds.push(self.parse_type()?);
+                if !self.eat(TokenKind::Plus) {
+                    break;
+                }
+            }
+            if name == "Self" {
+                self_bounds.extend(bounds);
+            } else if let Some(g) = generics.iter_mut().find(|g| g.name == name) {
                 g.bounds.extend(bounds);
             }
             if !self.eat(TokenKind::Comma) {

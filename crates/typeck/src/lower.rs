@@ -537,8 +537,13 @@ impl<'a> LowerCtx<'a> {
                                     mname.clone(),
                                     &im.generics,
                                 );
+                                let mut hf = lowered?;
+                                hf.self_bounds = tm
+                                    .self_bounds
+                                    .iter()
+                                    .map(|b| self.resolve_trait_name(b))
+                                    .collect::<LResult<Vec<_>>>()?;
                                 self.module = saved_mod;
-                                let hf = lowered?;
                                 methods.push(mname);
                                 out.push(HirItem::Function(hf));
                             }
@@ -611,6 +616,11 @@ impl<'a> LowerCtx<'a> {
                 generics: mg,
                 param_types,
                 ret,
+                self_bounds: m
+                    .self_bounds
+                    .iter()
+                    .map(|b| self.resolve_trait_name(b))
+                    .collect::<LResult<Vec<_>>>()?,
                 has_default: m.body.is_some(),
                 span: m.span,
             });
@@ -677,6 +687,7 @@ impl<'a> LowerCtx<'a> {
             name: canonical_name,
             generics,
             bounds,
+            self_bounds: Vec::new(),
             params,
             param_types,
             ret,
