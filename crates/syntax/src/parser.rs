@@ -1074,17 +1074,31 @@ impl Parser {
             };
             Type::Fn { params, ret: Box::new(ret), span: Span::join(start, self.prev_span()) }
         } else if self.check(TokenKind::Ident) && self.cur().lexeme == "dyn" {
-            // `dyn Trait` / `dyn mod::Trait`：trait 对象类型。
+            // `dyn Trait` / `dyn mod::Trait` / `dyn Trait<Item = i32, ...>`：trait 对象类型。
             self.advance();
             let first = self.expect_ident()?;
             let mut path = vec![first];
             while self.eat(TokenKind::ColonColon) {
                 path.push(self.expect_ident()?);
             }
-            if self.check(TokenKind::Lt) {
-                return self.err("`dyn Trait` 暂不支持泛型实参");
+            let mut bindings = Vec::new();
+            if self.eat(TokenKind::Lt) {
+                if !self.check(TokenKind::Gt) {
+                    loop {
+                        let name = self.expect_ident()?;
+                        if !self.eat(TokenKind::Eq) {
+                            return self.err("`dyn Trait` 的泛型实参需写成 `关联类型 = 类型`");
+                        }
+                        let ty = self.parse_type()?;
+                        bindings.push((name, ty));
+                        if !self.eat(TokenKind::Comma) || self.check(TokenKind::Gt) {
+                            break;
+                        }
+                    }
+                }
+                self.expect(TokenKind::Gt)?;
             }
-            Type::DynTrait { path, span: Span::join(start, self.prev_span()) }
+            Type::DynTrait { path, bindings, span: Span::join(start, self.prev_span()) }
         } else {
             let first = if self.check(TokenKind::SelfType) || self.check(TokenKind::SelfKw) {
                 self.advance().lexeme

@@ -823,9 +823,14 @@ impl Inferencer {
                 }
                 Ty::App(name.clone(), new_args)
             }
-            Ty::Con(_) | Ty::Var(_) | Ty::Rigid(_) | Ty::Never | Ty::Error | Ty::Dyn { .. } => {
-                ty.clone()
-            }
+            Ty::Con(_) | Ty::Var(_) | Ty::Rigid(_) | Ty::Never | Ty::Error => ty.clone(),
+            Ty::Dyn { trait_name, bindings } => Ty::Dyn {
+                trait_name: trait_name.clone(),
+                bindings: bindings
+                    .iter()
+                    .map(|(n, t)| (n.clone(), self.normalize_ty(t)))
+                    .collect(),
+            },
             Ty::Tuple(es) => Ty::Tuple(es.iter().map(|e| self.normalize_ty(e)).collect()),
             Ty::Fun(ps, r) => Ty::Fun(
                 ps.iter().map(|p| self.normalize_ty(p)).collect(),
@@ -842,6 +847,21 @@ impl Inferencer {
     /// 在 impl 表中查找目标类型的关联类型绑定（如 `impl It for C { type Item = i32; }`）。
     fn lookup_assoc_type(&self, concrete: &Ty, assoc: &str) -> Option<Ty> {
         let base = strip_refs(concrete);
+        // `dyn Trait<Item = T>`：投影直接取绑定类型；未绑定时回退 trait 默认值。
+        if let Ty::Dyn { trait_name, bindings } = &base {
+            if let Some((_, t)) = bindings.iter().find(|(n, _)| n == assoc) {
+                return Some(t.clone());
+            }
+            if let Some(tinfo) = self.traits.get(trait_name) {
+                if let Some((_, Some(def), _)) = tinfo.assoc_types.iter().find(|(n, ..)| n == assoc)
+                {
+                    let mut vars: HashMap<String, Ty> = HashMap::new();
+                    vars.insert("Self".into(), base.clone());
+                    return Some(self.normalize_ty(&resolve_hty(def, &vars)));
+                }
+            }
+            return None;
+        }
         let (target, args) = match &base {
             Ty::App(n, a) => (n.as_str(), a.clone()),
             Ty::Con(n) => (n.as_str(), Vec::new()),
@@ -871,6 +891,45 @@ impl Inferencer {
                         let t = resolve_hty(def, &vars);
                         return Some(self.normalize_ty(&t));
                     }
+                }
+            }
+        }
+        None
+    }
+
+    /// 按指定 trait 查找具体类型的关联类型绑定（用于 `dyn Trait<Item = ...>` 一致性校验）。
+    fn lookup_assoc_for_trait(&self, concrete: &Ty, trait_name: &str, assoc: &str) -> Option<Ty> {
+        let base = strip_refs(concrete);
+        let (target, args) = match &base {
+            Ty::App(n, a) => (n.as_str(), a.clone()),
+            Ty::Con(n) => (n.as_str(), Vec::new()),
+            _ => return None,
+        };
+        for im in &self.impls {
+            if im.target != target {
+                continue;
+            }
+            let Some(tr) = &im.trait_name else { continue };
+            // trait 自身或其超 trait 的 impl 都算（关联类型可声明在超 trait 上、由单独的 impl 绑定）。
+            if !self.trait_implies(trait_name, tr) {
+                continue;
+            }
+            let vars: HashMap<String, Ty> = im
+                .generics
+                .iter()
+                .cloned()
+                .zip(args.iter().cloned())
+                .collect();
+            if let Some((_, ht)) = im.assoc_types.iter().find(|(n, _)| n == assoc) {
+                return Some(self.normalize_ty(&resolve_hty(ht, &vars)));
+            }
+            if let Some(tinfo) = self.traits.get(tr) {
+                if let Some((_, Some(def), _)) =
+                    tinfo.assoc_types.iter().find(|(n, ..)| n == assoc)
+                {
+                    let mut vars = vars.clone();
+                    vars.insert("Self".into(), base.clone());
+                    return Some(self.normalize_ty(&resolve_hty(def, &vars)));
                 }
             }
         }
@@ -974,10 +1033,13 @@ impl Inferencer {
                 || (!f.generics.is_empty()
                     && match &self_ty {
                         Ty::App(n, _) | Ty::Con(n) => f.self_bounds.iter().all(|b| {
-                            self.user_impls
-                                .get(n)
-                                .map(|ts| ts.iter().any(|t| self.trait_implies(t, b)))
-                                .unwrap_or(false)
+                            // `Sized` 对所有具体/泛型目标恒成立（仅 `dyn Trait` 不满足）。
+                            b == "Sized"
+                                || self
+                                    .user_impls
+                                    .get(n)
+                                    .map(|ts| ts.iter().any(|t| self.trait_implies(t, b)))
+                                    .unwrap_or(false)
                                 || is_builtin_impl(n, b)
                         }),
                         _ => false,
@@ -1267,7 +1329,7 @@ impl Inferencer {
         let Ty::Ref(exp_inner) = expected else {
             return Ok(None);
         };
-        let Ty::Dyn { trait_name } = exp_inner.as_ref() else {
+        let Ty::Dyn { trait_name, bindings } = exp_inner.as_ref() else {
             return Ok(None);
         };
         let Ty::Ref(act_inner) = actual else {
@@ -1285,7 +1347,8 @@ impl Inferencer {
             other => other.clone(),
         };
         let trait_name = trait_name.clone();
-        self.check_dyn_safe(&trait_name, expr.span)?;
+        let bindings = bindings.clone();
+        self.check_dyn_safe_ty(&trait_name, &bindings, expr.span)?;
         let base = strip_constrained_ty(&act_inner);
         if !self.satisfies(&base, &trait_name) {
             let short = trait_name.rsplit("::").next().unwrap_or(&trait_name);
@@ -1299,6 +1362,60 @@ impl Inferencer {
                 expr.span,
             ));
         }
+        // 关联类型绑定一致性：具体类型实现 trait 的关联类型必须与 `dyn Trait<Item = ...>` 一致
+        // （未绑定时取 trait 声明的默认值比对）。
+        if self.ty_is_known_concrete(&base) {
+            let short = trait_name.rsplit("::").next().unwrap_or(&trait_name);
+            let decls = self.dyn_assoc_decls(&trait_name);
+            for (an, has_default, _) in &decls {
+                let (expected_ty, label) =
+                    if let Some((_, bt)) = bindings.iter().find(|(n, _)| n == an) {
+                        (
+                            bt.clone(),
+                            format!("`dyn {}<{} = {}>`", short, an, ty_display(bt)),
+                        )
+                    } else if *has_default {
+                        let Some(d) = self.trait_assoc_default(&trait_name, &bindings, an) else {
+                            continue;
+                        };
+                        (
+                            d.clone(),
+                            format!("`dyn {}` 的默认绑定 `{} = {}`", short, an, ty_display(&d)),
+                        )
+                    } else {
+                        continue;
+                    };
+                let actual = self
+                    .lookup_assoc_for_trait(&base, &trait_name, an)
+                    .ok_or_else(|| {
+                        InferError::Custom(
+                            format!(
+                                "类型 `{}` 实现 trait `{}` 时缺少关联类型 `{}`",
+                                ty_display(&base),
+                                short,
+                                an
+                            ),
+                            expr.span,
+                        )
+                    })?;
+                if self.ty_is_known_concrete(&actual)
+                    && self.ty_is_known_concrete(&expected_ty)
+                    && unify(&actual, &expected_ty).is_err()
+                {
+                    return Err(InferError::Custom(
+                        format!(
+                            "类型 `{}` 实现 trait `{}` 的关联类型 `{}` 为 `{}`，与 {} 不符",
+                            ty_display(&base),
+                            short,
+                            an,
+                            ty_display(&actual),
+                            label
+                        ),
+                        expr.span,
+                    ));
+                }
+            }
+        }
         // 具体类型若仍含未定变量，延迟到函数末尾再校验约束是否成立。
         if matches!(base, Ty::Var(_)) {
             self.require_trait(&base, &trait_name, expr.span);
@@ -1308,8 +1425,92 @@ impl Inferencer {
         Ok(Some(expected.clone()))
     }
 
-    /// 对象安全校验：trait 及其超 trait 闭包内的方法必须可用 `&Self` 接收者动态派发。
-    fn check_dyn_safe(&self, trait_name: &str, span: Span) -> IResult<()> {
+    /// 类型是否完全具体（不含未定变量/刚性泛型参数、且构造子均为已知类型）：
+    /// 用于关联类型绑定一致性/约束校验，未完全具体时跳过检查。
+    fn ty_is_known_concrete(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Con(_) => true,
+            Ty::Var(_) | Ty::Rigid(_) | Ty::Never | Ty::Error => false,
+            Ty::App(n, args) => {
+                (is_builtin_con_name(n)
+                    || self.struct_fields.contains_key(n)
+                    || self.enum_defs.contains_key(n))
+                    && args.iter().all(|a| self.ty_is_known_concrete(a))
+            }
+            Ty::Ref(i) | Ty::Ptr(i, _) | Ty::Constrained(i, _) => self.ty_is_known_concrete(i),
+            Ty::Tuple(es) => es.iter().all(|e| self.ty_is_known_concrete(e)),
+            Ty::Fun(ps, r) => {
+                ps.iter().all(|p| self.ty_is_known_concrete(p)) && self.ty_is_known_concrete(r)
+            }
+            Ty::Dyn { bindings, .. } => {
+                bindings.iter().all(|(_, t)| self.ty_is_known_concrete(t))
+            }
+        }
+    }
+
+    /// 收集 trait 与超 trait 闭包声明的关联类型：`(名字, 是否有默认值, 约束列表)`。
+    fn dyn_assoc_decls(&self, trait_name: &str) -> Vec<(String, bool, Vec<String>)> {
+        let mut out = Vec::new();
+        let mut visited = HashSet::new();
+        let mut stack = vec![trait_name.to_string()];
+        while let Some(tn) = stack.pop() {
+            if !visited.insert(tn.clone()) {
+                continue;
+            }
+            let Some(tinfo) = self.traits.get(&tn) else {
+                continue;
+            };
+            for (an, def, bounds) in &tinfo.assoc_types {
+                out.push((an.clone(), def.is_some(), bounds.clone()));
+            }
+            for st in &tinfo.supertraits {
+                stack.push(st.clone());
+            }
+        }
+        out
+    }
+
+    /// trait（含超 trait）某关联类型的默认绑定解析结果（`Self` 指向该 dyn 类型）。
+    fn trait_assoc_default(
+        &self,
+        trait_name: &str,
+        bindings: &[(String, Ty)],
+        assoc: &str,
+    ) -> Option<Ty> {
+        let mut visited = HashSet::new();
+        let mut stack = vec![trait_name.to_string()];
+        while let Some(tn) = stack.pop() {
+            if !visited.insert(tn.clone()) {
+                continue;
+            }
+            let Some(tinfo) = self.traits.get(&tn) else {
+                continue;
+            };
+            if let Some((_, Some(def), _)) = tinfo.assoc_types.iter().find(|(n, ..)| n == assoc) {
+                let mut vars: HashMap<String, Ty> = HashMap::new();
+                vars.insert(
+                    "Self".into(),
+                    Ty::Dyn {
+                        trait_name: trait_name.to_string(),
+                        bindings: bindings.to_vec(),
+                    },
+                );
+                return Some(self.normalize_ty(&resolve_hty(def, &vars)));
+            }
+            for st in &tinfo.supertraits {
+                stack.push(st.clone());
+            }
+        }
+        None
+    }
+
+    /// `dyn Trait` 头部与绑定名校验（trait 存在、无泛型参数、绑定名合法且无缺失/重复）。
+    fn check_dyn_binding_names(
+        &self,
+        trait_name: &str,
+        names: &[String],
+        span: Span,
+    ) -> IResult<Vec<(String, bool, Vec<String>)>> {
         let short = trait_name.rsplit("::").next().unwrap_or(trait_name);
         let Some(tinfo) = self.traits.get(trait_name) else {
             return Err(InferError::Custom(
@@ -1326,11 +1527,113 @@ impl Inferencer {
                 span,
             ));
         }
-        if !tinfo.assoc_types.is_empty() {
-            return Err(InferError::Custom(
-                format!("trait `{}` 含关联类型，暂不支持 `dyn {}`", short, short),
-                span,
-            ));
+        let decls = self.dyn_assoc_decls(trait_name);
+        for (i, bn) in names.iter().enumerate() {
+            if !decls.iter().any(|(n, ..)| n == bn) {
+                return Err(InferError::Custom(
+                    format!(
+                        "trait `{}` 没有关联类型 `{}`，`dyn {}` 的绑定非法",
+                        short, bn, short
+                    ),
+                    span,
+                ));
+            }
+            if names[..i].iter().any(|n| n == bn) {
+                return Err(InferError::Custom(
+                    format!("`dyn {}` 重复绑定关联类型 `{}`", short, bn),
+                    span,
+                ));
+            }
+        }
+        for (an, has_default, _) in &decls {
+            if !has_default && !names.iter().any(|n| n == an) {
+                return Err(InferError::Custom(
+                    format!(
+                        "`dyn {}` 缺少关联类型绑定 `{} = ...`（trait `{}` 声明了关联类型 `{}`）",
+                        short, an, short, an
+                    ),
+                    span,
+                ));
+            }
+        }
+        Ok(decls)
+    }
+
+    /// 对象安全 + 绑定校验（HIR 绑定，用于类型注解扫描）。
+    fn check_dyn_safe_ht(
+        &self,
+        trait_name: &str,
+        bindings: &[(String, HType)],
+        span: Span,
+    ) -> IResult<()> {
+        let short = trait_name.rsplit("::").next().unwrap_or(trait_name);
+        let names: Vec<String> = bindings.iter().map(|(n, _)| n.clone()).collect();
+        let decls = self.check_dyn_binding_names(trait_name, &names, span)?;
+        for (bn, bty) in bindings {
+            if htype_mentions_self(bty) {
+                return Err(InferError::Custom(
+                    format!(
+                        "`dyn {}` 的关联类型绑定 `{}` 的类型不能包含 `Self`",
+                        short, bn
+                    ),
+                    span,
+                ));
+            }
+            if let Some((_, _, bounds)) = decls.iter().find(|(n, ..)| n == bn) {
+                if !bounds.is_empty() {
+                    let resolved = self.resolve_current_ht(bty);
+                    if self.ty_is_known_concrete(&resolved) {
+                        for b in bounds {
+                            if !self.satisfies(&resolved, b) {
+                                return Err(InferError::Custom(
+                                    format!(
+                                        "`dyn {}` 的关联类型绑定 `{} = {}` 不满足约束 `{}`",
+                                        short,
+                                        bn,
+                                        ty_display(&resolved),
+                                        b
+                                    ),
+                                    span,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut visited = HashSet::new();
+        self.check_dyn_trait_methods(trait_name, span, &mut visited)
+    }
+
+    /// 对象安全 + 绑定校验（`Ty` 绑定，用于强制转换点）。
+    fn check_dyn_safe_ty(
+        &self,
+        trait_name: &str,
+        bindings: &[(String, Ty)],
+        span: Span,
+    ) -> IResult<()> {
+        let short = trait_name.rsplit("::").next().unwrap_or(trait_name);
+        let names: Vec<String> = bindings.iter().map(|(n, _)| n.clone()).collect();
+        let decls = self.check_dyn_binding_names(trait_name, &names, span)?;
+        for (bn, bty) in bindings {
+            if let Some((_, _, bounds)) = decls.iter().find(|(n, ..)| n == bn) {
+                if !bounds.is_empty() && self.ty_is_known_concrete(bty) {
+                    for b in bounds {
+                        if !self.satisfies(bty, b) {
+                            return Err(InferError::Custom(
+                                format!(
+                                    "`dyn {}` 的关联类型绑定 `{} = {}` 不满足约束 `{}`",
+                                    short,
+                                    bn,
+                                    ty_display(bty),
+                                    b
+                                ),
+                                span,
+                            ));
+                        }
+                    }
+                }
+            }
         }
         let mut visited = HashSet::new();
         self.check_dyn_trait_methods(trait_name, span, &mut visited)
@@ -1351,6 +1654,10 @@ impl Inferencer {
         };
         let short = tn.rsplit("::").next().unwrap_or(tn);
         for (mname, mi) in &tinfo.methods {
+            // `where Self: Sized` 方法不进入 dyn vtable（与 Rust 一致）：`dyn Trait` 上不可调用。
+            if mi.self_bounds.iter().any(|b| b == "Sized") {
+                continue;
+            }
             if !mi.generics.is_empty() {
                 return Err(InferError::Custom(
                     format!(
@@ -1483,7 +1790,13 @@ impl Inferencer {
 
     fn check_htype_dyn(&self, h: &HType, span: Span) -> IResult<()> {
         match h {
-            HType::Dyn { trait_name } => self.check_dyn_safe(trait_name, span),
+            HType::Dyn { trait_name, bindings } => {
+                self.check_dyn_safe_ht(trait_name, bindings, span)?;
+                for (_, b) in bindings {
+                    self.check_htype_dyn(b, span)?;
+                }
+                Ok(())
+            }
             HType::Ref(i) | HType::Ptr { inner: i, .. } | HType::Slice(i) | HType::Array(i) => {
                 self.check_htype_dyn(i, span)
             }
@@ -2144,6 +2457,10 @@ impl Inferencer {
         if tr == "Cmp" {
             return self.satisfies_cmp(ty);
         }
+        // `Sized`：`dyn Trait`（按值 unsized）不满足；其余类型（含泛型参数）默认满足。
+        if tr == "Sized" {
+            return !ty_is_unsized_dyn(ty);
+        }
         match ty {
             Ty::Var(v) => {
                 if (*v as usize) < self.current_generics.len() {
@@ -2203,7 +2520,7 @@ impl Inferencer {
                 matches!(tr, "Eq" | "PartialEq")
                     && elems.iter().all(|e| self.satisfies(e, tr))
             }
-            Ty::Dyn { trait_name } => self.trait_implies(trait_name, tr),
+            Ty::Dyn { trait_name, .. } => self.trait_implies(trait_name, tr),
         }
     }
 
@@ -3097,8 +3414,9 @@ impl Inferencer {
                 }
                 return self.lookup_field(inner, name, span);
             }
-            // `&dyn Trait`：按 trait 声明（含超 trait）查方法签名，`Self` 绑定到 `dyn Trait`。
-            Ty::Dyn { trait_name } => {
+            // `&dyn Trait`：按 trait 声明（含超 trait）查方法签名，`Self` 绑定到 `dyn Trait`，
+            // `Self::Assoc` 经 `__proj__` 归约到 `dyn Trait<Assoc = ...>` 的绑定类型。
+            Ty::Dyn { trait_name, .. } => {
                 let tr = trait_name.clone();
                 if let Some(ty) = self.bounds_method(&bare, &[tr], name, span)? {
                     return Ok(ty);
@@ -3178,7 +3496,7 @@ impl Inferencer {
                 }
                 self.lookup_method_only(inner, name, span)
             }
-            Ty::Dyn { trait_name } => {
+            Ty::Dyn { trait_name, .. } => {
                 let tr = trait_name.clone();
                 self.bounds_method(&bare, &[tr], name, span)
             }
@@ -3247,12 +3565,17 @@ impl Inferencer {
                     };
                     vars.insert(format!("Self::{}", an), ty);
                 }
-                let params: Vec<Ty> = mi.params.iter().map(|h| resolve_hty(h, &vars)).collect();
-                let ret = mi
-                    .ret
-                    .as_ref()
-                    .map(|h| resolve_hty(h, &vars))
-                    .unwrap_or_else(Ty::unit);
+                let params: Vec<Ty> = mi
+                    .params
+                    .iter()
+                    .map(|h| self.normalize_ty(&resolve_hty(h, &vars)))
+                    .collect();
+                let ret = self.normalize_ty(
+                    &mi.ret
+                        .as_ref()
+                        .map(|h| resolve_hty(h, &vars))
+                        .unwrap_or_else(Ty::unit),
+                );
                 if params.is_empty() {
                     return Ok(Some(Ty::Fun(Vec::new(), Box::new(ret))));
                 }
@@ -3409,6 +3732,15 @@ fn strip_constrained_ty(ty: &Ty) -> Ty {
     }
 }
 
+/// 是否为按值 unsized 的 `dyn Trait`（用于 `Sized` 约束判定）。
+fn ty_is_unsized_dyn(ty: &Ty) -> bool {
+    match ty {
+        Ty::Dyn { .. } => true,
+        Ty::Constrained(inner, _) => ty_is_unsized_dyn(inner),
+        _ => false,
+    }
+}
+
 /// 面向报错的简短类型名。
 fn ty_display(ty: &Ty) -> String {
     match ty {
@@ -3422,10 +3754,24 @@ fn ty_display(ty: &Ty) -> String {
             }
         }
         Ty::Ref(inner) => format!("&{}", ty_display(inner)),
-        Ty::Dyn { trait_name } => format!(
-            "dyn {}",
-            trait_name.rsplit("::").next().unwrap_or(trait_name)
-        ),
+        Ty::Dyn { trait_name, bindings } => {
+            if bindings.is_empty() {
+                format!(
+                    "dyn {}",
+                    trait_name.rsplit("::").next().unwrap_or(trait_name)
+                )
+            } else {
+                let bs: Vec<String> = bindings
+                    .iter()
+                    .map(|(n, t)| format!("{} = {}", n, ty_display(t)))
+                    .collect();
+                format!(
+                    "dyn {}<{}>",
+                    trait_name.rsplit("::").next().unwrap_or(trait_name),
+                    bs.join(", ")
+                )
+            }
+        }
         other => format!("{:?}", other),
     }
 }
@@ -3443,6 +3789,7 @@ fn htype_mentions_self(h: &HType) -> bool {
         HType::Fn { params, ret } => {
             params.iter().any(htype_mentions_self) || htype_mentions_self(ret)
         }
+        HType::Dyn { bindings, .. } => bindings.iter().any(|(_, h)| htype_mentions_self(h)),
         _ => false,
     }
 }
@@ -3563,7 +3910,13 @@ fn resolve_hty(t: &HType, vars: &HashMap<String, Ty>) -> Ty {
             }
         }
         HType::Ref(inner) => Ty::Ref(Box::new(resolve_hty(inner, vars))),
-        HType::Dyn { trait_name } => Ty::Dyn { trait_name: trait_name.clone() },
+        HType::Dyn { trait_name, bindings } => Ty::Dyn {
+            trait_name: trait_name.clone(),
+            bindings: bindings
+                .iter()
+                .map(|(n, h)| (n.clone(), resolve_hty(h, vars)))
+                .collect(),
+        },
         HType::Ptr { mutable, inner } => {
             Ty::Ptr(Box::new(resolve_hty(inner, vars)), *mutable)
         }

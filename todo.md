@@ -58,6 +58,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
   - [x] 关联类型默认值：trait 侧 `type Item = ...;` 默认绑定（可引用 `Self`），impl 可省略 `type Item`；typeck 归一与 MIR 投影归约均回退默认值
   - [x] 标量类型的 `&Self` 接收者：标量取引用装箱成 GC cell，`&i32` 参数与 `impl Show for i32 { fn show(self: &Self) }` 可编译运行
   - [x] trait object：`dyn Trait` P0（`&dyn Trait` 单 trait / 无关联类型 / 无泛型方法 / `self: &Self`；`&Concrete → &dyn Trait` 隐式强制与 `as`；16 字节 GC cell `(data, vtable)`；静态只读 vtable + `CallIndirect`；对象安全校验）
+  - [x] `dyn Trait` P1 部分：关联类型绑定（`dyn Iterator<Item = i32>`，含超 trait 关联类型、trait 默认绑定与一致性校验）、`where Self: Sized` 方法排除出 vtable（与 Rust 一致）
 - [x] 数值运算约束：算术要求 `Num`、排序比较要求可比较（数值/char 或 `Ord/Num` 边界）、相等要求 `Eq`；未约束泛型运算报错
 - [x] 类型注解回填到 HIR/ExprId：`check_annotated` 写入 `HirExpr.ty` / `Bind.ty`；`CheckedProgram` 保留 `expr_types`/`bind_types` 映射
 - [x] 泛型函数体的签名推导校验：`Ty::Rigid`（skolem）检查泛型体，禁止把类型参数特化为具体类型
@@ -120,7 +121,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 
 > 2026-12-25 更新：`std::iter` 适配器（map/filter/take/skip/enumerate/zip）与 Option/Result 便捷方法、trait 一致性 P2（overlap/orphan/关联类型默认值/标量 `&Self`）、`std::json`、`std::hash`/`std::hashmap`、`std::ord`/`std::ordmap`（插入顺序，IndexMap 语义）、整数字面量按期望类型定型、`std::bigint`（任意精度整数）已完成；`std::config` 已移除；`dyn Trait` 仅保留设计草案（见文末）。
 
-1. **`dyn Trait` P1**：关联类型绑定（`dyn Iterator<Item = i32>`）、`&mut dyn Trait`、多 trait object（`dyn A + B`）、vtable 去重
+1. **`dyn Trait` P1 续**：多 trait object（`dyn A + B`）、vtable 去重（关联类型绑定与 `where Self: Sized` 排除已完成；引用默认可变，`&dyn Trait` 上 `self: &Self` 可直接改写对象）
 2. **std 模块补全**：`std::iter` 继续补 `flat_map/chain/rev/filter_map/sum`（`sum` 需关联类型约束）；`std::string` 补 `split/trim/contains/starts_with/parse_i32`；`HashSet`（薄封装 `HashMap`）；`std::math` 浮点/取整辅助
 3. **精确 GC**：把保守栈扫描换成精确栈映射 + 分代 + 引用计数型 CoW（当前写点一律克隆）——大工程，建议语言特性稳定后再动
 4. **运行时/std 补全**：复合类型打印、`List.map/sum`（按分层原则应在 std 实现）、边界检查、格式化输出
@@ -694,3 +695,24 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - **codegen**：`module.vtables` 发射只读数据段（`declare_data(Local, readonly)` + `define(vec![0u8; n*8])` + `declare_func_in_data` / `write_function_addr(i*8)` + `set_align(8)`；不用 `define_zeroinit`，避免带重定位的数据落进 BSS）；`VtableAddr` 用 `symbol_value` 取地址。
 - **测试**：e2e 新增 `dyn_trait_polymorphic_dispatch_and_coercion`（超 trait 方法 + 默认方法 + 多参方法；`&P/&Q/&i32` 强制；函数参数/返回值/`Vec<&dyn Show>` 异构集合遍历/`as` 强制/`let` 强制；泛型函数体内强制生成单态化 vtable；GC `collect` 后 dyn 值与 data 存活；7 个报错用例：含关联类型、泛型方法、返回 `Self`、`self: Self` 接收者、未实现 trait、`p as &dyn` 非引用、内建 trait）。全量 **201 项**（e2e 74 + semantic 44 + infer 20 + lower 18 + parser 19 + lexer 9 + module 8 + gc 5 + bytes 3 + doc 1）通过。
 - **限制（P0）**：仅 `&dyn Trait`（无 `&mut dyn`、无按值 `dyn Trait`）；无关联类型绑定与泛型方法；vtable 仅含 trait 与超 trait 声明的方法；不支持 `&&T` 强制；对象安全校验按 HIR 形态判断接收者必须是 `self: &Self`。
+
+
+## 2027-01-02 dyn Trait：关联类型绑定（`dyn Iterator<Item = i32>`）与 `Sized` 排除
+
+- **前提确认**：引用语义默认可变（`&T` 共享可变，`&mut` 类型位置容忍为 `&T`）；实测 `&dyn Trait` 上 `self: &Self` 方法直接改写对象字段已可用（`self.n = self.n + 1`），无需新增 `&mut dyn`。
+- **语法/AST**：`Type::DynTrait { path, bindings: Vec<(String, Type)>, span }`；parser 解析 `dyn Trait<Item = i32, ...>`（允许尾逗号；`<T>` 形式报「`dyn Trait` 的泛型实参需写成 `关联类型 = 类型`」）。
+- **HIR**：`HType::Dyn { trait_name, bindings: Vec<(String, HType)> }`；`lower_type` 降级绑定并解析 trait 路径。
+- **Ty**：`Ty::Dyn { trait_name, bindings: Vec<(String, Ty)> }`；`ftv_into`/`apply`/`apply_deep` 递归绑定；`unify` 对同名 `dyn` 按绑定名配对合一。
+- **typeck**：
+  - `check_dyn_binding_names`：trait 存在、无泛型参数；绑定名必须是 trait（含超 trait）声明的关联类型；无重复；声明了关联类型且既无绑定也无默认值 → 报「`dyn X` 缺少关联类型绑定 `Item = ...`」。
+  - `check_dyn_safe_ht` / `check_dyn_safe_ty`：绑定类型不得含 `Self`；关联类型声明了约束（`type Item: Clone`）且绑定类型完全具体时校验 `satisfies`；随后做对象安全方法检查（沿超 trait 递归）。
+  - `try_dyn_coerce`：强制到 `&dyn Trait<Item = ...>` 时按 trait 过滤查找 impl 关联类型（`lookup_assoc_for_trait`，含超 trait impl 与 trait 默认值），与绑定/默认绑定逐一 `unify` 比对，不一致报「类型 `A` 实现 trait `P` 的关联类型 `Out` 为 `i32`，与 `dyn P<Out = String>` 不符」；泛型/未定类型跳过比对。
+  - `lookup_assoc_type` 支持 `Ty::Dyn`：投影 `__proj__Item(dyn ...)` 归约为绑定类型，未绑定回退 trait 默认值；`bounds_method` 返回的方法参数/返回类型做 `normalize_ty`，使 `next(&dyn Iterator<Item = i32>) -> Option<i32>` 直接得到具体类型。
+  - `Sized` 约束：`satisfies(ty, "Sized")` 对 `dyn Trait` 为 false、其余（含泛型参数）为 true；`check_dyn_trait_methods` 跳过 `where Self: Sized` 方法（不要求对象安全、不进 vtable）；dyn 上调用被 `bounds_method` 拒绝并报 `method `map` requires `Self: Sized``。
+- **MIR**：
+  - （顺带）`check_function` 的 `could_satisfy` 启发式把 `Sized` 视为恒满足（否则 `Map::cycle` 等合成默认方法被误跳过，MIR 报「绑定缺少类型标注」）；`std_iter_cycle_clone_bound_and_chaining` 的报错断言改为前缀 `requires `Self: Clone`（现消息为 `Clone + Sized`）。
+  - `resolve_htype`/`resolve_projections`/`subst_rigid`/`mangle_ty` 处理 `Ty::Dyn` 的绑定（符号含 `__Item_i32` 等后缀）；`lookup_assoc` 支持 `Ty::Dyn`（绑定优先、回退 trait 默认值）。
+  - `collect_dyn_slots` 跳过 `where Self: Sized` 方法（与 typeck 的 vtable 槽位一致）；`lower_dyn_call` 将 `Self` 绑定为带绑定的 dyn 类型并归约投影，`next()` 的返回类型变为 `Option<i32>`。
+- **std/iter.kon**：`Iterator` 的按值适配器方法（`map`/`filter`/`filter_map`/`step_by`/`take`/`skip`/`enumerate`/`zip`）、`cycle`（`Self: Clone + Sized`）、泛型方法 `fold`/`find_map` 加上 `where Self: Sized`，使 `Iterator` 对象安全（`dyn Iterator<Item = i32>` 可用，vtable 只含 `next`/`count`/`last`/`for_each`/`any`/`all`/`find`/`position`/`collect`）。
+- **测试**：e2e 新增 `dyn_trait_assoc_type_bindings_and_mutable_receivers`（自定义 `type Out` 绑定 i32/String、`dyn Iterator<Item = i32>` 的 range/map/Vec 迭代器、`Vec<&dyn Iterator<Item = i32>>` 异构遍历、`&dyn Counter` 与 `&mut dyn Counter` 改写对象、超 trait 关联类型 `dyn Sub<Item = i32>`、trait 默认绑定 `dyn Def`、泛型函数体内强制；5 个报错用例：缺绑定、绑定不符、未知绑定名、`Map<_, String>` 绑 `Item = i32` 不符、dyn 上调用 `map` 需 `Self: Sized`）；更新 `dyn_err_assoc` 断言为「缺少关联类型绑定」。全量 **202 项**通过。
+- **限制**：`dyn` 仍只支持 `&dyn Trait`；不支持多 trait object `dyn A + B`、`where Self: X`（非 Sized）方法的 vtable 槽；绑定类型含泛型参数时一致性比对延迟跳过。

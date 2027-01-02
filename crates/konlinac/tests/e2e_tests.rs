@@ -3395,7 +3395,7 @@ fn main() -> i32 {
         let cfg = konlina_syntax::LoaderConfig { std_dir: Some(workspace_std_dir()) };
         let err = konlinac::build_executable_file_with_config(&main_path, &exe, &cfg)
             .expect_err("缺少 Clone 约束应报类型错误");
-        assert!(err.contains("requires `Self: Clone`"), "{}", err);
+        assert!(err.contains("requires `Self: Clone"), "{}", err);
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -3505,7 +3505,7 @@ struct P { x: i32 }
 impl It for P { type Item = i32; fn get(self: &Self) -> i32 { self.x } }
 fn main() -> i32 { let p = P { x: 1 }; let s: &dyn It = &p; s.get() }
 "#,
-            "含关联类型",
+            "缺少关联类型绑定",
         ),
         (
             "dyn_err_generic",
@@ -3562,6 +3562,191 @@ fn main() -> i32 { let p = P { x: 1 }; let s = p as &dyn Show; 0 }
 fn main() -> i32 { let x = 1; let s: &dyn Clone = &x; 0 }
 "#,
             "内建 trait",
+        ),
+    ];
+    for (tag, src, needle) in cases {
+        let dir = unique_dir(tag);
+        let main_path = dir.join("main.kon");
+        let exe = dir.join("prog.exe");
+        fs::write(&main_path, src).unwrap();
+        let cfg = konlina_syntax::LoaderConfig { std_dir: Some(workspace_std_dir()) };
+        let err = konlinac::build_executable_file_with_config(&main_path, &exe, &cfg)
+            .expect_err("应报类型错误");
+        assert!(err.contains(needle), "tag={} err={}", tag, err);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn dyn_trait_assoc_type_bindings_and_mutable_receivers() {
+    // `dyn Trait<Item = ...>` 关联类型绑定：方法签名里的 `Self::Item` 归约为绑定类型；
+    // 超 trait 的关联类型、trait 默认绑定、标量/异构 `Vec<&dyn Iterator<Item = i32>>` 遍历；
+    // 引用默认可变，`&dyn Trait` 上 `self: &Self` 方法可直接改写对象（`&mut dyn Trait` 同义）。
+    let src = r#"
+use std::vec::Vec;
+use std::iter::{range, Iterator, ToIter};
+
+trait Producer {
+    type Out;
+    fn produce(self: &Self) -> Self::Out;
+    fn tag(self: &Self) -> i32;
+}
+
+struct A { x: i32 }
+struct B { s: String }
+
+impl Producer for A {
+    type Out = i32;
+    fn produce(self: &Self) -> Self::Out { self.x * 10 }
+    fn tag(self: &Self) -> i32 { 1 }
+}
+impl Producer for B {
+    type Out = String;
+    fn produce(self: &Self) -> Self::Out { self.s.concat("!") }
+    fn tag(self: &Self) -> i32 { 2 }
+}
+
+trait Counter {
+    fn bump(self: &Self) -> i32;
+    fn value(self: &Self) -> i32;
+}
+struct C { n: i32 }
+impl Counter for C {
+    fn bump(self: &Self) -> i32 { self.n = self.n + 1; self.n }
+    fn value(self: &Self) -> i32 { self.n }
+}
+
+trait Base { type Item; fn next_item(self: &Self) -> Option<Self::Item>; }
+trait Sub: Base { fn extra(self: &Self) -> i32; }
+struct S { n: i32 }
+impl Base for S { type Item = i32; fn next_item(self: &Self) -> Option<i32> { Some(self.n) } }
+impl Sub for S { fn extra(self: &Self) -> i32 { self.n * 2 } }
+
+trait Def { type Out = i32; fn get(self: &Self) -> Self::Out; }
+struct D { v: i32 }
+impl Def for D { fn get(self: &Self) -> i32 { self.v + 1 } }
+
+fn take_sum(it: &dyn Iterator<Item = i32>) -> i32 {
+    let total = 0;
+    let running = true;
+    while running {
+        match it.next() {
+            Some(v) => { total = total + v; },
+            None => { running = false; }
+        };
+    };
+    total
+}
+
+fn bump_twice(c: &mut dyn Counter) -> i32 {
+    c.bump();
+    c.bump()
+}
+
+fn run_generic<I: Iterator>(it: &I) -> i32 {
+    take_sum(it)
+}
+
+fn main() -> i32 {
+    let a = A { x: 4 };
+    let b = B { s: "hi" };
+    let pa: &dyn Producer<Out = i32> = &a;
+    let pb: &dyn Producer<Out = String> = &b;
+    print(pa.produce()); print(" ");
+    print(pb.produce()); print(" ");
+    print(pa.tag() + pb.tag()); print("|");
+    print(take_sum(&range(1, 5))); print(" ");
+    print(take_sum(&range(0, 4).map(|x| x * 3))); print(" ");
+    let v: Vec<i32> = Vec::new();
+    v.push(10);
+    v.push(20);
+    print(take_sum(&v.to_iter())); print("|");
+    let xs: Vec<&dyn Iterator<Item = i32>> = Vec::new();
+    xs.push(&range(0, 3));
+    xs.push(&range(1, 4).map(|x| x * 100));
+    let i = 0;
+    while i < xs.len() {
+        match xs.get(i) {
+            Some(it) => { print(take_sum(it)); print(" "); },
+            None => {}
+        };
+        i = i + 1;
+    };
+    print("|");
+    let c = C { n: 10 };
+    let d: &dyn Counter = &c;
+    print(d.bump()); print(" ");
+    print(bump_twice(&c)); print(" ");
+    print(c.value()); print("|");
+    let sv = S { n: 7 };
+    let su: &dyn Sub<Item = i32> = &sv;
+    print(su.next_item() ?? 0); print(" "); print(su.extra()); print("|");
+    let dv = D { v: 4 };
+    let dd: &dyn Def = &dv;
+    print(dd.get()); print("|");
+    print(run_generic(&range(2, 5))); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("dyn_trait_assoc", src);
+    assert_eq!(out, "40 hi! 3|10 18 30|3 600 |11 13 13|7 14|5|9\n");
+    assert_eq!(code, 0);
+
+    // 关联类型绑定与对象安全的报错用例
+    let cases: Vec<(&str, &str, &str)> = vec![
+        (
+            "dyn_assoc_missing",
+            r#"
+trait P { type Out; fn get(self: &Self) -> Self::Out; }
+struct A { x: i32 }
+impl P for A { type Out = i32; fn get(self: &Self) -> i32 { self.x } }
+fn main() -> i32 { let a = A { x: 1 }; let p: &dyn P = &a; 0 }
+"#,
+            "缺少关联类型绑定",
+        ),
+        (
+            "dyn_assoc_mismatch",
+            r#"
+trait P { type Out; fn get(self: &Self) -> Self::Out; }
+struct A { x: i32 }
+impl P for A { type Out = i32; fn get(self: &Self) -> i32 { self.x } }
+fn main() -> i32 { let a = A { x: 1 }; let p: &dyn P<Out = String> = &a; 0 }
+"#,
+            "与 `dyn P<Out = String>` 不符",
+        ),
+        (
+            "dyn_assoc_unknown",
+            r#"
+trait P { type Out; fn get(self: &Self) -> Self::Out; }
+struct A { x: i32 }
+impl P for A { type Out = i32; fn get(self: &Self) -> i32 { self.x } }
+fn main() -> i32 { let a = A { x: 1 }; let p: &dyn P<Bad = i32> = &a; 0 }
+"#,
+            "没有关联类型 `Bad`",
+        ),
+        (
+            "dyn_assoc_iter_mismatch",
+            r#"
+use std::iter::{range, Iterator};
+fn main() -> i32 {
+    let it = range(0, 3).map(|x| "s");
+    let d: &dyn Iterator<Item = i32> = &it;
+    0
+}
+"#,
+            "关联类型 `Item` 为 `String`",
+        ),
+        (
+            "dyn_assoc_sized_method",
+            r#"
+use std::iter::{range, Iterator};
+fn main() -> i32 {
+    let d: &dyn Iterator<Item = i32> = &range(0, 3);
+    let m = d.map(|x| x * 2);
+    0
+}
+"#,
+            "requires `Self: Sized`",
         ),
     ];
     for (tag, src, needle) in cases {

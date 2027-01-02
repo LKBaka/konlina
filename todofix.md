@@ -320,3 +320,13 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 - typeck：`CheckedProgram.dyn_coerces` 记录 `&Concrete → &dyn Trait` 强制（`infer_expect` 统一收口，`as` 走同路径）；对象安全校验（关联类型/泛型方法/`Self` 参数或返回/非 `&Self` 接收者/内建 trait 全拒）；`Ty::Dyn` 方法解析走 trait 声明（含超 trait）。
 - MIR/codegen：16 字节 GC cell `(data, vtable)`；静态只读 vtable（函数地址数组，`write_function_addr`）；动态调用 `CallIndirect(code, [data, args...])`；标量 data 先装箱。
 - 测试：e2e `dyn_trait_polymorphic_dispatch_and_coercion`（含 7 个报错用例）；全量 201 项通过。
+
+
+## 2027-01-02 dyn Trait 关联类型绑定 + Sized 排除
+
+- 语法/HIR/Ty：`dyn Trait<Item = i32>` 绑定（`Type::DynTrait.bindings`、`HType::Dyn.bindings`、`Ty::Dyn.bindings`），unify 按绑定名配对合一，ftv/apply/apply_deep 递归绑定。
+- typeck：绑定名校验（未知/重复/缺绑定）、绑定类型不得含 Self、关联类型约束校验；强制时按 trait 过滤 impl 关联类型与绑定/默认值比对（不一致报「与 `dyn P<Out = String>` 不符」）；`lookup_assoc_type` 支持 Ty::Dyn；`bounds_method` 归一方法签名投影。
+- `Sized`：satisfies(dyn, Sized)=false；`where Self: Sized` 方法从对象安全校验与 dyn vtable 槽位排除；dyn 上调用报 requires `Self: Sized`。
+- std/iter.kon：Iterator 适配器（map/filter/filter_map/step_by/take/skip/enumerate/zip）、cycle、fold、find_map 加 `where Self: Sized`，Iterator 现在对象安全（`dyn Iterator<Item = i32>` 可用）。
+- 引用默认可变：`&dyn Trait` 上 `self: &Self` 直接改写对象已可用，`&mut dyn Trait` 类型位置与 `&dyn` 同义。
+- 测试：e2e `dyn_trait_assoc_type_bindings_and_mutable_receivers`（含 5 报错用例）+ 更新 dyn_err_assoc；全量 202 项通过。

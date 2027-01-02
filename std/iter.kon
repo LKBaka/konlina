@@ -89,7 +89,7 @@ pub trait Iterator {
     }
 
     /// 折叠：以 `init` 为初值，反复调用 `f(acc, item)`。
-    fn fold<B>(self: &Self, init: B, f: fn(B, Self::Item) -> B) -> B {
+    fn fold<B>(self: &Self, init: B, f: fn(B, Self::Item) -> B) -> B where Self: Sized {
         let acc = init;
         let done = false;
         while !done {
@@ -107,17 +107,17 @@ pub trait Iterator {
     // `it.fold(0, |a, b| a + b)`。
 
     /// 把每个元素映射为 `f(item)`。
-    fn map<B>(self: Self, f: fn(Self::Item) -> B) -> Map<Self, B> {
+    fn map<B>(self: Self, f: fn(Self::Item) -> B) -> Map<Self, B> where Self: Sized {
         Map { inner: self, f: f }
     }
 
     /// 只保留使 `f(item)` 为真的元素。
-    fn filter(self: Self, f: fn(Self::Item) -> bool) -> Filter<Self> {
+    fn filter(self: Self, f: fn(Self::Item) -> bool) -> Filter<Self> where Self: Sized {
         Filter { inner: self, f: f }
     }
 
     /// 同时映射与过滤：`f(item)` 为 `Some(v)` 时产出 `v`，为 `None` 时跳过。
-    fn filter_map<B>(self: Self, f: fn(Self::Item) -> Option<B>) -> FilterMap<Self, B> {
+    fn filter_map<B>(self: Self, f: fn(Self::Item) -> Option<B>) -> FilterMap<Self, B> where Self: Sized {
         FilterMap { inner: self, f: f }
     }
 
@@ -140,7 +140,7 @@ pub trait Iterator {
     }
 
     /// 对每个元素调用 `f`，返回首个 `Some` 结果（短路）。
-    fn find_map<B>(self: &Self, f: fn(Self::Item) -> Option<B>) -> Option<B> {
+    fn find_map<B>(self: &Self, f: fn(Self::Item) -> Option<B>) -> Option<B> where Self: Sized {
         let done = false;
         let out: Option<B> = None;
         while !done {
@@ -181,34 +181,34 @@ pub trait Iterator {
     }
 
     /// 每 `step` 个元素取一个（`step <= 1` 等价于原迭代器）。
-    fn step_by(self: Self, step: i32) -> StepBy<Self> {
+    fn step_by(self: Self, step: i32) -> StepBy<Self> where Self: Sized {
         StepBy { inner: self, step: step, first: true }
     }
 
     /// 无限循环迭代器：每轮结束用 `clone` 取一份初始副本重新开始（空迭代器立即返回 `None`）。
-    fn cycle(self: Self) -> Cycle<Self> where Self: Clone {
+    fn cycle(self: Self) -> Cycle<Self> where Self: Clone + Sized {
         let saved = self.clone();
         Cycle { inner: self, saved: saved }
     }
 
 
     /// 最多取前 `n` 个元素。
-    fn take(self: Self, n: i32) -> Take<Self> {
+    fn take(self: Self, n: i32) -> Take<Self> where Self: Sized {
         Take { inner: self, remaining: n }
     }
 
     /// 跳过前 `n` 个元素。
-    fn skip(self: Self, n: i32) -> Skip<Self> {
+    fn skip(self: Self, n: i32) -> Skip<Self> where Self: Sized {
         Skip { inner: self, to_skip: n }
     }
 
     /// 为每个元素配上从 0 开始的序号：`(i32, Item)`。
-    fn enumerate(self: Self) -> Enumerate<Self> {
+    fn enumerate(self: Self) -> Enumerate<Self> where Self: Sized {
         Enumerate { inner: self, idx: 0 }
     }
 
     /// 与另一个迭代器逐对拉链：`(Self::Item, U::Item)`，任一耗尽即结束。
-    fn zip<U>(self: Self, other: U) -> Zip<Self, U> {
+    fn zip<U>(self: Self, other: U) -> Zip<Self, U> where Self: Sized {
         Zip { inner: self, other: other }
     }
 

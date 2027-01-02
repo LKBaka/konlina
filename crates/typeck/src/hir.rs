@@ -40,8 +40,8 @@ pub enum HType {
     Infer,
     /// 泛型参数（如 `max<T>` 中的 `T`）。
     Var(String),
-    /// `dyn Trait`：trait 对象（`trait_name` 为 trait 规范名）。
-    Dyn { trait_name: String },
+    /// `dyn Trait`：trait 对象（`trait_name` 为 trait 规范名；`bindings` 为关联类型绑定）。
+    Dyn { trait_name: String, bindings: Vec<(String, HType)> },
 }
 
 impl HType {

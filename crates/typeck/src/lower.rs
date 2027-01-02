@@ -737,9 +737,14 @@ impl<'a> LowerCtx<'a> {
                 }
             }
             Type::Ref { inner, .. } => HType::Ref(Box::new(self.lower_type(inner, generics)?)),
-            Type::DynTrait { path, span } => HType::Dyn {
-                trait_name: self.resolve_trait_path(path, *span)?,
-            },
+            Type::DynTrait { path, bindings, span } => {
+                let trait_name = self.resolve_trait_path(path, *span)?;
+                let lowered = bindings
+                    .iter()
+                    .map(|(n, t)| Ok((n.clone(), self.lower_type(t, generics)?)))
+                    .collect::<LResult<Vec<_>>>()?;
+                HType::Dyn { trait_name, bindings: lowered }
+            }
             Type::Ptr { mutable, inner, .. } => HType::Ptr {
                 mutable: *mutable,
                 inner: Box::new(self.lower_type(inner, generics)?),

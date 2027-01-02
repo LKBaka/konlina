@@ -233,8 +233,9 @@ pub enum Type {
     Never { span: Span },
     /// `_`，类型推导占位
     Infer { span: Span },
-    /// `dyn Trait`：trait 对象类型（首版仅允许出现在 `&dyn Trait` 位置）。
-    DynTrait { path: Vec<String>, span: Span },
+    /// `dyn Trait` / `dyn Trait<Item = i32>`：trait 对象类型（首版仅允许出现在 `&dyn Trait` 位置）。
+    /// `bindings` 为关联类型绑定（`Item = i32`）。
+    DynTrait { path: Vec<String>, bindings: Vec<(String, Type)>, span: Span },
 }
 
 impl Type {

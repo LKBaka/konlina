@@ -51,7 +51,21 @@ pub fn unify(t1: &Ty, t2: &Ty) -> UResult<Subst> {
             let s2 = unify(&r1.apply(&s), &r2.apply(&s))?;
             Ok(compose(&s, &s2))
         }
-        (Ty::Dyn { trait_name: a }, Ty::Dyn { trait_name: b }) if a == b => Ok(Subst::new()),
+        (
+            Ty::Dyn { trait_name: a, bindings: ba },
+            Ty::Dyn { trait_name: b, bindings: bb },
+        ) if a == b && ba.len() == bb.len() => {
+            // 关联类型绑定按名字配对合一（与声明顺序无关）。
+            let mut sub = Subst::new();
+            for (an, at) in ba {
+                let Some((_, bt)) = bb.iter().find(|(n, _)| n == an) else {
+                    return Err(UnifyError::Mismatch(t1.clone(), t2.clone()));
+                };
+                let s = unify(&at.apply(&sub), &bt.apply(&sub))?;
+                sub = compose(&sub, &s);
+            }
+            Ok(sub)
+        }
         (Ty::Ref(a), Ty::Ref(b)) => unify(a, b),
         (Ty::Ptr(a, ma), Ty::Ptr(b, mb)) if ma == mb => unify(a, b),
         (Ty::Constrained(a, _), Ty::Constrained(b, _)) => unify(a, b),

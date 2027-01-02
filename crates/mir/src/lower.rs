@@ -115,6 +115,10 @@ fn collect_dyn_slots(
         return;
     };
     for m in &t.methods {
+        // `where Self: Sized` 方法不进入 dyn vtable（与 typeck 的对象安全规则一致）。
+        if m.self_bounds.iter().any(|b| b == "Sized") {
+            continue;
+        }
         out.push(DynSlot {
             method: m.name.clone(),
             params: m.param_types.clone(),
@@ -794,7 +798,13 @@ impl<'a> ModuleCtx<'a> {
                 }
             }
             HType::Ref(inner) => Ty::Ref(Box::new(self.resolve_htype(inner, vars))),
-            HType::Dyn { trait_name } => Ty::Dyn { trait_name: trait_name.clone() },
+            HType::Dyn { trait_name, bindings } => Ty::Dyn {
+                trait_name: trait_name.clone(),
+                bindings: bindings
+                    .iter()
+                    .map(|(n, h)| (n.clone(), self.resolve_htype(h, vars)))
+                    .collect(),
+            },
             HType::Ptr { mutable, inner } => Ty::Ptr(
                 Box::new(self.resolve_htype(inner, vars)),
                 *mutable,
@@ -868,9 +878,19 @@ impl<'a> ModuleCtx<'a> {
                 }
                 Ty::App(name.clone(), new_args)
             }
-            Ty::Con(_) | Ty::Var(_) | Ty::Rigid(_) | Ty::Never | Ty::Error | Ty::Dyn { .. } => {
-                ty.clone()
-            }
+            Ty::Con(_) | Ty::Var(_) | Ty::Rigid(_) | Ty::Never | Ty::Error => ty.clone(),
+            Ty::Dyn { trait_name, bindings } => Ty::Dyn {
+                trait_name: trait_name.clone(),
+                bindings: bindings
+                    .iter()
+                    .map(|(n, t)| {
+                        (
+                            n.clone(),
+                            self.resolve_projections(t, gen_names, gen_args, bounds),
+                        )
+                    })
+                    .collect(),
+            },
             Ty::Tuple(es) => Ty::Tuple(
                 es.iter()
                     .map(|e| self.resolve_projections(e, gen_names, gen_args, bounds))
@@ -906,7 +926,21 @@ impl<'a> ModuleCtx<'a> {
         bounds: &[Vec<String>],
     ) -> Option<Ty> {
         let base = strip_refs_ty(concrete);
-        let (target, args) = match base {
+        // `dyn Trait<Item = T>`：投影取绑定类型；未绑定时回退 trait 关联类型默认值。
+        if let Ty::Dyn { trait_name, bindings } = &base {
+            if let Some((_, t)) = bindings.iter().find(|(n, _)| n == assoc) {
+                return Some(t.clone());
+            }
+            if let Some(defaults) = self.trait_assoc_defaults.get(trait_name) {
+                if let Some(h) = defaults.get(assoc) {
+                    let mut vars: HashMap<String, Ty> = HashMap::new();
+                    vars.insert("Self".into(), base.clone());
+                    return Some(self.resolve_htype(h, &vars));
+                }
+            }
+            return None;
+        }
+        let (target, args) = match &base {
             Ty::App(n, a) => (n.as_str(), a.clone()),
             Ty::Con(n) => (n.as_str(), Vec::new()),
             _ => return None,
@@ -3090,8 +3124,8 @@ impl<'a> FnLower<'a> {
         }
 
         // `&dyn Trait` 动态派发：从 cell 取 (data, vtable)，按槽位间接调用。
-        if let Ty::Dyn { trait_name } = &bare {
-            return self.lower_dyn_call(base, trait_name, name, args, span);
+        if let Ty::Dyn { trait_name, bindings } = &bare {
+            return self.lower_dyn_call(base, trait_name, bindings, name, args, span);
         }
 
         let target_name = match &bare {
@@ -3148,6 +3182,7 @@ impl<'a> FnLower<'a> {
         &mut self,
         base: &HirExpr,
         trait_name: &str,
+        bindings: &[(String, Ty)],
         name: &str,
         args: &[HirExpr],
         span: Span,
@@ -3160,20 +3195,28 @@ impl<'a> FnLower<'a> {
         })?;
         let slot = &slots[slot_idx];
         let mut vars: HashMap<String, Ty> = HashMap::new();
-        vars.insert(
-            "Self".into(),
-            Ty::Dyn { trait_name: trait_name.to_string() },
-        );
+        let dyn_ty = Ty::Dyn {
+            trait_name: trait_name.to_string(),
+            bindings: bindings.to_vec(),
+        };
+        vars.insert("Self".into(), dyn_ty);
+        // `Self::Item` 等投影按绑定类型/默认值归约（`__proj__Item(dyn ...)`）。
         let param_tys: Vec<Ty> = slot
             .params
             .iter()
             .skip(1)
-            .map(|h| self.ctx.resolve_htype(h, &vars))
+            .map(|h| {
+                let t = self.ctx.resolve_htype(h, &vars);
+                self.ctx.resolve_projections(&t, &[], &[], &[])
+            })
             .collect();
         let ret_ty = slot
             .ret
             .as_ref()
-            .map(|h| self.ctx.resolve_htype(h, &vars))
+            .map(|h| {
+                let t = self.ctx.resolve_htype(h, &vars);
+                self.ctx.resolve_projections(&t, &[], &[], &[])
+            })
             .unwrap_or_else(Ty::unit);
         let mut params = vec![MirTy::I64]; // 首位：data 指针
         let mut arg_plan: Vec<(usize, Ty, MirTy)> = Vec::new();
@@ -4281,7 +4324,14 @@ fn subst_rigid(ty: &Ty, args: &[Ty]) -> Ty {
             .get(*v as usize)
             .cloned()
             .unwrap_or_else(|| ty.clone()),
-        Ty::Con(_) | Ty::Var(_) | Ty::Never | Ty::Error | Ty::Dyn { .. } => ty.clone(),
+        Ty::Con(_) | Ty::Var(_) | Ty::Never | Ty::Error => ty.clone(),
+        Ty::Dyn { trait_name, bindings } => Ty::Dyn {
+            trait_name: trait_name.clone(),
+            bindings: bindings
+                .iter()
+                .map(|(n, t)| (n.clone(), subst_rigid(t, args)))
+                .collect(),
+        },
         Ty::App(name, a) => Ty::App(
             name.clone(),
             a.iter().map(|x| subst_rigid(x, args)).collect(),
@@ -4339,7 +4389,16 @@ fn mangle_ty(ty: &Ty, span: Span) -> MResult<String> {
         Ty::Ref(inner) => format!("ref_{}", mangle_ty(inner, span)?),
         Ty::Ptr(inner, m) => format!("ptr{}_{}", if *m { "m" } else { "c" }, mangle_ty(inner, span)?),
         Ty::Constrained(inner, _) => mangle_ty(inner, span)?,
-        Ty::Dyn { trait_name } => format!("dyn_{}", sanitize_symbol(trait_name)),
+        Ty::Dyn { trait_name, bindings } => {
+            let mut out = format!("dyn_{}", sanitize_symbol(trait_name));
+            for (n, t) in bindings {
+                out.push_str("__");
+                out.push_str(&sanitize_symbol(n));
+                out.push('_');
+                out.push_str(&mangle_ty(t, span)?);
+            }
+            out
+        }
         Ty::Never => "never".to_string(),
         Ty::Rigid(_) | Ty::Var(_) => {
             return Err(err("无法单态化：存在未具体化的类型变量或泛型参数", span))
