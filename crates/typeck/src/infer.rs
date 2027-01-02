@@ -97,6 +97,10 @@ pub struct CheckedProgram {
     pub warnings: Vec<Warning>,
     /// `Self` 约束不满足而跳过函数体检查的合成默认方法名（MIR 不为其生成代码）。
     pub skipped_fns: HashSet<String>,
+    /// `&Concrete → &dyn Trait` 强制转换记录：表达式 id → (具体类型, trait 规范名)。
+    /// 该表达式在 `expr_types` 中的类型已是强制后的 `&dyn Trait`；MIR 降级时据此包一层
+    /// `(data, vtable)` cell。
+    pub dyn_coerces: HashMap<ExprId, (Ty, String)>,
 }
 
 /// 便捷入口：从 AST 程序直接推导所有函数的类型。
@@ -114,6 +118,7 @@ pub fn check_detailed(program: &HirProgram) -> IResult<CheckedProgram> {
         bind_types: inf.bind_types,
         warnings: inf.warnings,
         skipped_fns: inf.skipped_fns,
+        dyn_coerces: inf.dyn_coerces,
     })
 }
 
@@ -240,6 +245,10 @@ pub struct Inferencer {
     pub expr_types: HashMap<ExprId, Ty>,
     /// 绑定 id → 推导出的类型（同上）。
     pub bind_types: HashMap<BindId, Ty>,
+    /// `&Concrete → &dyn Trait` 强制转换记录（表达式 id → (具体类型, trait 名)）。
+    pub dyn_coerces: HashMap<ExprId, (Ty, String)>,
+    /// 记录顺序（check_function 末尾按函数区间把最终替换应用到新记录上）。
+    dyn_coerce_log: Vec<ExprId>,
 }
 
 impl Inferencer {
@@ -268,6 +277,8 @@ impl Inferencer {
             warnings: Vec::new(),
             expr_types: HashMap::new(),
             bind_types: HashMap::new(),
+            dyn_coerces: HashMap::new(),
+            dyn_coerce_log: Vec::new(),
         };
         inf.register_builtins();
         inf.register_program(program);
@@ -812,7 +823,9 @@ impl Inferencer {
                 }
                 Ty::App(name.clone(), new_args)
             }
-            Ty::Con(_) | Ty::Var(_) | Ty::Rigid(_) | Ty::Never | Ty::Error => ty.clone(),
+            Ty::Con(_) | Ty::Var(_) | Ty::Rigid(_) | Ty::Never | Ty::Error | Ty::Dyn { .. } => {
+                ty.clone()
+            }
             Ty::Tuple(es) => Ty::Tuple(es.iter().map(|e| self.normalize_ty(e)).collect()),
             Ty::Fun(ps, r) => Ty::Fun(
                 ps.iter().map(|p| self.normalize_ty(p)).collect(),
@@ -877,6 +890,7 @@ impl Inferencer {
     /// 推导整个程序，返回每个函数的签名与函数体类型。
     pub fn check_program(&mut self, program: &HirProgram) -> IResult<Vec<CheckedFunction>> {
         self.validate_declarations()?;
+        self.check_dyn_annotations(program)?;
         let mut out = Vec::new();
         for item in &program.items {
             match item {
@@ -942,6 +956,7 @@ impl Inferencer {
         let prev_generic_names =
             std::mem::replace(&mut self.current_generic_names, f.generics.clone());
         let prev_preds = std::mem::take(&mut self.pending_preds);
+        let dyn_log_start = self.dyn_coerce_log.len();
 
         // 带方法级 `where Self: ...` 的 trait 默认方法（合成到每个 impl 目标上）：
         // 若目标类型不满足这些约束（如 `Iterator::cycle` 的 `Self: Clone` 而 `Map` 未实现 Clone），
@@ -1011,6 +1026,14 @@ impl Inferencer {
             if let Some(t) = self.bind_types.get(&id).cloned() {
                 let n = self.normalize_ty(&apply_deep(&t, &total));
                 self.bind_types.insert(id, n);
+            }
+        }
+        // 强制转换记录里的具体类型同样应用最终替换（泛型实例化后才确定具体类型）。
+        let coerced_ids: Vec<ExprId> = self.dyn_coerce_log[dyn_log_start..].to_vec();
+        for id in coerced_ids {
+            if let Some((t, tr)) = self.dyn_coerces.get(&id).cloned() {
+                let n = self.normalize_ty(&apply_deep(&t, &total));
+                self.dyn_coerces.insert(id, (n, tr));
             }
         }
         let params: Vec<Ty> = param_tys
@@ -1222,7 +1245,268 @@ impl Inferencer {
         expected: Option<Ty>,
     ) -> IResult<(Subst, Ty)> {
         let (sub, ty) = self.infer_inner(env, expr, expected.as_ref())?;
-        self.finish_infer(expr, sub, ty)
+        let (sub, ty) = self.finish_infer(expr, sub, ty)?;
+        // 隐式强制：期望 `&dyn Trait`、实际 `&Concrete` 且 Concrete 实现了 Trait。
+        if let Some(exp) = &expected {
+            if let Some(coerced) = self.try_dyn_coerce(expr, &ty, exp)? {
+                self.expr_types.insert(expr.id, coerced.clone());
+                return Ok((sub, coerced));
+            }
+        }
+        Ok((sub, ty))
+    }
+
+    /// `&Concrete → &dyn Trait` 强制：记录到 `dyn_coerces` 并返回强制后的类型；
+    /// 不适用（非 dyn 期望、已是 `&dyn`、非引用实际类型）时返回 `None`。
+    fn try_dyn_coerce(
+        &mut self,
+        expr: &HirExpr,
+        actual: &Ty,
+        expected: &Ty,
+    ) -> IResult<Option<Ty>> {
+        let Ty::Ref(exp_inner) = expected else {
+            return Ok(None);
+        };
+        let Ty::Dyn { trait_name } = exp_inner.as_ref() else {
+            return Ok(None);
+        };
+        let Ty::Ref(act_inner) = actual else {
+            return Ok(None);
+        };
+        // 已经是 dyn 对象（`&dyn A` → `&dyn A`）或嵌套引用（`&&T`）不做强制。
+        let act_inner = match act_inner.as_ref() {
+            Ty::Dyn { .. } => return Ok(None),
+            Ty::Ref(_) => {
+                return Err(InferError::Custom(
+                    "嵌套引用（`&&T`）暂不支持转换为 `&dyn Trait`".into(),
+                    expr.span,
+                ))
+            }
+            other => other.clone(),
+        };
+        let trait_name = trait_name.clone();
+        self.check_dyn_safe(&trait_name, expr.span)?;
+        let base = strip_constrained_ty(&act_inner);
+        if !self.satisfies(&base, &trait_name) {
+            let short = trait_name.rsplit("::").next().unwrap_or(&trait_name);
+            return Err(InferError::Custom(
+                format!(
+                    "类型 `{}` 未实现 trait `{}`，无法转换为 `&dyn {}`",
+                    ty_display(&base),
+                    short,
+                    short
+                ),
+                expr.span,
+            ));
+        }
+        // 具体类型若仍含未定变量，延迟到函数末尾再校验约束是否成立。
+        if matches!(base, Ty::Var(_)) {
+            self.require_trait(&base, &trait_name, expr.span);
+        }
+        self.dyn_coerces.insert(expr.id, (base, trait_name));
+        self.dyn_coerce_log.push(expr.id);
+        Ok(Some(expected.clone()))
+    }
+
+    /// 对象安全校验：trait 及其超 trait 闭包内的方法必须可用 `&Self` 接收者动态派发。
+    fn check_dyn_safe(&self, trait_name: &str, span: Span) -> IResult<()> {
+        let short = trait_name.rsplit("::").next().unwrap_or(trait_name);
+        let Some(tinfo) = self.traits.get(trait_name) else {
+            return Err(InferError::Custom(
+                format!(
+                    "`dyn {}`：trait `{}` 不存在或为内建 trait，暂不支持作为 dyn Trait",
+                    short, trait_name
+                ),
+                span,
+            ));
+        };
+        if !tinfo.generics.is_empty() {
+            return Err(InferError::Custom(
+                format!("trait `{}` 含泛型参数，暂不支持 `dyn {}`", short, short),
+                span,
+            ));
+        }
+        if !tinfo.assoc_types.is_empty() {
+            return Err(InferError::Custom(
+                format!("trait `{}` 含关联类型，暂不支持 `dyn {}`", short, short),
+                span,
+            ));
+        }
+        let mut visited = HashSet::new();
+        self.check_dyn_trait_methods(trait_name, span, &mut visited)
+    }
+
+    fn check_dyn_trait_methods(
+        &self,
+        tn: &str,
+        span: Span,
+        visited: &mut HashSet<String>,
+    ) -> IResult<()> {
+        if !visited.insert(tn.to_string()) {
+            return Ok(());
+        }
+        // 内建 supertrait（如 Clone）无声明方法，跳过；其方法不进入 dyn vtable。
+        let Some(tinfo) = self.traits.get(tn) else {
+            return Ok(());
+        };
+        let short = tn.rsplit("::").next().unwrap_or(tn);
+        for (mname, mi) in &tinfo.methods {
+            if !mi.generics.is_empty() {
+                return Err(InferError::Custom(
+                    format!(
+                        "trait `{}` 非对象安全：方法 `{}` 含泛型参数，无法用于 `dyn {}`",
+                        short, mname, short
+                    ),
+                    span,
+                ));
+            }
+            if !mi.self_bounds.is_empty() {
+                return Err(InferError::Custom(
+                    format!(
+                        "trait `{}` 非对象安全：方法 `{}` 含 `where Self:` 约束，无法用于 `dyn {}`",
+                        short, mname, short
+                    ),
+                    span,
+                ));
+            }
+            let recv_ok = match mi.params.first() {
+                Some(HType::Ref(inner)) => matches!(
+                    inner.as_ref(),
+                    HType::Named { path, args }
+                        if args.is_empty() && path.len() == 1 && path[0] == "Self"
+                ),
+                _ => false,
+            };
+            if !recv_ok {
+                return Err(InferError::Custom(
+                    format!(
+                        "trait `{}` 非对象安全：方法 `{}` 的接收者必须是 `self: &Self`，无法用于 `dyn {}`",
+                        short, mname, short
+                    ),
+                    span,
+                ));
+            }
+            for p in mi.params.iter().skip(1) {
+                if htype_mentions_self(p) {
+                    return Err(InferError::Custom(
+                        format!(
+                            "trait `{}` 非对象安全：方法 `{}` 的参数类型含 `Self`，无法用于 `dyn {}`",
+                            short, mname, short
+                        ),
+                        span,
+                    ));
+                }
+            }
+            if let Some(r) = &mi.ret {
+                if htype_mentions_self(r) {
+                    return Err(InferError::Custom(
+                        format!(
+                            "trait `{}` 非对象安全：方法 `{}` 返回类型含 `Self`，无法用于 `dyn {}`",
+                            short, mname, short
+                        ),
+                        span,
+                    ));
+                }
+            }
+        }
+        for st in &tinfo.supertraits {
+            self.check_dyn_trait_methods(st, span, visited)?;
+        }
+        Ok(())
+    }
+
+    /// 扫描整个程序的类型注解，校验所有 `dyn Trait` 的对象安全性（即使未被强制转换使用）。
+    fn check_dyn_annotations(&self, program: &HirProgram) -> IResult<()> {
+        for item in &program.items {
+            match item {
+                HirItem::Function(f) => {
+                    for t in &f.param_types {
+                        self.check_htype_dyn(t, f.span)?;
+                    }
+                    if let Some(r) = &f.ret {
+                        self.check_htype_dyn(r, f.span)?;
+                    }
+                }
+                HirItem::Struct(s) => {
+                    for (_, t) in &s.fields {
+                        self.check_htype_dyn(t, s.span)?;
+                    }
+                }
+                HirItem::Enum(e) => {
+                    for v in &e.variants {
+                        for t in &v.fields {
+                            self.check_htype_dyn(t, v.span)?;
+                        }
+                        for (_, t) in &v.named_fields {
+                            self.check_htype_dyn(t, v.span)?;
+                        }
+                    }
+                }
+                HirItem::Trait(t) => {
+                    for (_, def, _) in &t.assoc_types {
+                        if let Some(d) = def {
+                            self.check_htype_dyn(d, t.span)?;
+                        }
+                    }
+                    for m in &t.methods {
+                        for p in &m.param_types {
+                            self.check_htype_dyn(p, m.span)?;
+                        }
+                        if let Some(r) = &m.ret {
+                            self.check_htype_dyn(r, m.span)?;
+                        }
+                    }
+                }
+                HirItem::Impl(im) => {
+                    for (_, t) in &im.assoc_types {
+                        self.check_htype_dyn(t, im.span)?;
+                    }
+                }
+                HirItem::Const(c) => {
+                    if let Some(t) = &c.ty {
+                        self.check_htype_dyn(t, c.span)?;
+                    }
+                }
+                HirItem::Extern(e) => {
+                    for p in &e.params {
+                        self.check_htype_dyn(p, e.span)?;
+                    }
+                    if let Some(r) = &e.ret {
+                        self.check_htype_dyn(r, e.span)?;
+                    }
+                }
+                HirItem::Use(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn check_htype_dyn(&self, h: &HType, span: Span) -> IResult<()> {
+        match h {
+            HType::Dyn { trait_name } => self.check_dyn_safe(trait_name, span),
+            HType::Ref(i) | HType::Ptr { inner: i, .. } | HType::Slice(i) | HType::Array(i) => {
+                self.check_htype_dyn(i, span)
+            }
+            HType::Named { args, .. } => {
+                for a in args {
+                    self.check_htype_dyn(a, span)?;
+                }
+                Ok(())
+            }
+            HType::Tuple(es) => {
+                for e in es {
+                    self.check_htype_dyn(e, span)?;
+                }
+                Ok(())
+            }
+            HType::Fn { params, ret } => {
+                for p in params {
+                    self.check_htype_dyn(p, span)?;
+                }
+                self.check_htype_dyn(ret, span)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// 收尾：先应用本次替换并归约关联类型投影，避免具体化后的投影继续参与合一；
@@ -1738,6 +2022,23 @@ impl Inferencer {
 
             HirExprKind::Cast { expr: inner, ty } => {
                 let target = self.resolve_current_ht(ty);
+                // `x as &dyn Trait`：与隐式强制同一路径（在 x 上记录强制，类型变为 &dyn Trait）。
+                if matches!(&target, Ty::Ref(t) if matches!(t.as_ref(), Ty::Dyn { .. })) {
+                    let (s, t) = self.infer_expect(env, inner, Some(target.clone()))?;
+                    let t = self.normalize_ty(&t.apply(&s));
+                    let ok =
+                        matches!(&t, Ty::Ref(it) if matches!(it.as_ref(), Ty::Dyn { .. }));
+                    if !ok {
+                        return Err(InferError::Custom(
+                            format!(
+                                "`as` 转换为 `&dyn Trait` 需要 `&具体类型` 表达式，实际为 `{}`",
+                                ty_display(&t)
+                            ),
+                            span,
+                        ));
+                    }
+                    return Ok((s, target));
+                }
                 // 超出 i32 范围的整数字面量先按 i64 定型（再由 `as` 截断/转换），
                 // 不能按目标类型定型，否则 `5000000000 as u8` 会误报超出 u8 范围；
                 // 范围内的字面量（如 `200 as i8`、`-1 as u16`）仍按默认 i32 定型再由 `as` 截断。
@@ -1902,6 +2203,7 @@ impl Inferencer {
                 matches!(tr, "Eq" | "PartialEq")
                     && elems.iter().all(|e| self.satisfies(e, tr))
             }
+            Ty::Dyn { trait_name } => self.trait_implies(trait_name, tr),
         }
     }
 
@@ -1958,7 +2260,7 @@ impl Inferencer {
                 .get(name)
                 .map(|ts| ts.iter().any(|t| t == "Ord" || t == "Num"))
                 .unwrap_or(false),
-            Ty::Ptr(..) | Ty::Fun(..) | Ty::Tuple(_) => false,
+            Ty::Ptr(..) | Ty::Fun(..) | Ty::Tuple(_) | Ty::Dyn { .. } => false,
         }
     }
 
@@ -2795,6 +3097,18 @@ impl Inferencer {
                 }
                 return self.lookup_field(inner, name, span);
             }
+            // `&dyn Trait`：按 trait 声明（含超 trait）查方法签名，`Self` 绑定到 `dyn Trait`。
+            Ty::Dyn { trait_name } => {
+                let tr = trait_name.clone();
+                if let Some(ty) = self.bounds_method(&bare, &[tr], name, span)? {
+                    return Ok(ty);
+                }
+                Err(InferError::BadField {
+                    ty: bare.clone(),
+                    field: name.to_string(),
+                    span,
+                })
+            }
             _ => Ok(self.fresh_ty()),
         }
     }
@@ -2863,6 +3177,10 @@ impl Inferencer {
                     return Ok(Some(ty));
                 }
                 self.lookup_method_only(inner, name, span)
+            }
+            Ty::Dyn { trait_name } => {
+                let tr = trait_name.clone();
+                self.bounds_method(&bare, &[tr], name, span)
             }
             _ => Ok(None),
         }
@@ -3083,6 +3401,52 @@ fn strip_refs(ty: &Ty) -> Ty {
     }
 }
 
+/// 去掉约束外壳 `T?`。
+fn strip_constrained_ty(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Constrained(inner, _) => strip_constrained_ty(inner),
+        other => other.clone(),
+    }
+}
+
+/// 面向报错的简短类型名。
+fn ty_display(ty: &Ty) -> String {
+    match ty {
+        Ty::Con(n) => n.clone(),
+        Ty::App(n, args) => {
+            if args.is_empty() {
+                n.clone()
+            } else {
+                let inner: Vec<String> = args.iter().map(ty_display).collect();
+                format!("{}<{}>", n, inner.join(", "))
+            }
+        }
+        Ty::Ref(inner) => format!("&{}", ty_display(inner)),
+        Ty::Dyn { trait_name } => format!(
+            "dyn {}",
+            trait_name.rsplit("::").next().unwrap_or(trait_name)
+        ),
+        other => format!("{:?}", other),
+    }
+}
+
+/// HIR 类型中是否出现 `Self`（用于对象安全校验）。
+fn htype_mentions_self(h: &HType) -> bool {
+    match h {
+        HType::Named { path, args } => {
+            (path.len() == 1 && path[0] == "Self") || args.iter().any(htype_mentions_self)
+        }
+        HType::Ref(i) | HType::Ptr { inner: i, .. } | HType::Slice(i) | HType::Array(i) => {
+            htype_mentions_self(i)
+        }
+        HType::Tuple(es) => es.iter().any(htype_mentions_self),
+        HType::Fn { params, ret } => {
+            params.iter().any(htype_mentions_self) || htype_mentions_self(ret)
+        }
+        _ => false,
+    }
+}
+
 /// 接收者参数类型是否指向目标类型（忽略引用层）。
 fn receiver_matches(param: &Ty, target: &str) -> bool {
     match strip_refs(param) {
@@ -3199,6 +3563,7 @@ fn resolve_hty(t: &HType, vars: &HashMap<String, Ty>) -> Ty {
             }
         }
         HType::Ref(inner) => Ty::Ref(Box::new(resolve_hty(inner, vars))),
+        HType::Dyn { trait_name } => Ty::Dyn { trait_name: trait_name.clone() },
         HType::Ptr { mutable, inner } => {
             Ty::Ptr(Box::new(resolve_hty(inner, vars)), *mutable)
         }

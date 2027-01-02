@@ -128,6 +128,8 @@ pub enum MirRvalue {
     },
     /// 函数地址：具名 Konlina 函数（含单态化实例）的入口地址。
     FuncAddr { func: String },
+    /// vtable 地址：指向静态只读函数地址表（`MirVtable.name`）的指针。
+    VtableAddr { vtable: String },
     /// 间接调用函数值：`func` 为闭包对象指针（槽 0 是代码地址），
     /// 调用约定为 `call(code, env, args...)`（`env` 由调用方放首参）。
     CallIndirect {
@@ -243,8 +245,18 @@ pub struct MirExtern {
     pub ret: MirTy,
 }
 
+/// 静态 vtable：`funcs` 按 trait 方法声明顺序（含超 trait）排列的函数名。
+/// 后端为每张表发射只读数据（函数地址数组），首个方法位于偏移 0。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MirVtable {
+    /// 链接符号名（`konlina_vtable_<trait>__<concrete>`）。
+    pub name: String,
+    pub funcs: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MirModule {
     pub functions: Vec<MirFunction>,
     pub externs: Vec<MirExtern>,
+    pub vtables: Vec<MirVtable>,
 }

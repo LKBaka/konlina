@@ -313,3 +313,10 @@ F1 → F2 → F3 → F4 → F5 → F6 → F7 → F8，已完成。
 - trait 方法支持方法级 `where Self: ...`：parser `parse_method_where_clause`、AST `TraitMethod.self_bounds`、HIR `HirTraitMethod/HirFunction.self_bounds`；typeck 在方法查找（`bounds_method`/`impl_method_callable`/`trait_default_method`）检查接收者满足约束，不满足报 `method `cycle` requires `Self: Clone``；合成默认方法不满足且无潜在 impl 时跳过（`skipped_fns`，MIR 不生成）。
 - std/iter.kon：删 `Cycleable`，`Iterator::cycle` 改 `where Self: Clone`，`Cycle<I: Iterator + Clone>`；为 Map/Filter/FilterMap/Take/Skip/Enumerate/Zip/StepBy/Cycle 加 `Clone`，链式适配器可 cycle。std/string.kon 的 Chars 只保留 `Clone`。
 - 测试：e2e 新增 std_iter_cycle_clone_bound_and_chaining；全量 200 项通过。
+
+## 2027-01-01 dyn Trait P0
+
+- 语法：`Type::DynTrait` + parser `dyn path`（带泛型实参拒绝）；HIR `HType::Dyn`、`Ty::Dyn`、unify/satisfies/resolve_hty/mir_ty 等分支。
+- typeck：`CheckedProgram.dyn_coerces` 记录 `&Concrete → &dyn Trait` 强制（`infer_expect` 统一收口，`as` 走同路径）；对象安全校验（关联类型/泛型方法/`Self` 参数或返回/非 `&Self` 接收者/内建 trait 全拒）；`Ty::Dyn` 方法解析走 trait 声明（含超 trait）。
+- MIR/codegen：16 字节 GC cell `(data, vtable)`；静态只读 vtable（函数地址数组，`write_function_addr`）；动态调用 `CallIndirect(code, [data, args...])`；标量 data 先装箱。
+- 测试：e2e `dyn_trait_polymorphic_dispatch_and_coercion`（含 7 个报错用例）；全量 201 项通过。

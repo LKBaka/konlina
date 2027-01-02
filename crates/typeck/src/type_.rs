@@ -35,6 +35,9 @@ pub enum Ty {
     /// 约束类型（来自 `T: Ord` 等），主体 + 约束名列表。
     /// 推导时透明处理；约束是否成立由 trait 求解阶段判定。
     Constrained(Box<Ty>, Vec<String>),
+    /// `dyn Trait`：trait 对象类型（`trait_name` 为 trait 规范名）。
+    /// 仅通过 `&dyn Trait` 使用；机器层表示为一个 16 字节 `(data, vtable)` GC cell 指针。
+    Dyn { trait_name: String },
     /// 内部错误类型，避免错误反复传播。
     Error,
 }
@@ -83,7 +86,7 @@ impl Ty {
             Ty::Var(v) => {
                 out.insert(*v);
             }
-            Ty::Rigid(_) | Ty::Con(_) | Ty::Error | Ty::Never => {}
+            Ty::Rigid(_) | Ty::Con(_) | Ty::Error | Ty::Never | Ty::Dyn { .. } => {}
             Ty::App(_, args) | Ty::Tuple(args) => {
                 for a in args {
                     a.ftv_into(out);
@@ -105,7 +108,7 @@ impl Ty {
     pub fn apply(&self, sub: &Subst) -> Self {
         match self {
             Ty::Var(v) => sub.get(v).cloned().unwrap_or_else(|| Ty::Var(*v)),
-            Ty::Rigid(_) | Ty::Con(_) | Ty::Error | Ty::Never => self.clone(),
+            Ty::Rigid(_) | Ty::Con(_) | Ty::Error | Ty::Never | Ty::Dyn { .. } => self.clone(),
             Ty::App(name, args) => Ty::App(name.clone(), args.iter().map(|a| a.apply(sub)).collect()),
             Ty::Tuple(elems) => Ty::Tuple(elems.iter().map(|e| e.apply(sub)).collect()),
             Ty::Fun(params, ret) => Ty::Fun(
@@ -194,7 +197,7 @@ pub fn apply_deep(ty: &Ty, sub: &Subst) -> Ty {
             Some(t) if t != &Ty::Var(*v) => apply_deep(t, sub),
             _ => Ty::Var(*v),
         },
-        Ty::Rigid(_) | Ty::Con(_) | Ty::Error | Ty::Never => ty.clone(),
+        Ty::Rigid(_) | Ty::Con(_) | Ty::Error | Ty::Never | Ty::Dyn { .. } => ty.clone(),
         Ty::App(name, args) => Ty::App(name.clone(), args.iter().map(|a| apply_deep(a, sub)).collect()),
         Ty::Tuple(elems) => Ty::Tuple(elems.iter().map(|e| apply_deep(e, sub)).collect()),
         Ty::Fun(params, ret) => Ty::Fun(

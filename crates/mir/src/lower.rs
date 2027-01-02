@@ -15,7 +15,7 @@ use konlina_syntax::ast::{BinOp, Literal, UnOp};
 use konlina_syntax::token::Span;
 use konlina_typeck::{
     Bind, CheckedFunction, CheckedProgram, HType, HirArm, HirExpr, HirExprKind, HirFunction,
-    HirItem, HirPat, HirPatKind, HirProgram, Resolved, Scheme, Ty,
+    HirItem, HirPat, HirPatKind, HirProgram, HirTrait, Resolved, Scheme, Ty,
 };
 
 use crate::ir::*;
@@ -94,6 +94,38 @@ struct ImplAssocEntry {
     assoc: HashMap<String, HType>,
 }
 
+/// dyn trait 的一个 vtable 槽位（trait 方法声明；`params[0]` 为 `&Self` 接收者）。
+#[derive(Debug, Clone)]
+struct DynSlot {
+    method: String,
+    params: Vec<HType>,
+    ret: Option<HType>,
+}
+
+fn collect_dyn_slots(
+    tn: &str,
+    decls: &HashMap<String, &HirTrait>,
+    visited: &mut HashSet<String>,
+    out: &mut Vec<DynSlot>,
+) {
+    if !visited.insert(tn.to_string()) {
+        return;
+    }
+    let Some(t) = decls.get(tn) else {
+        return;
+    };
+    for m in &t.methods {
+        out.push(DynSlot {
+            method: m.name.clone(),
+            params: m.param_types.clone(),
+            ret: m.ret.clone(),
+        });
+    }
+    for st in &t.supertraits {
+        collect_dyn_slots(st, decls, visited, out);
+    }
+}
+
 struct ModuleCtx<'a> {
     checked: &'a CheckedProgram,
     /// 所有已检查函数的类型产物（按规范名索引）。
@@ -126,6 +158,12 @@ struct ModuleCtx<'a> {
     impl_assocs: HashMap<String, Vec<ImplAssocEntry>>,
     /// trait 侧关联类型默认值：trait 规范名 → { 关联类型名 → 默认类型 }。
     trait_assoc_defaults: HashMap<String, HashMap<String, HType>>,
+    /// 每个 trait 的 dyn vtable 槽位布局（trait 规范名 → 方法列表，声明顺序 + 超 trait）。
+    dyn_layouts: HashMap<String, Vec<DynSlot>>,
+    /// 已生成（或正在生成）的静态 vtable。
+    vtables: RefCell<Vec<MirVtable>>,
+    /// 已登记的 vtable 符号名（防递归生成重复表）。
+    vtable_names: RefCell<HashSet<String>>,
 }
 
 /// 递归剥掉类型检查期的 `Constrained(...)` 约束外壳（单态化后约束已满足）。
@@ -197,7 +235,7 @@ impl<'a> ModuleCtx<'a> {
                     span,
                 )),
             },
-            Ty::Ptr(..) | Ty::Fun(..) => Ok(8),
+            Ty::Ptr(..) | Ty::Fun(..) | Ty::Ref(_) => Ok(8),
             other => {
                 let m = self.mir_ty(other, span)?;
                 if is_composite_mir(m) {
@@ -235,6 +273,7 @@ impl<'a> ModuleCtx<'a> {
             },
             Ty::Ptr(..) => Ok((MirTy::I64, 8, false)),
             Ty::Fun(..) => Ok((MirTy::Fn, 8, false)),
+            Ty::Ref(_) => Ok((MirTy::I64, 8, false)),
             other => {
                 let m = self.mir_ty(other, span)?;
                 if is_composite_mir(m) {
@@ -272,6 +311,7 @@ impl<'a> ModuleCtx<'a> {
             },
             Ty::Ptr(..) => Ok((MirTy::I64, 8)),
             Ty::Fun(..) => Ok((MirTy::Fn, 8)),
+            Ty::Ref(_) => Ok((MirTy::I64, 8)),
             other => {
                 let m = self.mir_ty(other, span)?;
                 if is_composite_mir(m) {
@@ -345,6 +385,9 @@ impl<'a> ModuleCtx<'a> {
             boxed_binds: collect_boxed_binds(hir, &checked.bind_types),
             impl_assocs: HashMap::new(),
             trait_assoc_defaults: HashMap::new(),
+            dyn_layouts: HashMap::new(),
+            vtables: RefCell::new(Vec::new()),
+            vtable_names: RefCell::new(HashSet::new()),
         };
 
         // `Option` / `Result` 已迁到 std::option / std::result，
@@ -363,6 +406,20 @@ impl<'a> ModuleCtx<'a> {
                     ctx.trait_assoc_defaults.insert(t.name.clone(), defaults);
                 }
             }
+        }
+
+        // dyn trait 的 vtable 槽位布局（声明顺序 + 超 trait 深度优先，去重）。
+        let mut trait_decls: HashMap<String, &HirTrait> = HashMap::new();
+        for item in &hir.items {
+            if let HirItem::Trait(t) = item {
+                trait_decls.insert(t.name.clone(), t);
+            }
+        }
+        for t in trait_decls.values() {
+            let mut slots = Vec::new();
+            let mut visited = HashSet::new();
+            collect_dyn_slots(&t.name, &trait_decls, &mut visited, &mut slots);
+            ctx.dyn_layouts.insert(t.name.clone(), slots);
         }
 
         for item in &hir.items {
@@ -549,6 +606,79 @@ impl<'a> ModuleCtx<'a> {
         Ok((inst_name, sig))
     }
 
+    /// 取得 `(具体类型, trait)` 的静态 vtable 符号名；首次请求时生成各槽位的函数实例。
+    /// 递归场景（方法体内部再次强制到同一 dyn trait）先登记符号名，避免重复建表。
+    fn vtable_for(&self, concrete: &Ty, trait_name: &str, span: Span) -> MResult<String> {
+        let slots = self.dyn_layouts.get(trait_name).cloned().ok_or_else(|| {
+            err(format!("未知 trait `{}`（无法生成 dyn vtable）", trait_name), span)
+        })?;
+        let sym = format!(
+            "konlina_vtable_{}__{}",
+            sanitize_symbol(trait_name),
+            mangle_ty(concrete, span)?
+        );
+        if self.vtable_names.borrow().contains(&sym) {
+            return Ok(sym);
+        }
+        self.vtable_names.borrow_mut().insert(sym.clone());
+        let (target_name, type_args) = match concrete {
+            Ty::Con(n) => (n.clone(), Vec::new()),
+            Ty::App(n, args) => (n.clone(), args.clone()),
+            _ => {
+                return Err(err(
+                    format!("无法为类型 {:?} 生成 dyn vtable", concrete),
+                    span,
+                ))
+            }
+        };
+        let mut funcs = Vec::with_capacity(slots.len());
+        for slot in &slots {
+            let fn_name = format!("{}::{}", target_name, slot.method);
+            let inst = if self.generic_fns.contains(&fn_name) {
+                let arity = self
+                    .functions
+                    .get(&fn_name)
+                    .map(|f| f.generics.len())
+                    .ok_or_else(|| {
+                        err(
+                            format!(
+                                "trait 方法 `{}` 在类型 `{}` 上缺少实现",
+                                slot.method, target_name
+                            ),
+                            span,
+                        )
+                    })?;
+                if arity != type_args.len() {
+                    return Err(err(
+                        format!(
+                            "trait 方法 `{}` 的泛型实参个数不匹配（期待 {}，实际 {}）",
+                            fn_name,
+                            arity,
+                            type_args.len()
+                        ),
+                        span,
+                    ));
+                }
+                let (inst_name, _sig) =
+                    self.ensure_instance(&fn_name, type_args.clone(), span)?;
+                inst_name
+            } else if self.functions.contains_key(&fn_name) {
+                fn_name
+            } else {
+                return Err(err(
+                    format!(
+                        "trait 方法 `{}` 在类型 `{}` 上缺少实现函数 `{}`",
+                        slot.method, target_name, fn_name
+                    ),
+                    span,
+                ));
+            };
+            funcs.push(inst);
+        }
+        self.vtables.borrow_mut().push(MirVtable { name: sym.clone(), funcs });
+        Ok(sym)
+    }
+
     fn add_enum_decl(&mut self, name: &str, decl: EnumDeclM) {
         for (tag, v) in decl.variants.iter().enumerate() {
             let key = format!("{}::{}", name, v.name);
@@ -626,6 +756,8 @@ impl<'a> ModuleCtx<'a> {
                 span,
             )),
             Ty::Fun(..) => Ok(MirTy::Fn),
+            // `&dyn Trait` 机器层是指向 16 字节 `(data, vtable)` GC cell 的指针。
+            Ty::Dyn { .. } => Ok(MirTy::I64),
             Ty::Error => Err(err("内部错误：类型检查失败的表达式进入代码生成", span)),
         }
     }
@@ -662,6 +794,7 @@ impl<'a> ModuleCtx<'a> {
                 }
             }
             HType::Ref(inner) => Ty::Ref(Box::new(self.resolve_htype(inner, vars))),
+            HType::Dyn { trait_name } => Ty::Dyn { trait_name: trait_name.clone() },
             HType::Ptr { mutable, inner } => Ty::Ptr(
                 Box::new(self.resolve_htype(inner, vars)),
                 *mutable,
@@ -735,7 +868,9 @@ impl<'a> ModuleCtx<'a> {
                 }
                 Ty::App(name.clone(), new_args)
             }
-            Ty::Con(_) | Ty::Var(_) | Ty::Rigid(_) | Ty::Never | Ty::Error => ty.clone(),
+            Ty::Con(_) | Ty::Var(_) | Ty::Rigid(_) | Ty::Never | Ty::Error | Ty::Dyn { .. } => {
+                ty.clone()
+            }
             Ty::Tuple(es) => Ty::Tuple(
                 es.iter()
                     .map(|e| self.resolve_projections(e, gen_names, gen_args, bounds))
@@ -946,7 +1081,12 @@ pub fn lower_module(hir: &HirProgram, checked: &CheckedProgram) -> MResult<MirMo
             }
         }
     }
-    Ok(MirModule { functions, externs })
+    let vtables = ctx.vtables.borrow().clone();
+    Ok(MirModule {
+        functions,
+        externs,
+        vtables,
+    })
 }
 
 struct LoopCtx {
@@ -1230,6 +1370,42 @@ impl<'a> FnLower<'a> {
         if self.cur.is_none() {
             return Ok(MirOperand::Const(MirConst::Unit));
         }
+        // `&Concrete → &dyn Trait` 强制：在原值外包一层 `(data, vtable)` cell。
+        if let Some((raw_concrete, trait_name)) =
+            self.ctx.checked.dyn_coerces.get(&e.id).cloned()
+        {
+            return self.lower_dyn_coerce(e, &raw_concrete, &trait_name);
+        }
+        self.lower_expr_inner(e)
+    }
+
+    /// 把已降级的 `&Concrete` 值包装成 `&dyn Trait`：分配两槽 GC 对象
+    /// `[data, vtable]`（kind=7 元组对象，偏移 16/24，GC 追踪两槽）。
+    fn lower_dyn_coerce(
+        &mut self,
+        e: &HirExpr,
+        raw_concrete: &Ty,
+        trait_name: &str,
+    ) -> MResult<MirOperand> {
+        let span = e.span;
+        let concrete = self.concrete_ty(raw_concrete);
+        let data = self.lower_expr_inner(e)?;
+        let vt_name = self.ctx.vtable_for(&concrete, trait_name, span)?;
+        let vt = self.temp(MirTy::I64);
+        self.emit_stmt(MirStmt::Assign {
+            dest: vt,
+            value: MirRvalue::VtableAddr { vtable: vt_name },
+        });
+        let d = self.emit_alloc(
+            7,
+            0,
+            vec![(MirTy::I64, data), (MirTy::I64, MirOperand::Copy(vt))],
+            MirTy::Tuple,
+        );
+        Ok(MirOperand::Copy(d))
+    }
+
+    fn lower_expr_inner(&mut self, e: &HirExpr) -> MResult<MirOperand> {
         let span = e.span;
         match &e.kind {
             HirExprKind::Error => Err(err("内部错误：类型检查失败的表达式进入代码生成", span)),
@@ -2913,6 +3089,11 @@ impl<'a> FnLower<'a> {
             }
         }
 
+        // `&dyn Trait` 动态派发：从 cell 取 (data, vtable)，按槽位间接调用。
+        if let Ty::Dyn { trait_name } = &bare {
+            return self.lower_dyn_call(base, trait_name, name, args, span);
+        }
+
         let target_name = match &bare {
             Ty::App(n, _) | Ty::Con(n) => n.clone(),
             _ => {
@@ -2959,6 +3140,78 @@ impl<'a> FnLower<'a> {
         }
         let _ = e;
         Ok(self.finish_call(&method_fn, &sig, ops))
+    }
+
+    /// 动态方法调用：接收者为 `&dyn Trait` 的 cell 指针，读 `[data, vtable]`，
+    /// 按 trait 方法声明顺序取 vtable 第 slot 个函数地址，以 data 为首参间接调用。
+    fn lower_dyn_call(
+        &mut self,
+        base: &HirExpr,
+        trait_name: &str,
+        name: &str,
+        args: &[HirExpr],
+        span: Span,
+    ) -> MResult<MirOperand> {
+        let slots = self.ctx.dyn_layouts.get(trait_name).cloned().ok_or_else(|| {
+            err(format!("未知 trait `{}`（dyn 调用）", trait_name), span)
+        })?;
+        let slot_idx = slots.iter().position(|s| s.method == name).ok_or_else(|| {
+            err(format!("trait `{}` 没有方法 `{}`", trait_name, name), span)
+        })?;
+        let slot = &slots[slot_idx];
+        let mut vars: HashMap<String, Ty> = HashMap::new();
+        vars.insert(
+            "Self".into(),
+            Ty::Dyn { trait_name: trait_name.to_string() },
+        );
+        let param_tys: Vec<Ty> = slot
+            .params
+            .iter()
+            .skip(1)
+            .map(|h| self.ctx.resolve_htype(h, &vars))
+            .collect();
+        let ret_ty = slot
+            .ret
+            .as_ref()
+            .map(|h| self.ctx.resolve_htype(h, &vars))
+            .unwrap_or_else(Ty::unit);
+        let mut params = vec![MirTy::I64]; // 首位：data 指针
+        let mut arg_plan: Vec<(usize, Ty, MirTy)> = Vec::new();
+        for (i, p) in param_tys.iter().enumerate() {
+            let pm = self.ctx.mir_ty(p, span)?;
+            if pm != MirTy::Unit {
+                params.push(pm);
+                arg_plan.push((i, p.clone(), pm));
+            }
+        }
+        let ret_m = self.ctx.mir_ty(&ret_ty, span)?;
+
+        let cell = self.lower_expr(base)?;
+        let data = self.field_get(&cell, MirTy::I64, 16);
+        let vt = self.field_get(&cell, MirTy::I64, 24);
+        let fptr = self.field_get(&vt, MirTy::I64, (8 * slot_idx) as u32);
+
+        let mut ops = vec![data];
+        for (i, pty, pm) in arg_plan {
+            if let Some(op) = self.lower_one_arg(&args[i], &pty, pm)? {
+                ops.push(op);
+            }
+        }
+        let d = self.temp(ret_m);
+        self.emit_stmt(MirStmt::Assign {
+            dest: d,
+            value: MirRvalue::CallIndirect {
+                func: fptr,
+                args: ops,
+                params,
+                ret: ret_m,
+            },
+        });
+        if ret_m == MirTy::Unit {
+            Ok(MirOperand::Const(MirConst::Unit))
+        } else {
+            Ok(MirOperand::Copy(d))
+        }
     }
 
     fn lower_generic_call(
@@ -4028,7 +4281,7 @@ fn subst_rigid(ty: &Ty, args: &[Ty]) -> Ty {
             .get(*v as usize)
             .cloned()
             .unwrap_or_else(|| ty.clone()),
-        Ty::Con(_) | Ty::Var(_) | Ty::Never | Ty::Error => ty.clone(),
+        Ty::Con(_) | Ty::Var(_) | Ty::Never | Ty::Error | Ty::Dyn { .. } => ty.clone(),
         Ty::App(name, a) => Ty::App(
             name.clone(),
             a.iter().map(|x| subst_rigid(x, args)).collect(),
@@ -4086,6 +4339,7 @@ fn mangle_ty(ty: &Ty, span: Span) -> MResult<String> {
         Ty::Ref(inner) => format!("ref_{}", mangle_ty(inner, span)?),
         Ty::Ptr(inner, m) => format!("ptr{}_{}", if *m { "m" } else { "c" }, mangle_ty(inner, span)?),
         Ty::Constrained(inner, _) => mangle_ty(inner, span)?,
+        Ty::Dyn { trait_name } => format!("dyn_{}", sanitize_symbol(trait_name)),
         Ty::Never => "never".to_string(),
         Ty::Rigid(_) | Ty::Var(_) => {
             return Err(err("无法单态化：存在未具体化的类型变量或泛型参数", span))
@@ -4173,7 +4427,7 @@ fn bind_htype(
     out: &mut HashMap<String, Ty>,
 ) {
     match h {
-        HType::Infer | HType::Never => {}
+        HType::Infer | HType::Never | HType::Dyn { .. } => {}
         HType::Var(name) => {
             if generics.contains(name.as_str()) {
                 out.entry(name.clone()).or_insert_with(|| actual.clone());

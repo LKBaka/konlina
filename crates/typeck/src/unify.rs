@@ -51,6 +51,7 @@ pub fn unify(t1: &Ty, t2: &Ty) -> UResult<Subst> {
             let s2 = unify(&r1.apply(&s), &r2.apply(&s))?;
             Ok(compose(&s, &s2))
         }
+        (Ty::Dyn { trait_name: a }, Ty::Dyn { trait_name: b }) if a == b => Ok(Subst::new()),
         (Ty::Ref(a), Ty::Ref(b)) => unify(a, b),
         (Ty::Ptr(a, ma), Ty::Ptr(b, mb)) if ma == mb => unify(a, b),
         (Ty::Constrained(a, _), Ty::Constrained(b, _)) => unify(a, b),

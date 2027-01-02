@@ -218,6 +218,29 @@ pub fn emit_object(module: &MirModule) -> CResult<Vec<u8>> {
         data.insert(s.clone(), (id, len));
     }
 
+    // 3.5 静态 vtable：只读数据段中的函数地址数组
+    let mut vtable_data: HashMap<String, DataId> = HashMap::new();
+    for vt in &module.vtables {
+        let id = obj.declare_data(&vt.name, Linkage::Local, false, false).map_err(me)?;
+        let mut desc = DataDescription::new();
+        // 用显式零字节（而非 define_zeroinit）：带重定位的只读数据必须落在 .rdata 段，
+        // 零初始化会进 BSS，函数地址重定位在 BSS 上不可靠。
+        desc.define(vec![0u8; vt.funcs.len().max(1) * 8].into_boxed_slice());
+        desc.set_align(8);
+        for (i, fname) in vt.funcs.iter().enumerate() {
+            let target = prog.get(fname).ok_or_else(|| {
+                CodegenError::new(format!(
+                    "vtable `{}` 引用了未知函数 `{}`",
+                    vt.name, fname
+                ))
+            })?;
+            let fref = obj.declare_func_in_data(target.id, &mut desc);
+            desc.write_function_addr((i * 8) as u32, fref);
+        }
+        obj.define_data(id, &desc).map_err(me)?;
+        vtable_data.insert(vt.name.clone(), id);
+    }
+
     // 4. 逐个函数生成函数体
     for f in &module.functions {
         let target = prog.get(&f.name).cloned().expect("declared above");
@@ -255,6 +278,7 @@ pub fn emit_object(module: &MirModule) -> CResult<Vec<u8>> {
                 prog: &prog,
                 rt: &rt,
                 data: &data,
+                vtables: &vtable_data,
                 vars: &vars,
                 locals: &f.locals,
                 blocks: &blocks,
@@ -373,7 +397,7 @@ fn collect_strings_stmt(stmt: &MirStmt, out: &mut Vec<String>) {
                     collect_strings_operand(a, out);
                 }
             }
-            MirRvalue::FuncAddr { .. } => {}
+            MirRvalue::FuncAddr { .. } | MirRvalue::VtableAddr { .. } => {}
             MirRvalue::StrLit { value } => {
                 if !out.contains(value) {
                     out.push(value.clone());
@@ -424,6 +448,7 @@ struct BodyGen<'a> {
     prog: &'a HashMap<String, CallTarget>,
     rt: &'a HashMap<String, CallTarget>,
     data: &'a HashMap<String, (DataId, usize)>,
+    vtables: &'a HashMap<String, DataId>,
     vars: &'a [Variable],
     locals: &'a [konlina_mir::MirLocal],
     blocks: &'a [cranelift_codegen::ir::Block],
@@ -592,6 +617,13 @@ impl<'a> BodyGen<'a> {
                 let target = self.target(func)?;
                 let fref = self.module.declare_func_in_func(target.id, self.b.func);
                 Ok(self.b.ins().func_addr(types::I64, fref))
+            }
+            MirRvalue::VtableAddr { vtable } => {
+                let id = *self.vtables.get(vtable).ok_or_else(|| {
+                    CodegenError::new(format!("vtable `{}` 在数据段中缺失", vtable))
+                })?;
+                let gv = self.module.declare_data_in_func(id, self.b.func);
+                Ok(self.b.ins().symbol_value(self.ptr_ty, gv))
             }
             MirRvalue::CallIndirect { func, args, params, ret } => {
                 let fv = self.value(func, MirTy::I64);

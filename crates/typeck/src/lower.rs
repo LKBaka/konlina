@@ -263,21 +263,26 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    /// trait 路径解析：程序内 trait 用规范名，外部/内建 trait 取末段名。
+    fn resolve_trait_path(&self, path: &[String], span: Span) -> LResult<String> {
+        match self.table.resolve_path(&self.module, path) {
+            ResolveOutcome::Found(e) => Ok(e.canonical.join("::")),
+            ResolveOutcome::Middle(e, rest) => {
+                let mut c = e.canonical;
+                c.extend(rest);
+                Ok(c.join("::"))
+            }
+            ResolveOutcome::Private(e) => self.private_err(&e.canonical, span),
+            ResolveOutcome::External(_) | ResolveOutcome::NotFound { .. } => {
+                Ok(path.last().cloned().unwrap_or_default())
+            }
+        }
+    }
+
     /// trait 名解析：程序内 trait 用规范名，外部/内建 trait 取末段名。
     fn resolve_trait_name(&self, ty: &Type) -> LResult<String> {
         match ty {
-            Type::Named { path, .. } => match self.table.resolve_path(&self.module, path) {
-                ResolveOutcome::Found(e) => Ok(e.canonical.join("::")),
-                ResolveOutcome::Middle(e, rest) => {
-                    let mut c = e.canonical;
-                    c.extend(rest);
-                    Ok(c.join("::"))
-                }
-                ResolveOutcome::Private(e) => self.private_err(&e.canonical, ty.span()),
-                ResolveOutcome::External(_) | ResolveOutcome::NotFound { .. } => {
-                    Ok(path.last().cloned().unwrap_or_default())
-                }
-            },
+            Type::Named { path, .. } => self.resolve_trait_path(path, ty.span()),
             other => self.err("约束位置需要 trait 路径", other.span()),
         }
     }
@@ -732,6 +737,9 @@ impl<'a> LowerCtx<'a> {
                 }
             }
             Type::Ref { inner, .. } => HType::Ref(Box::new(self.lower_type(inner, generics)?)),
+            Type::DynTrait { path, span } => HType::Dyn {
+                trait_name: self.resolve_trait_path(path, *span)?,
+            },
             Type::Ptr { mutable, inner, .. } => HType::Ptr {
                 mutable: *mutable,
                 inner: Box::new(self.lower_type(inner, generics)?),

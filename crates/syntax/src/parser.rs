@@ -1073,6 +1073,18 @@ impl Parser {
                 Type::Tuple { elems: Vec::new(), span: self.prev_span() }
             };
             Type::Fn { params, ret: Box::new(ret), span: Span::join(start, self.prev_span()) }
+        } else if self.check(TokenKind::Ident) && self.cur().lexeme == "dyn" {
+            // `dyn Trait` / `dyn mod::Trait`：trait 对象类型。
+            self.advance();
+            let first = self.expect_ident()?;
+            let mut path = vec![first];
+            while self.eat(TokenKind::ColonColon) {
+                path.push(self.expect_ident()?);
+            }
+            if self.check(TokenKind::Lt) {
+                return self.err("`dyn Trait` 暂不支持泛型实参");
+            }
+            Type::DynTrait { path, span: Span::join(start, self.prev_span()) }
         } else {
             let first = if self.check(TokenKind::SelfType) || self.check(TokenKind::SelfKw) {
                 self.advance().lexeme

@@ -57,7 +57,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
   - [x] orphan 规则：禁止用户代码为外部类型（内建/std）实现外部 trait（std/内建 trait），std 自身 impl 放行
   - [x] 关联类型默认值：trait 侧 `type Item = ...;` 默认绑定（可引用 `Self`），impl 可省略 `type Item`；typeck 归一与 MIR 投影归约均回退默认值
   - [x] 标量类型的 `&Self` 接收者：标量取引用装箱成 GC cell，`&i32` 参数与 `impl Show for i32 { fn show(self: &Self) }` 可编译运行
-  - [ ] trait object：`dyn Trait`（仅设计，见文末「dyn Trait 设计草案」，暂不实现）
+  - [x] trait object：`dyn Trait` P0（`&dyn Trait` 单 trait / 无关联类型 / 无泛型方法 / `self: &Self`；`&Concrete → &dyn Trait` 隐式强制与 `as`；16 字节 GC cell `(data, vtable)`；静态只读 vtable + `CallIndirect`；对象安全校验）
 - [x] 数值运算约束：算术要求 `Num`、排序比较要求可比较（数值/char 或 `Ord/Num` 边界）、相等要求 `Eq`；未约束泛型运算报错
 - [x] 类型注解回填到 HIR/ExprId：`check_annotated` 写入 `HirExpr.ty` / `Bind.ty`；`CheckedProgram` 保留 `expr_types`/`bind_types` 映射
 - [x] 泛型函数体的签名推导校验：`Ty::Rigid`（skolem）检查泛型体，禁止把类型参数特化为具体类型
@@ -120,7 +120,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 
 > 2026-12-25 更新：`std::iter` 适配器（map/filter/take/skip/enumerate/zip）与 Option/Result 便捷方法、trait 一致性 P2（overlap/orphan/关联类型默认值/标量 `&Self`）、`std::json`、`std::hash`/`std::hashmap`、`std::ord`/`std::ordmap`（插入顺序，IndexMap 语义）、整数字面量按期望类型定型、`std::bigint`（任意精度整数）已完成；`std::config` 已移除；`dyn Trait` 仅保留设计草案（见文末）。
 
-1. **`dyn Trait`（trait object）**：按文末设计草案单独立项实现（语法、`Ty::Dyn`、vtable 与动态派发）
+1. **`dyn Trait` P1**：关联类型绑定（`dyn Iterator<Item = i32>`）、`&mut dyn Trait`、多 trait object（`dyn A + B`）、vtable 去重
 2. **std 模块补全**：`std::iter` 继续补 `flat_map/chain/rev/filter_map/sum`（`sum` 需关联类型约束）；`std::string` 补 `split/trim/contains/starts_with/parse_i32`；`HashSet`（薄封装 `HashMap`）；`std::math` 浮点/取整辅助
 3. **精确 GC**：把保守栈扫描换成精确栈映射 + 分代 + 引用计数型 CoW（当前写点一律克隆）——大工程，建议语言特性稳定后再动
 4. **运行时/std 补全**：复合类型打印、`List.map/sum`（按分层原则应在 std 实现）、边界检查、格式化输出
@@ -384,7 +384,7 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
   - 标量 `&Self` 接收者：`&局部标量` 与标量 `&Self` 方法接收者装箱成 GC cell（`PtrSet` 写入、指针传参），`fn inc(x: &i32)` 与 `impl Show for i32 { fn show(self: &Self) }` 可编译运行。
 - 测试：semantic `trait_coherence_orphan_and_overlap_rules`、`trait_assoc_type_defaults_and_duplicate_binding`；e2e `iter_adapters_map_filter_take_skip_enumerate_zip`、`option_and_result_convenience_methods`、`scalar_ref_self_receivers_and_assoc_type_defaults`；mir `scalar_references_lower_to_boxed_cells`（替换原拒绝标量引用的测试）。全量回归通过、无代码警告。
 
-## dyn Trait 设计草案（待实现，单独立项）
+## dyn Trait 设计草案（P0 已实现，见文末 2027-01-01 记录）
 
 目标：支持 `dyn Trait` 动态派发（`let s: &dyn Show = &p; s.show()`、`List<&dyn Show>` 等），保持「编译器最小原语、GC 非移动、单态化为默认路径」的原则。
 
@@ -673,3 +673,24 @@ Workspace 已拆分为 6 个 crate，闭环到「`.kon` → 原生可执行文�
 - **std/iter.kon**：删除 `Cycleable` trait；`Iterator::cycle(self: Self) -> Cycle<Self> where Self: Clone` 改为 Rust 写法（`let saved = self.clone()`）；`impl<I: Iterator + Clone> Iterator for Cycle<I>`；为 `Map`/`Filter`/`FilterMap`/`Take`/`Skip`/`Enumerate`/`Zip`/`StepBy`/`Cycle` 实现 `Clone`（内部迭代器 `Clone` 即可），链式适配器现在也能 `.cycle()`。
 - **std/string.kon**：`Chars` 移除 `Cycleable`，保留 `Clone`。
 - **测试**：e2e 新增 `std_iter_cycle_clone_bound_and_chaining`（`map/filter/enumerate/chars` 链式 cycle 输出 + 泛型/具体类型缺 `Clone` 约束报错）；全量 **200 项**通过。
+
+
+## 2027-01-01 dyn Trait P0（`&dyn Trait` 动态派发）
+
+- **语法/AST**：`Type::DynTrait { path, span }`；parser `parse_type` 识别 `dyn` + 路径（`dyn Trait` / `dyn a::Trait`），带泛型实参报「`dyn Trait` 暂不支持泛型实参」。
+- **HIR/lower**：`HType::Dyn { trait_name }`；`LowerCtx::resolve_trait_path` 解析 trait 规范名（拆自 `resolve_trait_name`）。
+- **typeck**：
+  - `Ty::Dyn { trait_name }`；`unify` 同名 `dyn` 合一；`satisfies` 对 `Ty::Dyn` 走 `trait_implies`（`&dyn Show` 满足 `Show` 及其超 trait）；`satisfies_cmp` 为 false；`resolve_hty` 支持 `HType::Dyn`。
+  - `Inferencer::dyn_coerces: HashMap<ExprId, (Ty, String)>` + `CheckedProgram.dyn_coerces`：`infer_expect` 收尾调用 `try_dyn_coerce`，期望 `&dyn Trait`、实际 `&Concrete` 且 `satisfies(Concrete, Trait)` 时记录强制并把表达式类型改成 `&dyn Trait`（`let` 注解、实参、返回值、字段、数组/元组元素、`as` 都走 `infer_expect` 同一路径）；函数末尾把 `dyn_coerces` 中的具体类型随 `total` 替换归一（泛型函数单态化）。
+  - 显式 `x as &dyn Trait` 在 `Cast` 分支走同一路径，非 `&具体类型` 报「`as` 转换为 `&dyn Trait` 需要 `&具体类型` 表达式」。
+  - 强制失败报错：未实现报「类型 `T` 未实现 trait `X`，无法转换为 `&dyn X`」；嵌套引用 `&&T` 明确拒绝。
+  - 对象安全：`check_dyn_safe` / `check_dyn_trait_methods`（trait 含泛型参数/关联类型、方法含泛型参数/`where Self:` 约束/接收者非 `self: &Self`/参数或返回含 `Self` 均拒绝，沿超 trait 递归）；`check_dyn_annotations` 在 `check_program` 开头扫描所有类型注解里的 `dyn`（即使未发生强制也校验）。内建 trait（`Clone`/`Eq` 等）不能作 `dyn`（`dyn Clone` 报错）。
+  - 方法解析：`lookup_field`/`lookup_method_only` 对剥离引用后的 `Ty::Dyn { trait_name }` 走 `bounds_method(&bare, &[tr], name, span)`，按 trait 声明签名（含超 trait）解析，`Self` 映射为 `Ty::Dyn`。
+- **MIR**：
+  - `MirModule.vtables: Vec<MirVtable { name, funcs }>`；`MirRvalue::VtableAddr { vtable }`。
+  - 降级 `DynCoerce`（按 `checked.dyn_coerces` 命中）：`raw_alloc_traced(16)` 分配 cell，槽 0 = data 指针（复合类型直接用对象指针；标量先 `box_value` 装箱），槽 1 = `VtableAddr`（vtable 符号 `konlina_vtable_<trait>__<mangled_ty>`）。
+  - 动态调用：`lower_method_call` 识别接收者剥引用为 `Ty::Dyn` → 查 vtable 槽位（trait 方法声明顺序，含超 trait）→ 取 cell 的 vtable 指针、`PtrOffset` + `Load` 得函数地址 → `CallIndirect(code, [data, args...])`（首参为 data 指针，与 impl 方法 `&Self` 首参 ABI 一致）。
+  - vtable 按需生成（`ModuleCtx.vtables`，只对实际用到的 `(具体类型, trait)` 生成），`funcs` 为 `target::method`（含泛型单态化实例名）。
+- **codegen**：`module.vtables` 发射只读数据段（`declare_data(Local, readonly)` + `define(vec![0u8; n*8])` + `declare_func_in_data` / `write_function_addr(i*8)` + `set_align(8)`；不用 `define_zeroinit`，避免带重定位的数据落进 BSS）；`VtableAddr` 用 `symbol_value` 取地址。
+- **测试**：e2e 新增 `dyn_trait_polymorphic_dispatch_and_coercion`（超 trait 方法 + 默认方法 + 多参方法；`&P/&Q/&i32` 强制；函数参数/返回值/`Vec<&dyn Show>` 异构集合遍历/`as` 强制/`let` 强制；泛型函数体内强制生成单态化 vtable；GC `collect` 后 dyn 值与 data 存活；7 个报错用例：含关联类型、泛型方法、返回 `Self`、`self: Self` 接收者、未实现 trait、`p as &dyn` 非引用、内建 trait）。全量 **201 项**（e2e 74 + semantic 44 + infer 20 + lower 18 + parser 19 + lexer 9 + module 8 + gc 5 + bytes 3 + doc 1）通过。
+- **限制（P0）**：仅 `&dyn Trait`（无 `&mut dyn`、无按值 `dyn Trait`）；无关联类型绑定与泛型方法；vtable 仅含 trait 与超 trait 声明的方法；不支持 `&&T` 强制；对象安全校验按 HIR 形态判断接收者必须是 `self: &Self`。

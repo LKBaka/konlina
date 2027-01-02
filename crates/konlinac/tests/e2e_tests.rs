@@ -3399,3 +3399,180 @@ fn main() -> i32 {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn dyn_trait_polymorphic_dispatch_and_coercion() {
+    // `&dyn Trait`：`&Concrete → &dyn Trait` 隐式强制（let/实参/返回/字段/元素/赋值/`as`），
+    // 16 字节 GC cell `(data, vtable)`，vtable 静态只读函数地址表 + 间接调用。
+    // 覆盖：超 trait 方法、默认方法、标量 `&Self` 装箱、Vec<&dyn Trait> 异构集合、
+    // 泛型函数体内强制（按单态化实例生成 vtable）、GC 回收后 dyn 值与数据存活。
+    let src = r#"
+use std::vec::Vec;
+use std::option::Option;
+use std::gc::collect;
+
+trait Named { fn name(self: &Self) -> i32; }
+trait Show: Named {
+    fn show(self: &Self) -> i32;
+    fn plus(self: &Self, n: i32) -> i32;
+    fn twice(self: &Self) -> i32 { self.show() + self.show() }
+}
+
+struct P { x: i32 }
+struct Q { a: i32, b: i32 }
+
+impl Named for P { fn name(self: &Self) -> i32 { 100 + self.x } }
+impl Show for P {
+    fn show(self: &Self) -> i32 { self.x }
+    fn plus(self: &Self, n: i32) -> i32 { self.x + n }
+}
+impl Named for Q { fn name(self: &Self) -> i32 { 200 + self.a } }
+impl Show for Q {
+    fn show(self: &Self) -> i32 { self.a * 10 + self.b }
+    fn plus(self: &Self, n: i32) -> i32 { self.a + self.b + n }
+}
+impl Named for i32 { fn name(self: &Self) -> i32 { *self } }
+impl Show for i32 {
+    fn show(self: &Self) -> i32 { *self }
+    fn plus(self: &Self, n: i32) -> i32 { *self + n }
+}
+
+fn total(s: &dyn Show) -> i32 {
+    s.show() + s.plus(100)
+}
+
+fn pick(flag: bool) -> &dyn Show {
+    if flag { &P { x: 7 } } else { &Q { a: 2, b: 3 } }
+}
+
+fn twice_generic<T: Show>(x: &T) -> i32 {
+    let s: &dyn Show = x;
+    s.twice()
+}
+
+fn main() -> i32 {
+    let p = P { x: 5 };
+    let s: &dyn Show = &p;
+    print(s.show()); print(" "); print(s.plus(3)); print("|");
+    print(total(&p)); print(" ");
+    print(total(&Q { a: 1, b: 2 })); print(" ");
+    print(total(&42)); print("|");
+    print(pick(true).show()); print(" "); print(pick(false).name()); print("|");
+    let xs: Vec<&dyn Show> = Vec::new();
+    xs.push(&p);
+    xs.push(&Q { a: 4, b: 5 });
+    xs.push(&7);
+    let i = 0;
+    while i < xs.len() {
+        match xs.get(i) {
+            Some(x) => { print(x.show()); print(" "); },
+            None => {}
+        };
+        i = i + 1;
+    };
+    print("|");
+    let e = &p as &dyn Show;
+    print(e.twice()); print("|");
+    let n = 21;
+    let si: &dyn Show = &n;
+    print(si.show()); print(" "); print(si.name()); print("|");
+    print(twice_generic(&p)); print(" "); print(twice_generic(&9)); print("|");
+    let keep: &dyn Show = &P { x: 77 };
+    let j = 0;
+    while j < 300 {
+        let junk = Q { a: j, b: j };
+        j = j + 1;
+    };
+    collect();
+    print(keep.show()); print(" ");
+    let k: &dyn Show = &Q { a: 8, b: 9 };
+    collect();
+    print(k.show()); print("\n");
+    0
+}
+"#;
+    let (code, out) = build_and_run_std("dyn_trait_poly", src);
+    assert_eq!(out, "5 8|110 115 184|7 202|5 45 7 |10|21 21|10 18|77 89\n");
+    assert_eq!(code, 0);
+
+    // 对象安全与强制校验的报错用例
+    let cases: Vec<(&str, &str, &str)> = vec![
+        (
+            "dyn_err_assoc",
+            r#"
+trait It { type Item; fn get(self: &Self) -> i32; }
+struct P { x: i32 }
+impl It for P { type Item = i32; fn get(self: &Self) -> i32 { self.x } }
+fn main() -> i32 { let p = P { x: 1 }; let s: &dyn It = &p; s.get() }
+"#,
+            "含关联类型",
+        ),
+        (
+            "dyn_err_generic",
+            r#"
+trait G { fn f<T>(self: &Self, x: T) -> i32; }
+struct P { x: i32 }
+impl G for P { fn f<T>(self: &Self, x: T) -> i32 { self.x } }
+fn main() -> i32 { let p = P { x: 1 }; let s: &dyn G = &p; 0 }
+"#,
+            "含泛型参数",
+        ),
+        (
+            "dyn_err_ret_self",
+            r#"
+trait C { fn dup(self: &Self) -> Self; }
+struct P { x: i32 }
+impl C for P { fn dup(self: &Self) -> Self { P { x: self.x } } }
+fn main() -> i32 { let p = P { x: 1 }; let s: &dyn C = &p; 0 }
+"#,
+            "返回类型含 `Self`",
+        ),
+        (
+            "dyn_err_by_value",
+            r#"
+trait D { fn eat(self: Self) -> i32; }
+struct P { x: i32 }
+impl D for P { fn eat(self: Self) -> i32 { self.x } }
+fn main() -> i32 { let p = P { x: 1 }; let s: &dyn D = &p; 0 }
+"#,
+            "接收者必须是 `self: &Self`",
+        ),
+        (
+            "dyn_err_unimpl",
+            r#"
+trait Show { fn show(self: &Self) -> i32; }
+struct Z { x: i32 }
+fn main() -> i32 { let z = Z { x: 1 }; let s: &dyn Show = &z; 0 }
+"#,
+            "未实现 trait `Show`",
+        ),
+        (
+            "dyn_err_cast",
+            r#"
+trait Show { fn show(self: &Self) -> i32; }
+struct P { x: i32 }
+impl Show for P { fn show(self: &Self) -> i32 { self.x } }
+fn main() -> i32 { let p = P { x: 1 }; let s = p as &dyn Show; 0 }
+"#,
+            "需要 `&具体类型` 表达式",
+        ),
+        (
+            "dyn_err_builtin",
+            r#"
+fn main() -> i32 { let x = 1; let s: &dyn Clone = &x; 0 }
+"#,
+            "内建 trait",
+        ),
+    ];
+    for (tag, src, needle) in cases {
+        let dir = unique_dir(tag);
+        let main_path = dir.join("main.kon");
+        let exe = dir.join("prog.exe");
+        fs::write(&main_path, src).unwrap();
+        let cfg = konlina_syntax::LoaderConfig { std_dir: Some(workspace_std_dir()) };
+        let err = konlinac::build_executable_file_with_config(&main_path, &exe, &cfg)
+            .expect_err("应报类型错误");
+        assert!(err.contains(needle), "tag={} err={}", tag, err);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

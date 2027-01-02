@@ -233,6 +233,8 @@ pub enum Type {
     Never { span: Span },
     /// `_`，类型推导占位
     Infer { span: Span },
+    /// `dyn Trait`：trait 对象类型（首版仅允许出现在 `&dyn Trait` 位置）。
+    DynTrait { path: Vec<String>, span: Span },
 }
 
 impl Type {
@@ -247,7 +249,8 @@ impl Type {
             | Type::Array { span, .. }
             | Type::Fn { span, .. }
             | Type::Never { span }
-            | Type::Infer { span } => *span,
+            | Type::Infer { span }
+            | Type::DynTrait { span, .. } => *span,
         }
     }
 }
